@@ -1,0 +1,11 @@
+{
+  "name": "nutrichef-sites",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs && node tests/preview.mjs",
+    "test": "node scripts/build.mjs && node --test tests/integration.mjs"
+  },
+  "version": "2.29.0"
+}

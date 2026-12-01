@@ -1,0 +1,161 @@
+# NutriChef 2.0 – API MCP
+
+Punkt końcowy to `POST /mcp`, JSON-RPC 2.0 i wersja protokołu `2026-07-28`. Payload `tools/list` oraz `GET /docs/mcp.json` zawierają aktualne schematy wejściowe w JSON Schema. Daty kalendarzowe mają format `RRRR-MM-DD` i odnoszą się do czasu w Polsce. `week` to poniedziałek wskazanego tygodnia, a sloty posiłków to `sniadanie`, `drugie_sniadanie`, `obiad`, `podwieczorek` i `kolacja`.
+
+Sites uwierzytelnia wywołanie. Rekordy są przypisane do tożsamości Sites. Żądania edycji nie przyjmują identyfikatora właściciela. Odczyt i zapis wpisów o masie lub aktywności należy wykonywać wyłącznie na wyraźne polecenie użytkownika.
+
+| Operacja | Parametry i rezultat |
+| --- | --- |
+| `get_week` | Opcjonalne `week`. Zwraca dotychczasowe menu, składniki, zakupy, budżet, wydatki listy oraz rewizję tygodnia. |
+| `list_recipes` | Bez parametrów. Zwraca dotychczasowe wbudowane przepisy i ich identyfikatory. |
+| `update_meals` | `week`, `expected_revision`, `changes`. Aktualizuje wskazane pola istniejącego kalendarza; `remove=true` usuwa wpis. |
+| `update_shopping` | `week`, `expected_revision`, `action` i pola pozycji lub limit. Obsługuje dotychczasowe operacje `add`, `edit`, `remove`, `set_budget`. |
+| `get_registry` | `collection` oraz opcjonalne `id`, `limit`, `offset`. Zwraca rewizję rejestru, pełną liczbę dopasowań i stronę rekordów. |
+| `write_registry` | `collection`, `expected_revision`, `operation`. Dla `upsert` podaj pełny `record` oraz `id` dla edycji. Dla `delete` podaj `id`. |
+| `get_overview` | Opcjonalne `week` i `view`. Zwraca wyliczenia oraz rewizje. Widoki: `dashboard`, `shopping`, `inventory`, `budget` i `prices`. |
+| `consume_stock` | `product_id`, `quantity`, `expected_revision`, opcjonalne `date`. Zwraca użyte partie i pozostałe ilości. Ilość w jednostce bazowej produktu. |
+| `schedule_recipe` | `week`, `expected_revision`, `date`, `meal`, `recipe_id`, `servings`. Zapisuje porcje własnego przepisu jako wpis kalendarza i zwraca tydzień. |
+
+## Rejestry
+
+| Kolekcja | Pola rekordu |
+| --- | --- |
+| `products` | Nazwa, aliasy, jednostka (`g`, `ml`, `szt.`), rodzaj, wielkość i cena opakowania, MIN/MAX, oznaczenie dodanego alkoholu. |
+| `stocks` | Produkt, miejsce (`fridge`, `pantry`, `freezer`), ilość, przyjęcie, otwarcie, termin z etykiety, termin po otwarciu, oznaczenie partii. |
+| `recipes` | Nazwa, liczba porcji, czas, forma na wynos, oznaczenie alkoholu, alergeny, składniki z ilością dla całego przepisu, kroki, opcjonalne wartości odżywcze na porcję i ocena 1–5. |
+| `prep` | Nazwa, daty przygotowania i użycia, termin, porcje, czas, miejsce, opcjonalny przepis, status i notatki. |
+| `receipts` | Data, sklep, numer, znacznik wydatku ujętego już na liście, pozycje z jednostką, łączną ilością, ceną, opcjonalną liczbą opakowań i pozycją katalogową. |
+| `logs` | Data, masa, aktywność, minuty, kroki, notatki. Każdy wpis wymaga co najmniej jednej wartości pomiarowej lub opisu aktywności. |
+| `profile` | Jeden rekord o ID `profile`. Nazwa, posiłki dziennie, domyślny budżet, preferowana długość cyklu, wyprzedzenie listy, limit dla świeżych i otwartych, limit poranny, reguła II śniadania. |
+
+Rewizja rejestru i rewizja tygodnia są niezależne. Użyj rewizji z bieżącego odczytu. Po konflikcie odczytaj aktualny rekord i uzgodnij zmianę z nowym stanem przed ponowną próbą. Rozchód FEFO zapisuje wszystkie zmiany partii razem. Brak oznaczeń na opakowaniu i brak danych odżywczych są jawnie sygnalizowane w interfejsie. Szacunek zakupów korzysta z ceny katalogowej lub ostatniej porównywalnej ceny z paragonu. Wydatki z paragonów oznaczonych jako ujęte na liście są pomijane przy doliczaniu kosztu rzeczywistego.
+
+## Sprawdzenie
+
+`npm test` uruchamia testy HTTP i MCP na osobnej, pustej bazie SQLite z kontrolowanym rekordem w starszym schemacie. `npm run dev` uruchamia lokalny podgląd z osobną bazą w pamięci. Ścieżka `/__mobile` podglądu osadza aplikację w widoku 390 px.
+
+### NutriChef 2.1
+
+Schematy pól i ograniczeń zwraca zalogowany endpoint GET /docs/mcp.json i MCP tools/list.
+receive_receipt przyjmuje wybrane pozycje zapisanego paragonu do zapasu i opcjonalnie rozlicza wskazane wiersze listy zakupów. Indeksy są liczone od zera. Każdą pozycję można przyjąć raz. cook_meal rejestruje rzeczywiste ilości zużyte z wybranych partii i porcje odłożone na następny dzień. Obie operacje wymagają rewizji tygodnia i rejestru. Zapis jest transakcyjny. get_history odczytuje do 100 ostatnich zmian bieżącego użytkownika. undo_change przyjmuje id zdarzenia i sprawdza aktualne wartości przed przywróceniem wpisów.
+
+## Zmiany w 2.2.0
+
+Kontrakty 13 istniejących narzędzi pozostają dostępne. Narzędzia planowania mają sekcje success, api_version, request_id i data albo error. Aktualne schematy wejściowe zwracają tools/list oraz /docs/mcp.json.
+
+| Narzędzie | Wynik |
+| --- | --- |
+| get_capabilities | Wersje i obsługiwane funkcje |
+| health_check | Sprawdzenie tabeli symulacji |
+| get_schema_info | Schematy rejestrów i wersja bazy |
+| validate_plan | Ocena zmian bez zapisu |
+| simulate_plan | Ocena i identyfikator poprawnej symulacji ważny przez godzinę |
+| commit_plan | Atomowy zapis po weryfikacji rewizji tygodnia i rejestru |
+
+Ponowienie commit_plan z tą samą symulacją i tym samym kluczem idempotencji zwraca wcześniej zapisaną rewizję. Dry Run zachowuje stan tygodnia i zapasów. Osobna tabela przechowuje tymczasowy wynik symulacji. Migracja 0003 dodaje tabelę i indeks czasu wygaśnięcia.
+
+### Kopia danych
+
+W widoku Profil wybierz Eksport JSON. Plik obejmuje tygodnie, rejestr i historię zmian. Włączenie pola dotyczącego pomiarów dołącza monitoring. Eksport pomija tymczasowe symulacje. Odtworzenie tygodni i rejestru sprawdza test w osobnej bazie SQLite. Aplikacja nie udostępnia importu kopii do produkcji.
+
+### Rezerwacje FEFO w 2.2.2
+
+Widok inventory narzędzia get_overview zwraca dodatkowe pole reservations z rozkładem partii na dni i posiłki oraz wolną ilością. Rezerwacje wynikają z zapisanych jadłospisów od bieżącego dnia i są przeliczane chronologicznie między tygodniami. cook_meal może użyć ilości przydzielonej danemu posiłkowi oraz wolnej ilości. consume_stock korzysta z wolnej ilości. Zapis chroni rewizję planów i rejestru. Usunięcie posiłku zwalnia przydział.
+
+### NutriChef 2.3
+
+Produkty przyjmują opcjonalne packageVariants z rozmiarem i ceną. Analiza zakupów zwraca packageOrders z porównaniem wielokrotności każdego wariantu dla wyliczonego braku. Ceny z paragonów są stosowane jako szacunek. generate_menu przyjmuje start i days (2 lub 3) oraz rewizje tygodnia i rejestru. Wypełnia puste miejsca i zwraca symulację do zatwierdzenia przez commit_plan.
+
+W Profilu można sprawdzić kopię JSON do 200 KB i 90 tygodni, a następnie dodać brakujące tygodnie i rekordy. Konflikty blokują zapis. Odtworzenie zachowuje identyfikatory rekordów i pomija historię audytu. Rewizje są lokalne dla docelowej bazy. Monitoring wymaga zaznaczenia opcji importu.
+
+### NutriChef 2.4
+
+generate_menu przyjmuje teraz od 2 do 7 kolejnych dni w obrębie jednego tygodnia. Pełny tydzień zaczyna się w poniedziałek. Odpowiedź unfilled podaje dzień, indeks posiłku i przyczynę braku propozycji. W dni robocze generator wybiera drugie śniadanie przed pierwszym, gdy profil wymaga przenośnego posiłku. Zapis nadal wymaga potwierdzenia symulacji.
+
+### NutriChef 2.5
+
+lookup_barcode przyjmuje barcode jako tekst i sprawdza cyfrę kontrolną GTIN. Zwraca revision i product z prywatnego katalogu albo product o wartości null. Formularz produktu pozwala przypisać kod, a wyszukiwarka w widoku Zapasy obsługuje też odczyt zdjęcia przy dostępnej funkcji BarcodeDetector. Odczyt zdjęcia odbywa się w przeglądarce. Nie jest wymagana zewnętrzna baza produktów.
+
+### NutriChef 2.6
+
+Profil może zawierać dashboardLayout. Każdy wpis ma unikatowy identyfikator sekcji key i widoczność visible. Kolejność tablicy odpowiada kolejności sekcji pulpitu. Starsze klienty zapisujące profil bez dashboardLayout zachowują zapisany układ.
+
+### NutriChef 2.7
+
+Tryb gotowania używa zapisanych instrukcji przepisu, skaluje gramatury i pozwala uruchomić równoległe minutniki. Komunikaty o końcu czasu są wyświetlane w otwartym widoku gotowania. Utrzymanie ekranu zależy od obsługi Screen Wake Lock. Rozliczenie zaplanowanego posiłku nadal używa cook_meal i kontroli rezerwacji.
+
+### NutriChef 2.8
+
+Profil przyjmuje opcjonalne noticeMuted. Tablica określa wyłączone typy przypomnień w aplikacji: deadlines, shopping, prep, budget, restock, plan. Stan przeczytania i odłożenia działa w obrębie sesji przeglądarki.
+
+### NutriChef 2.9
+
+log_food_waste zapisuje stratę konkretnej partii i pomniejsza zapas w tej samej transakcji. Parametry obejmują lot_id, quantity, date, reason, expected_revision i opcjonalnie cost, preventable oraz notes. Koszt oznacza wartość całej straconej ilości w PLN. get_waste_report zwraca podsumowanie tygodnia, liczbę nieznanych kosztów i do 100 wpisów. Zmianę można cofnąć przez undo_change z kontrolą późniejszych zmian partii.
+
+### NutriChef 2.10
+
+Manifest pozwala zainstalować planer w obsługiwanej przeglądarce. Tryb offline wymaga jawnego zapisania wybranego tygodnia z widoku Zakupy. Kopia zawiera listę i odhaczenia z ważnością 24 godzin. Service Worker przechowuje tylko statyczne zasoby. Synchronizacja wymaga tego samego konta i rewizji, działa po wybraniu Synchronizuj offline, a przy konflikcie pokazuje odhaczenia do ręcznego uzgodnienia.
+
+### NutriChef 2.11
+
+Migracja 0004 dodaje tabelę wersji przepisów. get_recipe_versions udostępnia prywatne archiwum danego recipe_id, z paginacją według before_revision. restore_recipe_version wymaga version_revision i expected_revision. Przywrócenie archiwizuje poprzednią treść i zachowuje identyfikator przepisu. Archiwizacja działa od chwili wdrożenia. Eksport JSON schematu 4 nadal obejmuje bieżące przepisy.
+
+### NutriChef 2.12
+
+search_products wyszukuje według nazwy, aliasów i kodu. search_recipes uwzględnia nazwę oraz składniki własnych i wbudowanych przepisów. Oba narzędzia przyjmują query oraz opcjonalne limit i offset, zwracają liczbę dopasowań i bieżącą rewizję. Wyszukiwanie toleruje wpisywanie bez polskich znaków.
+
+### NutriChef 2.13
+
+record_meal_consumption przyjmuje tydzień, date, slot (0–4), week_revision, expected_revision i portions. Wartość null usuwa oznaczenie. Operacja dotyczy istniejącego posiłku z datą dzisiejszą lub wcześniejszą. get_meal_consumption zwraca oznaczenia odpowiadające zapisanym posiłkom. Przygotowanie i spożycie zapisują się niezależnie.
+
+### NutriChef 2.14
+
+get_consumed_nutrition zwraca szacunkowe sumy dla odnotowanych porcji w poszczególnych dniach tygodnia, liczbę zapisanych posiłków i liczbę posiłków z pełnym zestawem wartości. subtotal ma wartość null przy braku danych. Obliczenia skalują wartości zapisane w jadłospisie do liczby zjedzonych porcji.
+
+### NutriChef 2.15
+
+get_meal_locks zwraca blokady tygodnia i rewizje. set_meal_lock wymaga week, date, slot (0–4), locked, week_revision i expected_revision. Blokada chroni zawartość danego posiłku przy zapisie i w symulacji. Rozliczenie gotowania oraz oznaczenie spożycia nadal są dostępne.
+
+### NutriChef 2.17
+
+simulate_copy_day przyjmuje week, source, destination, week_revision i expected_revision. Uzupełnia puste miejsca w dniu docelowym w tym samym tygodniu i zwraca podgląd zakupów oraz kosztów. Zapis wymaga commit_plan.
+
+### NutriChef 2.18
+
+simulate_move_meal przyjmuje week, source, destination, source_slot, destination_slot i obie rewizje. Podgląd przenosi danie z gramaturą i porcjami na wolne miejsce w tym samym tygodniu. Blokady, zapis gotowania lub zapis spożycia uniemożliwiają przeniesienie. Zapis wymaga commit_plan.
+
+### NutriChef 2.19
+
+generate_menu przyjmuje opcjonalny priority. cost zachowuje dotychczasowe sortowanie. time premiuje krótsze przygotowanie, a stock większą liczbę różnych produktów pobranych z istniejących partii. Wynik zawiera priority i recommendations z czasem oraz liczbą wykorzystanych produktów dla proponowanych miejsc. Obowiązują dotychczasowe ograniczenia i zatwierdzenie podglądu.
+
+### NutriChef 2.20
+
+Podglądy jadłospisu zwracają changes z różnicami dla cykli zakupowych, rezerwacji według partii, dnia i pory oraz kosztu szacunkowego. Obliczenia porównują bieżący tydzień i propozycję na tym samym stanie zapasów. Koszty niepełne są jawnie oznaczone.
+
+### NutriChef 2.21
+
+Eksport JSON w formacie 5 obejmuje archiwum przepisów. Podgląd importu porównuje każdą wersję z istniejącą historią i blokuje zapis przy konflikcie. Format 4 nadal można zaimportować. Nowe wersje zapisywane po odtworzeniu zachowują kolejność i otrzymują kolejne identyfikatory archiwum.
+
+### NutriChef 2.23
+
+Synchronizacja nowo zapisanej listy offline może uwzględnić nowszą rewizję tygodnia, gdy wszystkie pozycje zakupowe i ich kolejność są identyczne. Odhaczenia są zapisywane z nowszą rewizją, więc równoległe zmiany jadłospisu i budżetu zostają zachowane. Zmiana checklisty nadal wymaga ręcznego uzgodnienia.
+
+### NutriChef 2.25
+
+preview_stock_transfer sprawdza przeniesienie całej partii i zwraca terminy oraz różnice rezerwacji. transfer_stock wymaga dodatkowo daty podglądu i rewizji kalendarza. Operacja zachowuje identyfikator i ilość partii. Zmiana lokalizacji nie wydłuża dotychczasowego terminu w planie.
+
+### NutriChef 2.26
+
+compare_shop_prices przyjmuje product_id i zwraca ceny jednostkowe z ostatniego zapisanego dnia zakupów w każdym sklepie. Dla kilku pozycji z tego samego dnia stosuje wartość całkowitą podzieloną przez sumę ilości. Bez jawnego powiązania rozpoznaje nazwę katalogową i alias w tej samej jednostce.
+
+### NutriChef 2.27
+
+preview_open_package przyjmuje lot_id, opened_on, after_opening_until (data z etykiety albo null) i expected_revision. Podgląd pokazuje wpływ na termin FEFO oraz rezerwacje. open_package wymaga dodatkowo daty podglądu i rewizji kalendarza.
+
+### NutriChef 2.28
+
+get_cooking_costs zwraca koszty zapisanego rozchodu składników z podziałem na partie. Przy zapisie gotowania kwota jest proporcjonalna do ilości z pozycji paragonu i zapisywana w groszach. Brak powiązania z paragonem skutkuje kosztem nieznanym. Starsze wpisy zachowują status kosztu nieustalonego. Budżet nadal odzwierciedla wydatki zakupowe.
+
+### NutriChef 2.29
+
+get_monthly_budget przyjmuje opcjonalny month w formacie RRRR-MM. Paragony są przypisane według daty zakupu, a ręczne pozycje według poniedziałku tygodnia, ponieważ nie mają własnej daty. Koszty gotowania i strat są prezentowane obok wydatków, bez ponownego doliczania.

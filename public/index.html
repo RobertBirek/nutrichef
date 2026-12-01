@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="NutriChef · prywatny planer kuchni">
+  <meta name="color-scheme" content="light dark">
+  <title>NutriChef · Planer kuchni</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/app-icon.png">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Przejdź do treści</a>
+  <aside class="sidebar" aria-label="Menu na komputerze">
+    <a class="brand" href="#pulpit"><span class="brand-mark" aria-hidden="true">✳</span><span>NutriChef<small>Planer kuchni</small></span></a>
+    <button class="ghost" type="button" data-action="global-search">Szukaj</button>
+    <nav id="side-nav" aria-label="Nawigacja główna"></nav>
+    <button class="ghost theme" type="button" data-action="theme">Zmień motyw</button>
+  </aside>
+  <header class="mobile-header">
+    <a class="brand" href="#pulpit"><span class="brand-mark" aria-hidden="true">✳</span>NutriChef</a>
+    <div class="actions"><button class="ghost" type="button" data-action="global-search">Szukaj</button>
+      <button class="ghost theme" type="button" data-action="theme" aria-label="Zmień motyw">◐</button></div>
+  </header>
+  <main id="content" class="main">
+    <div id="view"></div>
+    <div class="sync">
+      <span id="status" role="status">Łączenie…</span>
+      <button class="ghost" type="button" data-action="refresh">Odśwież</button>
+      <button class="ghost" type="button" data-action="import" id="import-button" hidden>Przenieś stare wpisy</button>
+    </div>
+  </main>
+  <nav class="bottom" id="bottom-nav" aria-label="Nawigacja na telefonie"></nav>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
+</body>
+</html>

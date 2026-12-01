@@ -1,0 +1,548 @@
+export const collectionNames = ["products", "stocks", "recipes", "prep", "receipts", "logs", "profile"];
+export const unitNames = ["g", "ml", "szt."];
+export const locations = { fridge: "Lodówka", pantry: "Spiżarnia", freezer: "Zamrażarka" };
+export const profileDefaults = {
+  id: "profile", name: "", mealsPerDay: 5, weeklyBudget: 400, cycleDays: 2,
+  listLeadDays: 1, freshDays: 3, morningMinutes: 15, portableWeekdays: true
+};
+
+export function isoAdd(day, offset) {
+  const end = new Date(day + "T12:00:00Z");
+  end.setUTCDate(end.getUTCDate() + offset);
+  return end.toISOString().slice(0, 10);
+}
+
+export function nameKey(value) {
+  return value.trim().toLocaleLowerCase("pl").replace(/\s+/g, " ");
+}
+
+export function amount(value) {
+  return Math.round((value + Number.EPSILON) * 1000) / 1000;
+}
+
+export function cents(value) {
+  return Math.round(value * 100);
+}
+
+export function stockDeadline(lot, product, profile) {
+  const dates = [lot.expiresOn, lot.afterOpeningUntil, lot.planningUntil].filter(Boolean);
+  if (lot.location !== "freezer") {
+    if (product.kind === "fresh") dates.push(isoAdd(lot.availableOn, profile.freshDays - 1));
+    if (lot.openedOn) dates.push(isoAdd(lot.openedOn, profile.freshDays - 1));
+  }
+  return dates.sort()[0] || "";
+}
+
+export function matchProduct(products, name, unit) {
+  const key = nameKey(name);
+  return products.find(item => item.unit === unit &&
+    [item.name, ...item.aliases].some(alias => nameKey(alias) === key));
+}
+
+function makeCycles(week, profile) {
+  const spans = profile.cycleDays === 3 ? [3, 2, 2] : [2, 2, 3];
+  let offset = 0;
+  return spans.map(days => {
+    const start = isoAdd(week, offset);
+    offset += days;
+    return { start, end: isoAdd(start, days - 1), prepareOn: isoAdd(start, -profile.listLeadDays), lines: new Map() };
+  });
+}
+
+function mcpIngredient(source) {
+  return Array.isArray(source) ? source : [source.name, source.quantity, source.unit];
+}
+
+export function comparePackages(quantity, product, observed) {
+  const options = [...(product?.packageVariants || [])];
+  if (product?.packSize) options.push({size:product.packSize,price:product.packPrice ?? null});
+  return options.map(({size,price})=>{
+    const count=Math.ceil(Math.round(quantity*1000)/Math.round(size*1000));
+    const total=price ?? (observed!=null ? observed*size : null);
+    return {size,count,quantity:amount(size*count),remaining:amount(size*count-quantity),
+      cost:total==null ? null : count*cents(total)/100,
+      source:price!=null ? "catalog" : total!=null ? "receipt" : null};
+  }).sort((a,b)=>(a.cost??Infinity)-(b.cost??Infinity) || a.remaining-b.remaining || a.count-b.count || a.size-b.size);
+}
+
+export function analyze(week, state, registry, builtIns, today) {
+  const profile = { ...profileDefaults, ...registry.profile };
+  const cycles = makeCycles(week, profile);
+  const products = new Map(registry.products.map(product => [product.id, product]));
+  const built = new Map(builtIns.map(recipe => [recipe.id, recipe]));
+  const stock = registry.stocks.flatMap(lot => {
+    const product = products.get(lot.productId);
+    if (!product || !lot.quantity) return [];
+    return [{ ...lot, product, left: lot.quantity, deadline: stockDeadline(lot, product, profile) }];
+  });
+  const warnings = [];
+  const daily = [];
+  const used = new Map();
+  const useDates = new Map();
+  const allocations = new Map();
+  const balances = new Map();
+  const purchases = new Map();
+  const budgetActual = state.items.reduce((sum, item) => sum + (item.bought && item.price != null ? cents(item.price) : 0), 0);
+  const receipts = registry.receipts.filter(r => r.date >= week && r.date <= isoAdd(week, 6));
+  const receiptTotal = r => r.lines.reduce((sum, line) => sum + cents(line.total), 0);
+  const receiptExpenses = receipts.reduce((sum, r) => sum + (r.alreadyCounted ? 0 : receiptTotal(r)), 0);
+  const receiptGross = receipts.reduce((sum, r) => sum + receiptTotal(r), 0);
+  const active = week <= today && today <= isoAdd(week, 6);
+  const historical = isoAdd(week, 6) < today;
+  const firstActiveDate = active ? today : week;
+  const lastPrices = new Map();
+  for (const receipt of [...registry.receipts].filter(item => item.date <= today).sort((a, b) => b.date.localeCompare(a.date))) {
+    for (const line of receipt.lines) {
+      const product = (line.productId && products.get(line.productId)) || matchProduct(registry.products, line.name, line.unit);
+      if (product && !lastPrices.has(product.id)) lastPrices.set(product.id, line.total / line.quantity);
+    }
+  }
+
+  function useStock(pool, productId, day, needed, track, slot) {
+    for (const lot of pool.filter(x => x.product.id === productId && x.availableOn <= day &&
+        (!x.deadline || x.deadline >= day) && x.left > 0)
+      .sort((a, b) => (a.deadline || "9999").localeCompare(b.deadline || "9999") || a.availableOn.localeCompare(b.availableOn))) {
+      const quantity = Math.min(needed, lot.left);
+      lot.left = amount(lot.left - quantity);
+      needed = amount(needed - quantity);
+      if (track) useDates.set(lot.id, [...new Set([...(useDates.get(lot.id)||[]),day])]);
+      if (track) {
+        const entries=allocations.get(lot.id) || [];
+        entries.push({day,slot:Number(slot),quantity});
+        allocations.set(lot.id,entries);
+      }
+      if (track) used.set(lot.id, amount((used.get(lot.id) || 0) + quantity));
+      if (!needed) break;
+    }
+    return needed;
+  }
+
+  function addToCycle(cycle, name, unit, quantity, day, product, reason = "need") {
+    const key = product?.id || nameKey(name) + "|" + unit;
+    const observed = product && lastPrices.get(product.id);
+    const options = comparePackages(quantity,product,observed);
+    const chosen = options[0];
+    const line = cycle.lines.get(key) || {
+      productId: product?.id || null, name: product?.name || name, unit, required: 0, packages: null,
+      purchaseQuantity: 0, cost: null, days: [], reasons: [], packSize: product?.packSize || null,
+      priceSource:null, packageOrders:[], priceIncomplete:false
+    };
+    if (!line.days.includes(day)) line.days.push(day);
+    if (!line.reasons.includes(reason)) line.reasons.push(reason);
+    if (reason === "need" || reason === "restock") line.required = amount(line.required + quantity);
+    const purchased=chosen?.quantity ?? quantity;
+    line.purchaseQuantity=amount(line.purchaseQuantity+purchased);
+    if(chosen) {
+      line.packages=(line.packages || 0)+chosen.count;
+      line.packageOrders.push({day,required:quantity,options});
+      if(chosen.cost!=null) line.cost=(cents(line.cost ?? 0)+cents(chosen.cost))/100;
+      if(chosen.source==="receipt" || !line.priceSource) line.priceSource=chosen.source;
+    }
+    line.priceIncomplete ||= !chosen || options.some(option=>option.cost==null);
+    cycle.lines.set(key,line);
+    const remainder = amount(purchased - quantity);
+    if (remainder > 0) {
+      const current = purchases.get(product.id) || [];
+      current.push({ product, availableOn: day, left: remainder, initial:remainder,
+        deadline: product.kind === "fresh" ? isoAdd(day, profile.freshDays - 1) : "" });
+      purchases.set(product.id, current);
+    }
+  }
+
+  for (let index = 0; index < 7; index++) {
+    const day = isoAdd(week, index);
+    const slots = state.days[index] || {};
+    const entries = Object.entries(slots);
+    const cycle = cycles.find(item => item.start <= day && day <= item.end);
+    const nutrition = { kcal: 0, protein: 0, fat: 0, carbs: 0, fiber: 0 };
+    let nutritionCount = 0;
+    let morning = 0;
+    let morningUnknown = 0;
+    let missingIngredients = 0;
+
+    for (const [slot, entry] of entries) {
+      const base = built.get(entry.recipe);
+      const meta = entry.meta || {};
+      const ingredients = base?.ingredients || entry.ingredients || [];
+      if (Number(slot) < 2) {
+        const minutes = meta.minutes ?? base?.minutes;
+        if (minutes == null) morningUnknown++;
+        else morning += minutes;
+      }
+      if (slot === "1" && index < 5 && profile.portableWeekdays && meta.portable !== true) {
+        warnings.push({ day, code: "portable", text: meta.portable === false
+          ? "II śniadanie nie spełnia reguły posiłku na wynos."
+          : "Sprawdź, czy II śniadanie ma stałą formę i nadaje się na wynos." });
+      }
+      if (meta.nutrition) {
+        nutritionCount++;
+        for (const key of Object.keys(nutrition)) nutrition[key] += meta.nutrition[key] || 0;
+      }
+      if (!ingredients.length) missingIngredients++;
+      if (registry.cooks?.some(c=>c.id===day+"-"+slot) || historical || day < firstActiveDate) continue;
+      for (const value of ingredients) {
+        const [name, quantity, unit] = mcpIngredient(value);
+        const product = matchProduct(registry.products, name, unit);
+        const key = product?.id || nameKey(name) + "|" + unit;
+        const balance = balances.get(key) || { name: product?.name || name, unit, required: 0, stockUsed: 0,
+          packageRemainderUsed: 0, toBuyForMeals: 0, excluded: false };
+        balance.required = amount(balance.required + quantity);
+        balances.set(key, balance);
+        if (!product) {
+          const wrongUnit = registry.products.some(item => [item.name, ...item.aliases].some(alias => nameKey(alias) === nameKey(name)));
+          if (wrongUnit) warnings.push({ day, code: "unit", text: "Niezgodna jednostka katalogowa: " + name });
+          addToCycle(cycle, name, unit, quantity, day, null);
+          balance.toBuyForMeals = amount(balance.toBuyForMeals + quantity);
+          continue;
+        }
+        if (product.addedAlcohol) {
+          balance.excluded = true;
+          warnings.push({ day, code: "alcohol", text: "Sprawdź skład dania. Produkt z dodanym alkoholem: " + name });
+          continue;
+        }
+        let missing = useStock(stock, product.id, day, quantity, true, slot);
+        balance.stockUsed = amount(balance.stockUsed + quantity - missing);
+        if (missing > 0) {
+          const beforePackageReuse = missing;
+          missing = useStock(purchases.get(product.id) || [], product.id, day, missing, false);
+          balance.packageRemainderUsed = amount(balance.packageRemainderUsed + beforePackageReuse - missing);
+        }
+        balance.toBuyForMeals = amount(balance.toBuyForMeals + missing);
+        if (missing > 0) addToCycle(cycle, name, unit, missing, day, product);
+      }
+    }
+
+    if (morning > profile.morningMinutes) warnings.push({ day, code: "morning", text: "Śniadania: " + morning + " min przy limicie " + profile.morningMinutes + " min." });
+    if (morningUnknown) warnings.push({ day, code: "unknown_time", text: "Brak czasu przygotowania dla " + morningUnknown + " śniadań." });
+    if (missingIngredients) warnings.push({ day, code: "ingredients", text: "Posiłki bez gramatur: " + missingIngredients + "." });
+    daily.push({ day, meals: entries.length, target: profile.mealsPerDay, morningMinutes: morning, morningUnknown, nutritionCount, nutrition });
+  }
+
+  const end = isoAdd(week, 6);
+  const inventory = registry.products.map(product => {
+    const currentLots = stock.filter(lot => lot.product.id === product.id && lot.availableOn <= today && (!lot.deadline || lot.deadline >= today));
+    const onHand = amount(currentLots.reduce((sum, lot) => sum + lot.quantity, 0));
+    const eligible = stock.filter(lot => lot.product.id === product.id && lot.availableOn <= end && (!lot.deadline || lot.deadline >= end));
+    const expected = purchases.get(product.id) || [];
+    const projected = amount([...eligible, ...expected.filter(lot => !lot.deadline || lot.deadline >= end)].reduce((sum, lot) => sum + lot.left, 0));
+    let afterRestock = projected;
+    if (!historical && product.kind === "durable" && product.min != null && projected < product.min && !product.addedAlcohol) {
+      const deficit = amount((product.max ?? product.min) - projected);
+      addToCycle(cycles.at(-1), product.name, product.unit, deficit, end, product, "restock");
+      afterRestock = amount(projected + (comparePackages(deficit,product,lastPrices.get(product.id))[0]?.quantity ?? deficit));
+    }
+    return { productId: product.id, name: product.name, unit: product.unit, onHand, projected, afterRestock,
+      plannedOverMax: product.max != null && afterRestock > product.max && afterRestock > projected,
+      min: product.min, max: product.max, status: product.min != null && onHand < product.min ? "low"
+        : product.max != null && onHand > product.max ? "high" : "ok" };
+  });
+  const deadlines = stock.map(lot => ({
+    id: lot.id, name: lot.product.name, quantity: lot.quantity, unit: lot.product.unit, location: lot.location,
+    allocations:allocations.get(lot.id)||[], useDates:useDates.get(lot.id)||[], deadline: lot.deadline, availableOn: lot.availableOn, plannedUsed: used.get(lot.id) || 0, remaining: lot.left,
+    label: lot.label || "", expiresOn: lot.expiresOn || "", openedOn: lot.openedOn || "", afterOpeningUntil: lot.afterOpeningUntil || "",
+    status: !lot.deadline ? "none" : lot.deadline < today ? "expired" : lot.deadline <= isoAdd(today, 2) ? "soon" : "later"
+  })).sort((a, b) => (a.deadline || "9999").localeCompare(b.deadline || "9999") || a.availableOn.localeCompare(b.availableOn));
+  const shopping = cycles.map(({ lines, ...cycle }) => {
+    const rows = [...lines.values()].sort((a, b) => a.name.localeCompare(b.name, "pl"));
+    for (const line of rows) {
+      const spills = purchases.get(line.productId) || [];
+      line.reusedQuantity = amount(spills.filter(lot=>lot.availableOn>=cycle.start && lot.availableOn<=cycle.end).reduce((sum,lot)=>sum+lot.initial-lot.left,0));
+      line.remainingPackagesQuantity = amount(spills.filter(lot => lot.availableOn >= cycle.start && lot.availableOn <= cycle.end).reduce((sum, lot) => sum + lot.left, 0));
+    }
+    return { ...cycle, lines: rows, cost: rows.reduce((sum, line) => sum + (line.cost == null ? 0 : cents(line.cost)), 0) / 100,
+      unknownCosts: rows.filter(line => line.priceIncomplete).length };
+  });
+  const estimatedPurchases = shopping.reduce((sum, cycle) => sum + cents(cycle.cost), 0) / 100;
+  const spend = (budgetActual + receiptExpenses) / 100;
+  const priceHistory = registry.receipts.flatMap(receipt => receipt.lines.filter(line => line.quantity > 0).map(line => ({
+    date: receipt.date, shop: receipt.shop, name: line.name, productId: line.productId, unit: line.unit,
+    quantity: line.quantity, total: line.total, perUnit: line.total / line.quantity * (line.unit === "szt." ? 1 : 1000)
+  }))).sort((a, b) => b.date.localeCompare(a.date));
+  const ingredientBalance = [...balances.values()].sort((a, b) => a.name.localeCompare(b.name, "pl"));
+  return { week, today, historical, firstActiveDate, daily, warnings, shopping, inventory, deadlines, priceHistory, ingredientBalance,
+    budget: { limit: state.budget, legacy: budgetActual / 100, receiptExpenses: receiptExpenses / 100, receiptGross: receiptGross / 100,
+      actual: spend, estimatedPurchases, remaining: (cents(state.budget) - cents(spend)) / 100,
+      missingManualPrices: state.items.filter(item => item.bought && item.price == null).length,
+      unknownCosts: shopping.reduce((sum, cycle) => sum + cycle.unknownCosts, 0) } };
+}
+
+export function analyzeAcrossWeeks(week, state, registry, builtIns, today, calendar) {
+  const planByWeek = new Map(calendar.map(entry => [entry.week, entry.state]));
+  planByWeek.set(week,state);
+  const remaining = registry.stocks.map(lot => ({...lot}));
+  const allocations = new Map();
+  let selected;
+  for (const [date, plan] of [...planByWeek].sort(([a],[b]) => a.localeCompare(b))) {
+    const result = analyze(date,plan,{...registry,stocks:remaining},builtIns,today);
+    if(date===week) selected=result;
+    for(const entry of result.deadlines) {
+      if(!entry.allocations.length) continue;
+      allocations.set(entry.id,[...(allocations.get(entry.id)||[]),...entry.allocations]);
+    }
+    const used=new Map(result.deadlines.map(lot=>[lot.id,lot.remaining]));
+    for(const lot of remaining) if(used.has(lot.id)) lot.quantity=used.get(lot.id);
+  }
+  if ([...planByWeek.keys()].some(date=>date<week && isoAdd(date,6)>=today)) {
+    const physical=analyze(week,{...state,days:{}},registry,builtIns,today);
+    const selectedLots=new Map(selected.deadlines.map(row=>[row.id,row]));
+    selected.deadlines=physical.deadlines.map(row=>({
+      ...row,...selectedLots.get(row.id),quantity:row.quantity
+    }));
+    const counts=new Map(physical.inventory.map(row=>[row.productId,row]));
+    selected.inventory=selected.inventory.map(row=>({...row,onHand:counts.get(row.productId).onHand,status:counts.get(row.productId).status}));
+  }
+  selected.reservations=registry.stocks.map(lot=>{
+    const entries=allocations.get(lot.id)||[];
+    return {id:lot.id,allocations:entries,free:amount(lot.quantity-entries.reduce((sum,row)=>sum+row.quantity,0))};
+  });
+  return selected;
+}
+
+export function availableForMeal(reservation,day,slot) {
+  return reservation ? amount(reservation.free+reservation.allocations
+    .filter(row=>row.day===day && row.slot===slot).reduce((sum,row)=>sum+row.quantity,0)) : 0;
+}
+
+export function normalizeBarcode(input) {
+  if(typeof input!=="string") return null;
+  const code=input.trim();
+  if(!/^(?:\d{8}|\d{12}|\d{13}|\d{14})$/.test(code)) return null;
+  const digits=code.padStart(14,"0");
+  if(/^0+$/.test(digits)) return null;
+  const sum=[...digits].reduce((total,digit,index)=>total+Number(digit)*(index%2===0?3:1),0);
+  return sum%10===0 ? digits : null;
+}
+
+export const dashboardWidgets = {
+  today:"Posiłki dnia",
+  plan:"Plan posiłków",
+  deadlines:"Terminy partii",
+  shopping:"Najbliższy cykl zakupów",
+  warnings:"Reguły planowania",
+  budget:"Budżet tygodnia",
+  nutrition:"Wartości odżywcze",
+  restock:"Produkty poniżej MIN",
+  reserved:"Rezerwacje składników"
+};
+
+export function dashboardLayout(profile) {
+  const saved=profile.dashboardLayout || [];
+  const selected=new Set(saved.map(item=>item.key));
+  return [...saved,...Object.keys(dashboardWidgets).filter(key=>!selected.has(key)).map(key=>({key,visible:true}))];
+}
+
+export function recipeForMeal(meal,built,custom) {
+  if(!meal) return null;
+  if(meal.recipe) return built.find(recipe=>recipe.id===meal.recipe) || null;
+  const matches=[...custom,...built].filter(recipe=>recipe.name===meal.name);
+  return matches.length===1 ? matches[0] : null;
+}
+
+export function remainingTimerSeconds(end, now=Date.now()) {
+  return Math.max(0,Math.ceil((end-now)/1000));
+}
+
+export const noticeKinds = {
+  deadlines:"Terminy zapasów", shopping:"Zakupy", prep:"Meal prep",
+  budget:"Budżet", restock:"Zapasy poniżej MIN", plan:"Konflikty planu"
+};
+
+export function plannerNotices(analysis,registry,today) {
+  const muted=new Set(registry.profile.noticeMuted || []);
+  const notices=[];
+  const add=(kind,key,title,detail,route)=>{
+    if(!muted.has(kind)) notices.push({kind,id:kind+":"+key,title,detail,route});
+  };
+  for(const lot of analysis.deadlines) if(lot.status==="expired" || lot.status==="soon")
+    add("deadlines",lot.id+":"+lot.deadline+":"+lot.status,lot.name,
+      (lot.status==="expired"?"Termin minął · ":"Termin · ")+lot.deadline,"zapasy");
+  for(const cycle of analysis.shopping) if(cycle.lines.length && cycle.prepareOn<=today && cycle.end>=today) {
+    const active=cycle.start<=today;
+    add("shopping",cycle.start+":"+active,active?"Zaplanowane zakupy":"Przygotuj listę zakupów",
+      cycle.start+" – "+cycle.end,"zakupy");
+  }
+  for(const task of registry.prep) {
+    if(task.status==="planned" && task.prepOn<=today && task.useOn>=today)
+      add("prep",task.id+":"+task.prepOn,task.name,"Przygotowanie · "+task.prepOn,"prep");
+    if(task.status==="ready" && task.useOn===today)
+      add("prep",task.id+":"+task.useOn+":use",task.name,"Porcje zaplanowane dziś · "+task.portions,"prep");
+  }
+  if(analysis.budget.actual+analysis.budget.estimatedPurchases>analysis.budget.limit)
+    add("budget",analysis.week,"Przekroczenie budżetu tygodnia","Limit "+analysis.budget.limit+" PLN","budzet");
+  for(const product of analysis.inventory) if(product.status==="low")
+    add("restock",product.productId,product.name,"Stan poniżej MIN","zapasy");
+  for(const issue of analysis.warnings) if(issue.day>=today && ["portable","morning","alcohol","unit"].includes(issue.code))
+    add("plan",issue.day+":"+issue.code,issue.text,issue.day,"plan");
+  return [...new Map(notices.map(item=>[item.id,item])).values()];
+}
+
+export const wasteReasons = {
+  expired:"Przeterminowanie", spoiled:"Zepsucie", storage:"Niewłaściwe przechowywanie",
+  surplus:"Nadmierny zakup", leftovers:"Niewykorzystana porcja", changed:"Zmiana planów", other:"Inne"
+};
+
+export function summarizeWaste(entries,week) {
+  const end=isoAdd(week,6);
+  const items=entries.filter(item=>item.date>=week && item.date<=end).sort((a,b)=>b.date.localeCompare(a.date));
+  const reasons={};
+  let cost=0, unknownCost=0;
+  for(const item of items) {
+    reasons[item.reason]=(reasons[item.reason] || 0)+1;
+    if(item.cost==null) unknownCost++;
+    else cost+=cents(item.cost);
+  }
+  return {items,reasons,cost:cost/100,unknownCost};
+}
+
+export function searchTerms(value) {
+  return String(value ?? "").toLocaleLowerCase("pl").replace(/ł/g,"l")
+    .normalize("NFD").replace(/\p{M}/gu,"").trim().split(/\s+/).filter(Boolean);
+}
+
+export function matchesSearch(terms,...fields) {
+  const searchable=searchTerms(fields.filter(Boolean).join(" ")).join(" ");
+  return terms.length>0 && terms.every(term=>searchable.includes(term));
+}
+
+export function mealConsumption(registry,date,slot,entry) {
+  return registry.mealConsumption?.find(row=>row.id===date+"-"+slot && row.meal===JSON.stringify(entry)) || null;
+}
+
+export function consumedNutrition(week,plan,registry) {
+  const keys=["kcal","protein","fat","carbs","fiber"];
+  const days=Array.from({length:7},(_,offset)=>{
+    const date=isoAdd(week,offset);
+    const entries=[];
+    for(const [slot,meal] of Object.entries(plan.days[offset] || {})) {
+      const eaten=mealConsumption(registry,date,slot,meal);
+      if(!eaten) continue;
+      const source=meal.meta?.nutrition;
+      const nutrition=source && keys.every(key=>Number.isFinite(source[key]))
+        ? Object.fromEntries(keys.map(key=>[key,source[key]*eaten.portions/(meal.meta.portions || 1)]))
+        : null;
+      entries.push({slot:Number(slot),portions:eaten.portions,nutrition});
+    }
+    const known=entries.filter(item=>item.nutrition);
+    return {date,recorded_meals:entries.length,meals_with_nutrition:known.length,
+      subtotal:known.length?Object.fromEntries(keys.map(key=>[key,amount(known.reduce((sum,item)=>sum+item.nutrition[key],0))])):null};
+  });
+  return {week,days};
+}
+
+export function mealLocked(registry,date,slot) {
+  return registry.mealLocks?.some(lock=>lock.id===date+"-"+slot) ?? false;
+}
+
+export function receiptLineCents(lines) {
+  return lines.reduce((sum,line)=>sum+cents(line.total),0);
+}
+
+export function similarReceipt(receipts,receipt) {
+  const fingerprint=lines=>JSON.stringify(lines.map(line=>JSON.stringify([
+    nameKey(line.name),line.unit,amount(line.quantity),cents(line.total)
+  ])).sort());
+  const key=fingerprint(receipt.lines);
+  return receipts.some(other=>other.id!==receipt.id && other.date===receipt.date &&
+    nameKey(other.shop)===nameKey(receipt.shop) &&
+    (!nameKey(other.number || "") || !nameKey(receipt.number || "")) && fingerprint(other.lines)===key);
+}
+
+export const menuPriorities={
+  cost:"Koszt zakupów", time:"Czas przygotowania", stock:"Wykorzystanie zapasów"
+};
+
+export function comparePlanAnalysis(before,after,registry) {
+  function flattenPurchases(analysis) {
+    return new Map(analysis.shopping.flatMap(cycle=>cycle.lines.map(line=>[
+      JSON.stringify([cycle.start,line.productId || nameKey(line.name),line.unit]),
+      {cycle:cycle.start,name:line.name,unit:line.unit,quantity:line.purchaseQuantity,cost:line.cost,incomplete:line.priceIncomplete}
+    ])));
+  }
+  function flattenReservations(analysis) {
+    const lots=new Map(registry.stocks.map(lot=>[lot.id,lot]));
+    const products=new Map(registry.products.map(product=>[product.id,product]));
+    const rows=new Map();
+    for(const lot of analysis.reservations) {
+      const inventory=lots.get(lot.id);
+      const product=products.get(inventory?.productId);
+      if(!product) continue;
+      for(const allocation of lot.allocations) {
+        const key=JSON.stringify([lot.id,allocation.day,allocation.slot]);
+        const quantity=amount((rows.get(key)?.quantity || 0)+allocation.quantity);
+        rows.set(key,{lot_id:lot.id,label:inventory.label || "",name:product.name,unit:product.unit,date:allocation.day,
+          slot:allocation.slot,quantity});
+      }
+    }
+    return rows;
+  }
+  function differences(previous,next,includeCost=false) {
+    return [...new Set([...previous.keys(),...next.keys()])].flatMap(key=>{
+      const left=previous.get(key),right=next.get(key);
+      const {quantity,cost,incomplete,...identity}=right || left;
+      const from=left?.quantity ?? 0,to=right?.quantity ?? 0;
+      const oldCost=left ? left.cost : 0,newCost=right ? right.cost : 0;
+      const oldIncomplete=Boolean(left?.incomplete),newIncomplete=Boolean(right?.incomplete);
+      if(from===to && (!includeCost || (oldCost===newCost && oldIncomplete===newIncomplete))) return [];
+      return [{...identity,before:from,after:to,...(includeCost?{before_cost:oldCost,after_cost:newCost,
+        before_incomplete:oldIncomplete,after_incomplete:newIncomplete}:{})}];
+    });
+  }
+  return {
+    shopping:differences(flattenPurchases(before),flattenPurchases(after),true),
+    reservations:differences(flattenReservations(before),flattenReservations(after)),
+    budget:{before:before.budget.estimatedPurchases,after:after.budget.estimatedPurchases,
+      incomplete:Boolean(before.budget.unknownCosts || after.budget.unknownCosts)}
+  };
+}
+
+export function compareShopPrices(product,receipts,today) {
+  const aliases=new Set([product.name,...(product.aliases || [])].map(nameKey));
+  const shops=new Map();
+  for(const receipt of receipts) {
+    if(receipt.date>today) continue;
+    const matched=receipt.lines.filter(line=>line.quantity>0 && line.unit===product.unit &&
+      (line.productId ? line.productId===product.id : aliases.has(nameKey(line.name))));
+    if(!matched.length) continue;
+    const key=nameKey(receipt.shop);
+    let shop=shops.get(key);
+    if(shop && shop.date>receipt.date) continue;
+    if(!shop || shop.date<receipt.date) {
+      shop={shop:receipt.shop,date:receipt.date,quantity:0,totalCents:0};
+      shops.set(key,shop);
+    }
+    for(const line of matched) {
+      shop.quantity+=line.quantity;
+      shop.totalCents+=cents(line.total);
+    }
+  }
+  const unit=product.unit==="g"?"kg":product.unit==="ml"?"l":"szt.";
+  return [...shops.values()].map(({shop,date,totalCents,quantity})=>({
+    shop,date,unit,price:amount(totalCents/100/quantity*(unit==="szt."?1:1000))
+  })).sort((a,b)=>a.price-b.price || b.date.localeCompare(a.date) || a.shop.localeCompare(b.shop,"pl"));
+}
+
+export function cookingCostSummary(record) {
+  const costs=record.costs || [];
+  const known=costs.filter(row=>row.costCents!=null);
+  const knownCost=known.reduce((sum,row)=>sum+row.costCents,0);
+  return {known_cost:known.length?knownCost/100:null,unknown_lots:record.costs
+    ? costs.length-known.length : new Set(record.lots.map(row=>row.id)).size};
+}
+
+export function monthlyBudget(month,weeks,data) {
+  const within=date=>date.slice(0,7)===month;
+  const manual=weeks.filter(row=>within(row.week)).flatMap(row=>row.state.items).filter(item=>item.bought);
+  const receipts=data.receipts.filter(row=>within(row.date) && !row.alreadyCounted);
+  const cooked=(data.cooks||[]).filter(row=>within(row.id)).map(cookingCostSummary);
+  const waste=(data.waste||[]).filter(row=>within(row.date));
+  const manualCents=manual.reduce((sum,row)=>sum+cents(row.price ?? 0),0);
+  const receiptCents=receipts.reduce((sum,row)=>sum+receiptLineCents(row.lines),0);
+  const knownCooking=cooked.filter(row=>row.known_cost!=null);
+  const knownWaste=waste.filter(row=>row.cost!=null);
+  return {month,spent:(manualCents+receiptCents)/100,manual:manualCents/100,receipts:receiptCents/100,
+    unpriced_purchases:manual.filter(row=>row.price==null).length,
+    cooking:knownCooking.length?knownCooking.reduce((sum,row)=>sum+cents(row.known_cost),0)/100:null,
+    unpriced_lots:cooked.reduce((sum,row)=>sum+row.unknown_lots,0),
+    waste:knownWaste.length?knownWaste.reduce((sum,row)=>sum+cents(row.cost),0)/100:null,
+    unpriced_losses:waste.length-knownWaste.length};
+}
