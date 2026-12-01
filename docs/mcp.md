@@ -159,3 +159,7 @@ get_cooking_costs zwraca koszty zapisanego rozchodu składników z podziałem na
 ### NutriChef 2.29
 
 get_monthly_budget przyjmuje opcjonalny month w formacie RRRR-MM. Paragony są przypisane według daty zakupu, a ręczne pozycje według poniedziałku tygodnia, ponieważ nie mają własnej daty. Koszty gotowania i strat są prezentowane obok wydatków, bez ponownego doliczania.
+
+### NutriChef 2.30
+
+get_monthly_calendar przyjmuje opcjonalny month jako RRRR-MM. Zwraca wszystkie daty miesiąca wraz z poniedziałkiem tygodnia, indeksem dnia i wpisanymi posiłkami oraz ich blokadami. Wynik obejmuje tygodnie zaczynające się w poprzednim miesiącu.

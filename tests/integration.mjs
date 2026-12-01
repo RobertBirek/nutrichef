@@ -40,7 +40,7 @@ test("migracja zachowuje dotychczasowe dane i cztery narzędzia MCP", async () =
   const result = await rpc("tools/list");
   assert.deepEqual(result.tools.slice(0, 4).map(entry => entry.name),
     ["get_week", "list_recipes", "update_meals", "update_shopping"]);
-  assert.equal(result.tools.length, 41);
+  assert.equal(result.tools.length, 42);
   assert.deepEqual((await rpc("server/discover")).supportedVersions, ["2026-07-28"]);
   assert.equal((await tool("get_week", { week })).revision, 4);
   assert.ok((await tool("list_recipes", {})).recipes.length > 0);
@@ -735,4 +735,17 @@ test("miesięczne wydatki używają dat paragonów i tygodni ręcznych zakupów 
   const dec=(await tool("get_monthly_budget",{month:"2026-12"},who)).data;
   assert.deepEqual([dec.spent,dec.manual,dec.receipts],[8,0,8]);
   assert.equal((await tool("get_monthly_budget",{month:"2026-12"},"other_budget")).data.spent,0);
+});
+
+test("widok miesiąca obejmuje tydzień z poprzedniego miesiąca i izoluje konta",async()=>{
+  const who="calendar_month_fixture";
+  const meal={recipe:"",name:"Danie",ingredients:[]};
+  const state={budget:400,items:[],days:{0:{2:meal},1:{2:meal}}};
+  await request(apiWeek,"PUT",{revision:0,state},who);
+  const dec=await tool("get_monthly_calendar",{month:"2026-12"},who);
+  assert.equal(dec.data.days.length,31);
+  assert.deepEqual(dec.data.days[0],{date:"2026-12-01",week,day:1,meals:[{slot:2,name:"Danie",locked:false}]});
+  const leap=await tool("get_monthly_calendar",{month:"2028-02"},who);
+  assert.equal(leap.data.days.length,29);
+  assert.equal((await tool("get_monthly_calendar",{month:"2026-12"},"other_calendar")).data.days[0].meals.length,0);
 });

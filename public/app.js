@@ -879,6 +879,17 @@ document.addEventListener("click", event => {
     autoMenuForm(start,starts);
 
   }
+  if(selected==="month-view") {
+    void openMonthCalendar(data.month || isoAdd(settings.week,settings.day).slice(0,7)).catch(error=>dialogError(error.message));
+  }
+  if(selected==="open-month-day") {
+    settings.week=data.week;
+    settings.day=Number(data.day);
+    settings.weekView=false;
+    modal.close();
+    render();
+    void load();
+  }
   if(selected==="week-view" || selected==="open-plan-day") {
     settings.weekView=selected==="week-view"?!settings.weekView:false;
     if(selected==="open-plan-day") settings.day=Number(data.value);
@@ -1493,4 +1504,29 @@ function planChangesMarkup(changes) {
       price(row.before_cost,row.before_incomplete)+" → "+price(row.after_cost,row.after_incomplete)))+"</details>"+
     "<details><summary>Zmiany rezerwacji ("+reservations.length+")</summary>"+
     list(reservations.map(row=>dayLabel(row.date)+" · "+slots[row.slot]+" · "+row.name+(row.label?" · "+row.label:"")+" · "+quantity(row)))+"</details>";
+}
+
+
+async function openMonthCalendar(month) {
+  showDialog("Widok miesiąca","<p id='month-loading' role='status'>Wczytuję jadłospis…</p>");
+  const marker=$("month-loading");
+  const report=await callPlanning("get_monthly_calendar",{month});
+  if(!modal.open || !marker.isConnected) return;
+  const [year,index]=month.split("-").map(Number);
+  const shift=step=>new Date(Date.UTC(year,index-1+step,1)).toISOString().slice(0,7);
+  const title=new Intl.DateTimeFormat("pl-PL",{month:"long",year:"numeric",timeZone:"UTC"})
+    .format(new Date(month+"-01T12:00Z"));
+  const navigation='<div class="toolbar">'+
+    (shift(-1).startsWith("20")?action("Poprzedni miesiąc","month-view",{month:shift(-1)}):"")+
+    (shift(1).startsWith("20")?action("Następny miesiąc","month-view",{month:shift(1)}):"")+"</div>";
+  const weekdays=["Pon","Wt","Śr","Czw","Pt","Sob","Nd"].map(day=>"<span>"+day+"</span>").join("");
+  const offset='<span aria-hidden="true"></span>'.repeat(report.days[0].day);
+  const cells=report.days.map(row=>{
+    const names=row.meals.map(meal=>slots[meal.slot]+" "+meal.name+(meal.locked?" (zablokowane)":"")).join(", ");
+    const label=row.date+(names?" · "+names:" · Brak posiłków");
+    return `<button class="day" type="button" data-action="open-month-day" data-week="${h(row.week)}"
+      data-day="${row.day}" aria-label="${h(label)}"${row.date===today?' aria-current="date"':""}>
+      <b>${Number(row.date.slice(-2))}</b><small>${row.meals.length || "–"}</small></button>`;
+  }).join("");
+  showDialog(title,navigation+'<div class="month-calendar">'+weekdays+offset+cells+"</div>");
 }

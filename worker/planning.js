@@ -15,9 +15,11 @@ const mealConsumptionRecord=schema({date:dateValue,slot:integer(0,4),meal:string
 const mealLockRecord=schema({date:dateValue,slot:integer(0,4)});
 const openingInput={lot_id:idValue,opened_on:dateValue,after_opening_until:optional(dateValue),expected_revision:revisionField};
 const cookingCostShape=schema({lotId:idValue,quantity:measure,costCents:optional(integer(0,Number.MAX_SAFE_INTEGER))});
+const monthlyInput=schema({month:{type:"string",pattern:"^20[0-9]{2}-(0[1-9]|1[0-2])$"}},[]);
 const planningTools = [
+  ["get_monthly_calendar","Pokaż posiłki z dni wybranego miesiąca",monthlyInput],
   ["get_monthly_budget","Podsumuj wydatki zakupowe, zużycie składników i straty w miesiącu",
-    schema({month:{type:"string",pattern:"^20[0-9]{2}-(0[1-9]|1[0-2])$"}},[])],
+    monthlyInput],
   ["get_cooking_costs","Pokaż koszty zapisanego rozchodu składników w tygodniu",schema({week:weekField},[])],
   ["preview_open_package","Sprawdź wpływ otwarcia partii na termin i rezerwacje",schema(openingInput)],
   ["open_package","Zapisz otwarcie partii po sprawdzeniu podglądu",schema({...openingInput,calendar_revision:revisionField,date:dateValue})],
@@ -71,6 +73,28 @@ async function planningCall(db,user,name,args) {
 }
 
 async function planningData(db,user,name,args) {
+  if(name==="get_monthly_calendar") {
+    const month=args.month ?? todayInPoland().toISOString().slice(0,7);
+    const start=month+"-01";
+    const [year,index]=month.split("-").map(Number);
+    const length=new Date(Date.UTC(year,index,0)).getUTCDate();
+    const [weeks,registry]=await Promise.all([
+      db.prepare("SELECT week,state FROM nutrichef_weeks WHERE user_id=? AND week BETWEEN ? AND ?")
+        .bind(user,reservationStart(start),month+"-31").all(),
+      readRegistry(db,user)
+    ]);
+    const plans=new Map(weeks.results.map(row=>[row.week,JSON.parse(row.state)]));
+    const days=Array.from({length},(_,index)=>{
+      const date=isoAdd(start,index);
+      const week=reservationStart(date);
+      const day=(new Date(date+"T12:00Z").getUTCDay()+6)%7;
+      const meals=Object.entries(plans.get(week)?.days[day] || {}).map(([slot,meal])=>({
+        slot:Number(slot),name:meal.name,locked:mealLocked(registry.data,date,slot)
+      }));
+      return {date,week,day,meals};
+    });
+    return {month,days};
+  }
   if(name==="get_monthly_budget") {
     const month=args.month ?? todayInPoland().toISOString().slice(0,7);
     const [registry,weeks]=await db.batch([
@@ -132,7 +156,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.29.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.30.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));

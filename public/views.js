@@ -129,7 +129,7 @@ function calendar(ctx) {
     ${qty(day.nutrition.kcal)} kcal · B ${qty(day.nutrition.protein)} g · T ${qty(day.nutrition.fat)} g · W ${qty(day.nutrition.carbs)} g · błonnik ${qty(day.nutrition.fiber)} g</p>`
     : empty("Brak danych odżywczych dla tego dnia.");
   const heading=head("Jadłospis",action("Symuluj zmianę","plan-simulation")+action("Ułóż menu","auto-menu")+
-    action(ctx.weekView?"Widok dnia":"Widok tygodnia","week-view")+
+    action(ctx.weekView?"Widok dnia":"Widok tygodnia","week-view")+action("Widok miesiąca","month-view")+
     (!ctx.weekView && Object.keys(records).length?action("Kopiuj dzień","copy-day"):""))+period(ctx);
   if(ctx.weekView) return heading+'<div class="grid two">'+ctx.analysis.daily.map((item,index)=>
     card(shortDays[index]+" · "+dayLabel(item.day),list(slots.flatMap((label,slot)=>{
