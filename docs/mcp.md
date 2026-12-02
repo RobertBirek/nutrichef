@@ -183,3 +183,7 @@ Wagi generatora przyjmują opcjonalne variety i leftovers od 0 do 100. variety p
 ### NutriChef 2.35
 
 Profil przyjmuje menuWeights zgodne z polami weights generatora. Przekazanie null usuwa zapisane preferencje. Pominięcie pola w starszej edycji zachowuje ustawienia. generate_menu w trybie weighted może użyć zapisanych wag, jeśli wywołanie nie podaje własnych.
+
+### NutriChef 2.36
+
+Wynik generate_menu w trybie weighted zawiera weights_source o wartości profile lub request, zależnie od źródła wag.

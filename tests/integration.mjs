@@ -819,6 +819,10 @@ test("generator korzysta z zapisanych wag, a starsza edycja profilu je zachowuje
   const target=isoAdd(now,7);
   const result=await tool("generate_menu",{week:target,week_revision:0,expected_revision:2,start:target,days:2,priority:"weighted"},who);
   assert.deepEqual(result.data.weights,menuWeights);
+  assert.equal(result.data.weights_source,"profile");
+  const override=await tool("generate_menu",{week:target,week_revision:0,expected_revision:2,start:target,days:2,priority:"weighted",weights:{...menuWeights,time:80}},who);
+  assert.equal(override.data.weights_source,"request");
+  assert.equal(override.data.weights.time,80);
   assert.equal((await tool("write_registry",{...save,expected_revision:2,record:{...profile,menuWeights:null}},who)).revision,3);
   assert.equal((await tool("get_registry",{collection:"profile"},who)).records[0].menuWeights,null);
 });

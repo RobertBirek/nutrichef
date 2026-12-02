@@ -669,9 +669,13 @@ document.addEventListener("submit", event => {
       const automatic=data.form==="auto-preview";
       const copying=data.form==="copy-preview";
       const moving=data.form==="move-preview";
+      const weights=automatic && s("priority")==="weighted"
+        ? Object.fromEntries(Object.keys(defaultMenuWeights).map(key=>[key,n(key+"Weight")])) : null;
+      const savedWeights=registry.data.profile.menuWeights;
+      const useSaved=weights && savedWeights && Object.keys(weights).every(key=>weights[key]===(savedWeights[key] ?? 0));
       const proposed = await callPlanning(automatic?"generate_menu":copying?"simulate_copy_day":moving?"simulate_move_meal":"simulate_plan", {
         week: data.week, week_revision: Number(data.revision), expected_revision: Number(data.reg),
-        ...(automatic?{start:s("autoStart"),days:n("days"),priority:s("priority"),...(s("priority")==="weighted"?{weights:{cost:n("costWeight"),time:n("timeWeight"),stock:n("stockWeight"),variety:n("varietyWeight"),leftovers:n("leftoversWeight")}}:{})}:copying?{source:data.source,destination:s("destination")}:moving?{source:data.source,destination:s("destination"),source_slot:Number(data.slot),destination_slot:n("destinationSlot")}:{changes:[{date:s("date"),meal:s("meal"),recipe_id:s("recipe")}]})
+        ...(automatic?{start:s("autoStart"),days:n("days"),priority:s("priority"),...(weights && !useSaved?{weights}:{})}:copying?{source:data.source,destination:s("destination")}:moving?{source:data.source,destination:s("destination"),source_slot:Number(data.slot),destination_slot:n("destinationSlot")}:{changes:[{date:s("date"),meal:s("meal"),recipe_id:s("recipe")}]})
       });
       const lines = [...proposed.conflicts, ...proposed.warnings.map(w=>w.text)];
       const dates=automatic?Array.from({length:n("days")},(_,i)=>isoAdd(s("autoStart"),i)):copying?[s("destination")]:moving?[...new Set([data.source,s("destination")])]:[];
@@ -690,7 +694,11 @@ document.addEventListener("submit", event => {
         });
         return "<details><summary>"+h(dayLabel(day))+"</summary><ul>"+rows.join("")+"</ul></details>";
       }).join("");
-      const body = (automatic?"<p>Priorytet · "+h(menuPriorities[proposed.priority])+"</p>":"")+menu+
+      const weightSummary=proposed.weights
+        ? "<p>"+h(proposed.weights_source==="profile"?"Wagi z profilu":"Wagi tej propozycji")+"</p><ul>"+
+          Object.entries(menuWeightLabels).map(([key,label])=>"<li>"+h(label)+" · "+h(proposed.weights[key] ?? 0)+"</li>").join("")+"</ul>"
+        : "";
+      const body = (automatic?"<p>Priorytet · "+h(menuPriorities[proposed.priority])+"</p>":"")+weightSummary+menu+
         planChangesMarkup(proposed.changes)+
         (lines.length?"<ul>"+lines.map(l=>"<li>"+h(l)+"</li>").join("")+"</ul>":"");
       keepDialog = true;

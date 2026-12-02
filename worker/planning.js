@@ -166,7 +166,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.35.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.36.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -233,7 +233,7 @@ async function planningData(db,user,name,args) {
   const warnings=[...analysis.warnings];
   if(analysis.budget.unknownCosts || analysis.budget.missingManualPrices) warnings.push({code:"unknown_prices",text:"Część zakupów nie ma znanej ceny."});
   if(unfilled.length) warnings.push({code:"unfilled",text:"Brak pasujących przepisów dla "+unfilled.length+" pozycji."});
-  const result={...(name==="generate_menu"?{priority,recommendations,...(weights?{weights}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
+  const result={...(name==="generate_menu"?{priority,recommendations,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
     balance:analysis.ingredientBalance,shopping:analysis.shopping,budget:analysis.budget,daily:analysis.daily,inventory:analysis.inventory};
   if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid) {
     result.simulation_id=crypto.randomUUID();
