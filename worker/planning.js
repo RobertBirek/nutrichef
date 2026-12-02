@@ -17,6 +17,8 @@ const openingInput={lot_id:idValue,opened_on:dateValue,after_opening_until:optio
 const cookingCostShape=schema({lotId:idValue,quantity:measure,costCents:optional(integer(0,Number.MAX_SAFE_INTEGER))});
 const monthlyInput=schema({month:{type:"string",pattern:"^20[0-9]{2}-(0[1-9]|1[0-2])$"}},[]);
 const planningTools = [
+  ["simulate_copy_week","Skopiuj posiłki na wolne miejsca innego tygodnia",
+    schema({...motion,source_week:weekField,source_revision:revisionField})],
   ["get_monthly_calendar","Pokaż posiłki z dni wybranego miesiąca",monthlyInput],
   ["get_monthly_budget","Podsumuj wydatki zakupowe, zużycie składników i straty w miesiącu",
     monthlyInput],
@@ -53,7 +55,7 @@ const planningTools = [
   })]
 ].map(([name,description,inputSchema])=>({
   name, title:description, description,inputSchema,
-  annotations:{readOnlyHint:!["commit_plan","simulate_plan","generate_menu","log_food_waste","restore_recipe_version","record_meal_consumption","set_meal_lock","simulate_copy_day","simulate_move_meal","transfer_stock","open_package"].includes(name),openWorldHint:false}
+  annotations:{readOnlyHint:!["commit_plan","simulate_plan","generate_menu","log_food_waste","restore_recipe_version","record_meal_consumption","set_meal_lock","simulate_copy_day","simulate_move_meal","simulate_copy_week","transfer_stock","open_package"].includes(name),openWorldHint:false}
 }));
 
 async function planningCall(db,user,name,args) {
@@ -156,7 +158,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.30.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.31.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -173,6 +175,28 @@ async function planningData(db,user,name,args) {
 
   const today=todayInPoland().toISOString().slice(0,10);
   const calendar=await readReservationCalendar(db,user,today);
+  let source;
+  const copied=[];
+  if(name==="simulate_copy_week") {
+    weekDate(args.source_week);
+    check(args.source_week!==week,"Wybierz inny tydzień docelowy.");
+    const original=await readWeek(db,user,args.source_week);
+    requireRevision(original,args.source_revision);
+    source={week:args.source_week,revision:original.revision};
+    for(const [day,entries] of Object.entries(original.state.days)) {
+      const date=isoAdd(week,Number(day));
+      if(date<today) continue;
+      const target=proposed.days[day] ??= {};
+      for(const [slot,meal] of Object.entries(entries)) {
+        const id=date+"-"+slot;
+        if(target[slot] || mealLocked(registry.data,date,slot) ||
+          registry.data.cooks?.some(row=>row.id===id) || registry.data.mealConsumption?.some(row=>row.id===id)) continue;
+        target[slot]=structuredClone(meal);
+        copied.push({date,slot:Number(slot),name:meal.name});
+      }
+    }
+    check(copied.length,"Brak wolnych miejsc do skopiowania.");
+  }
   const recommendations=[];
   const priority=args.priority ?? "cost";
   const unfilled=name==="generate_menu"
@@ -181,7 +205,7 @@ async function planningData(db,user,name,args) {
       ? (copyPlanDay(proposed,week,args.source,args.destination),[])
       : name==="simulate_move_meal"
         ? (movePlanMeal(proposed,registry.data,args),[])
-        : (applyMeals(proposed,week,args.changes),[]);
+        : source?[]:(applyMeals(proposed,week,args.changes),[]);
   const state=cleanWeek(proposed);
   const analysis=analyzeAcrossWeeks(week,state,registry.data,recipes,today,calendar);
   const previous=analyzeAcrossWeeks(week,old.state,registry.data,recipes,today,calendar);
@@ -196,14 +220,14 @@ async function planningData(db,user,name,args) {
   const warnings=[...analysis.warnings];
   if(analysis.budget.unknownCosts || analysis.budget.missingManualPrices) warnings.push({code:"unknown_prices",text:"Część zakupów nie ma znanej ceny."});
   if(unfilled.length) warnings.push({code:"unfilled",text:"Brak pasujących przepisów dla "+unfilled.length+" pozycji."});
-  const result={...(name==="generate_menu"?{priority,recommendations}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
+  const result={...(name==="generate_menu"?{priority,recommendations}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
     balance:analysis.ingredientBalance,shopping:analysis.shopping,budget:analysis.budget,daily:analysis.daily,inventory:analysis.inventory};
-  if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal"].includes(name) && result.valid) {
+  if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid) {
     result.simulation_id=crypto.randomUUID();
     await db.batch([
       db.prepare("DELETE FROM nutrichef_plan_runs WHERE user_id=? AND expires_at <= unixepoch()").bind(user),
       db.prepare("INSERT INTO nutrichef_plan_runs (user_id,id,week,week_revision,registry_revision,state,expires_at) VALUES (?,?,?,?,?,?,unixepoch()+3600)")
-        .bind(user,result.simulation_id,week,old.revision,registry.revision,JSON.stringify({plan:state,today,calendarRevision:calendar.reduce((sum,row)=>sum+row.revision,0)}))
+        .bind(user,result.simulation_id,week,old.revision,registry.revision,JSON.stringify({plan:state,today,source,calendarRevision:calendar.reduce((sum,row)=>sum+row.revision,0)}))
     ]);
   }
   return result;
@@ -227,6 +251,8 @@ async function commitSimulation(db,user,args) {
     if(proposal.today!==today) throw new RequestError("Wykonaj ponowną symulację dla bieżącej daty.",409);
     await commitChanges(db,user,run.week,"Zapis symulacji planu",{old,state:proposal.plan},null,null,[
       guardReservationCalendar(db,user,today,[{revision:proposal.calendarRevision}]),
+      ...(proposal.source?[db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_weeks WHERE user_id=? AND week=?),0)=? THEN 1 ELSE json('stale revision') END")
+        .bind(user,proposal.source.week,proposal.source.revision)]:[]),
       db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_registry WHERE user_id=?),0)=? THEN 1 ELSE json('stale revision') END").bind(user,run.registry_revision),
       db.prepare("SELECT CASE WHEN EXISTS (SELECT 1 FROM nutrichef_plan_runs WHERE user_id=? AND id=? AND commit_key IS NULL AND expires_at>unixepoch()) THEN 1 ELSE json('stale revision') END").bind(user,run.id),
       db.prepare("UPDATE nutrichef_plan_runs SET commit_key=? WHERE user_id=? AND id=?").bind(args.idempotency_key,user,run.id)

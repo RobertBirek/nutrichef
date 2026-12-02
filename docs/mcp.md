@@ -163,3 +163,7 @@ get_monthly_budget przyjmuje opcjonalny month w formacie RRRR-MM. Paragony są p
 ### NutriChef 2.30
 
 get_monthly_calendar przyjmuje opcjonalny month jako RRRR-MM. Zwraca wszystkie daty miesiąca wraz z poniedziałkiem tygodnia, indeksem dnia i wpisanymi posiłkami oraz ich blokadami. Wynik obejmuje tygodnie zaczynające się w poprzednim miesiącu.
+
+### NutriChef 2.31
+
+simulate_copy_week przyjmuje week i week_revision tygodnia docelowego, source_week i source_revision tygodnia źródłowego oraz expected_revision rejestru. Kopiuje posiłki od dzisiejszej daty do wolnych miejsc, zachowując istniejące wpisy, zakupowy budżet i listę zakupów. commit_plan sprawdza także aktualność źródła.

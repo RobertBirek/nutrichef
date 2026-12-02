@@ -638,6 +638,21 @@ document.addEventListener("submit", event => {
       setTimeout(()=>URL.revokeObjectURL(url),1000);
       return "Przygotowano kopię JSON.";
     }
+    if(data.form==="copy-week-preview") {
+      const week=s("destination");
+      const target=await readWeek(week);
+      const result=await callPlanning("simulate_copy_week",{week,week_revision:target.revision,expected_revision:Number(data.reg),
+        source_week:data.source,source_revision:Number(data.revision)});
+      const menu="<ul>"+result.copied.map(row=>"<li>"+h(dayLabel(row.date)+" · "+slots[row.slot]+" · "+row.name)+"</li>").join("")+"</ul>";
+      const messages=[...result.conflicts,...result.warnings.map(item=>item.text)];
+      const body="<p>Posiłki do dodania: "+result.copied.length+"</p>"+menu+planChangesMarkup(result.changes)+
+        (messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
+      keepDialog=true;
+      if(result.valid) form("Podgląd kopiowania tygodnia","plan-commit",body,{
+        data:{simulation:result.simulation_id,key:crypto.randomUUID()},submit:"Zapisz w tygodniu docelowym"});
+      else showDialog("Konflikt planu",body);
+      return "Sprawdzono propozycję.";
+    }
     if (["plan-preview","auto-preview","copy-preview","move-preview"].includes(data.form)) {
       const automatic=data.form==="auto-preview";
       const copying=data.form==="copy-preview";
@@ -903,6 +918,15 @@ document.addEventListener("click", event => {
       select("Dzień docelowy","destination",source,shortPlanDays())+
       select("Posiłek docelowy","destinationSlot",slot,slots.map((label,i)=>[i,label])),
       {data:{source,slot,week:settings.week,revision:active().revision,reg:registry.revision},submit:"Pokaż podgląd"});
+  }
+  if(selected==="copy-week") {
+    const source=settings.week;
+    const start=source<activeWeek?activeWeek:isoAdd(source,7);
+    const targets=Array.from({length:8},(_,index)=>isoAdd(start,index*7)).map(week=>[week,dayLabel(week)+" – "+dayLabel(isoAdd(week,6))]);
+    form("Kopiuj tydzień","copy-week-preview",
+      select("Tydzień docelowy","destination",targets[0][0],targets)+
+      "<p>Planer uzupełni wolne miejsca od dzisiaj.</p>",
+      {data:{source,revision:active().revision,reg:registry.revision},submit:"Pokaż podgląd"});
   }
   if(selected==="copy-day") {
     const source=isoAdd(settings.week,settings.day);

@@ -40,7 +40,7 @@ test("migracja zachowuje dotychczasowe dane i cztery narzędzia MCP", async () =
   const result = await rpc("tools/list");
   assert.deepEqual(result.tools.slice(0, 4).map(entry => entry.name),
     ["get_week", "list_recipes", "update_meals", "update_shopping"]);
-  assert.equal(result.tools.length, 42);
+  assert.equal(result.tools.length, 43);
   assert.deepEqual((await rpc("server/discover")).supportedVersions, ["2026-07-28"]);
   assert.equal((await tool("get_week", { week })).revision, 4);
   assert.ok((await tool("list_recipes", {})).recipes.length > 0);
@@ -748,4 +748,25 @@ test("widok miesiąca obejmuje tydzień z poprzedniego miesiąca i izoluje konta
   const leap=await tool("get_monthly_calendar",{month:"2028-02"},who);
   assert.equal(leap.data.days.length,29);
   assert.equal((await tool("get_monthly_calendar",{month:"2026-12"},"other_calendar")).data.days[0].meals.length,0);
+});
+
+test("kopiowanie tygodnia zachowuje zakupy i wpisane dania oraz sprawdza źródło",async()=>{
+  const who="copy_week_fixture";
+  const {week:current}=await tool("get_week",{},who);
+  const source=isoAdd(current,-7), target=isoAdd(current,7);
+  const meal=name=>({recipe:"",name,ingredients:[]});
+  const save=(week,state)=>request("/api/weeks/"+week,"PUT",{revision:0,state},who);
+  await save(source,{budget:100,items:[],days:{0:{0:meal("Kopia"),2:meal("Źródło")}}});
+  await save(target,{budget:400,items:[{name:"Zakup",bought:true,price:8}],days:{0:{2:meal("Cel")}}});
+  const args={week:target,week_revision:1,expected_revision:0,source_week:source,source_revision:1};
+  const preview=await tool("simulate_copy_week",args,who);
+  assert.deepEqual(preview.data.copied,[{date:target,slot:0,name:"Kopia"}]);
+  assert.equal(preview.data.plan.days[0][2].name,"Cel");
+  assert.equal(preview.data.plan.items[0].bought,true);
+  assert.equal(preview.data.plan.budget,400);
+  const commit=run=>tool("commit_plan",{simulation_id:run.data.simulation_id,idempotency_key:"copy-week"},who);
+  await tool("update_meals",{week:source,expected_revision:1,changes:[{date:source,meal:"sniadanie",name:"Nowe"}]},who);
+  assert.equal((await commit(preview)).error.code,"REVISION_CONFLICT");
+  assert.equal((await commit(await tool("simulate_copy_week",{...args,source_revision:2},who))).success,true);
+  assert.equal((await tool("get_week",{week:target},who)).menu[0].name,"Nowe");
 });
