@@ -9,10 +9,11 @@ const week = "2026-11-30";
 const apiWeek = "/api/weeks/" + week;
 const user = "test_owner";
 const existing = { budget: 390, days: { 0: { 0: { recipe: "owsianka", name: "Owsianka" } } }, items: [] };
+const sqlite = new DatabaseSync(":memory:");
 const env = testDatabase(sqlite => {
   sqlite.prepare("INSERT INTO nutrichef_weeks (user_id, week, revision, state) VALUES (?, ?, ?, ?)")
     .run(user, week, 4, JSON.stringify(existing));
-});
+}, sqlite);
 
 async function request(path, method = "GET", data, identity = user, extraHeaders = {}) {
   const headers = { "Content-Type": "application/json", ...extraHeaders };
@@ -834,4 +835,60 @@ test("generator korzysta z zapisanych wag, a starsza edycja profilu je zachowuje
   assert.equal(override.data.weights.time,80);
   assert.equal((await tool("write_registry",{...save,expected_revision:2,record:{...profile,menuWeights:null}},who)).revision,3);
   assert.equal((await tool("get_registry",{collection:"profile"},who)).records[0].menuWeights,null);
+});
+
+
+test("przekroczenie budżetu przez całe opakowanie blokuje zatwierdzenie planu", async () => {
+  const owner = "over_budget_fixture";
+  const { week: current } = await tool("get_week", {}, owner);
+  const target = isoAdd(current, 7);
+  const path = "/api/weeks/" + target;
+  const initial = { budget: 10, days: {}, items: [{ name: "Zakup", bought: true, price: 4 }] };
+  assert.equal((await request(path, "PUT", { revision: 0, state: initial }, owner)).status, 200);
+  const saved = (await request(path, "GET", undefined, owner)).data;
+  const created = await tool("write_registry", { collection: "products", operation: "upsert",
+    expected_revision: 0, record: { ...product, packSize: 500, packPrice: 8, min: null, max: null } }, owner);
+  assert.equal(created.revision, 1);
+
+  const proposal = await tool("simulate_plan", { week: target, week_revision: saved.revision,
+    expected_revision: 1, changes: [{ date: target, meal: "obiad", name: "Ryż",
+      ingredients: [{ name: "Ryż", quantity: 100, unit: "g" }] }] }, owner);
+  assert.equal(proposal.success, true, JSON.stringify(proposal));
+  assert.equal(proposal.data.budget.actual, 4);
+  assert.equal(proposal.data.budget.estimatedPurchases, 8);
+  assert.equal(proposal.data.valid, false);
+  assert.ok(proposal.data.conflicts.includes("Znane wydatki przekraczają limit budżetu."));
+  assert.equal(proposal.data.simulation_id, undefined);
+  assert.deepEqual((await request(path, "GET", undefined, owner)).data, saved);
+});
+
+test("awaria zapisu historii cofa plan i klucz zatwierdzenia", async () => {
+  const owner = "rollback_fixture";
+  const before = (await request(apiWeek, "GET", undefined, owner)).data;
+  const proposal = await tool("simulate_plan", { week, week_revision: before.revision, expected_revision: 0,
+    changes: [{ date: week, meal: "obiad", name: "Plan testowy" }] }, owner);
+  assert.ok(proposal.data.simulation_id);
+  const commit = { simulation_id: proposal.data.simulation_id, idempotency_key: "rollback-retry" };
+
+  sqlite.exec(`
+    CREATE TRIGGER reject_fixture_history BEFORE INSERT ON nutrichef_history
+    WHEN NEW.user_id = 'rollback_fixture'
+      AND (SELECT revision FROM nutrichef_weeks WHERE user_id = NEW.user_id AND week = NEW.week) = 1
+      AND EXISTS (SELECT 1 FROM nutrichef_plan_runs WHERE user_id = NEW.user_id AND commit_key = 'rollback-retry')
+    BEGIN SELECT RAISE(ABORT, 'fixture history failure'); END
+  `);
+  try {
+    assert.equal((await tool("commit_plan", commit, owner)).success, false);
+    assert.deepEqual((await request(apiWeek, "GET", undefined, owner)).data, before);
+    assert.equal((await tool("get_history", {}, owner)).events.length, 0);
+    const run = sqlite.prepare("SELECT commit_key FROM nutrichef_plan_runs WHERE user_id = ? AND id = ?")
+      .get(owner, commit.simulation_id);
+    assert.equal(run.commit_key, null);
+  } finally {
+    sqlite.exec("DROP TRIGGER reject_fixture_history");
+  }
+
+  assert.equal((await tool("commit_plan", commit, owner)).data.revision, 1);
+  assert.equal((await request(apiWeek, "GET", undefined, owner)).data.revision, 1);
+  assert.equal((await tool("get_history", {}, owner)).events.length, 1);
 });
