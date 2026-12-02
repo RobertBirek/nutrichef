@@ -98,8 +98,8 @@ export function analyze(week, state, registry, builtIns, today) {
     }
   }
 
-  function useStock(pool, productId, day, needed, track, slot) {
-    for (const lot of pool.filter(x => x.product.id === productId && x.availableOn <= day &&
+  function useStock(pool, productId, day, needed, track, slot, neededBy=day) {
+    for (const lot of pool.filter(x => x.product.id === productId && x.availableOn <= neededBy &&
         (!x.deadline || x.deadline >= day) && x.left > 0)
       .sort((a, b) => (a.deadline || "9999").localeCompare(b.deadline || "9999") || a.availableOn.localeCompare(b.availableOn))) {
       const quantity = Math.min(needed, lot.left);
@@ -153,24 +153,19 @@ export function analyze(week, state, registry, builtIns, today) {
     const day = isoAdd(week, index);
     const slots = state.days[index] || {};
     const entries = Object.entries(slots);
-    const cycle = cycles.find(item => item.start <= day && day <= item.end);
     const nutrition = { kcal: 0, protein: 0, fat: 0, carbs: 0, fiber: 0 };
     let nutritionCount = 0;
-    let morning = 0;
-    let morningUnknown = 0;
+    const schedule = morningSchedule(slots, built);
+    const {morning, unknown: morningUnknown} = schedule;
     let missingIngredients = 0;
 
     for (const [slot, entry] of entries) {
       const base = built.get(entry.recipe);
       const meta = entry.meta || {};
       const ingredients = base?.ingredients || entry.ingredients || [];
-      if (Number(slot) < 2) {
-        const minutes = meta.minutes ?? base?.minutes;
-        if (minutes == null) morningUnknown++;
-        else morning += minutes;
-      }
-      if (slot === "1" && index < 5 && profile.portableWeekdays && meta.portable !== true) {
-        warnings.push({ day, code: "portable", text: meta.portable === false
+      const policy = mealPolicy(entry, base);
+      if (slot === "1" && index < 5 && profile.portableWeekdays && policy.portable !== true) {
+        warnings.push({ day, code: "portable", text: policy.portable === false
           ? "II śniadanie nie spełnia reguły posiłku na wynos."
           : "Sprawdź, czy II śniadanie ma stałą formę i nadaje się na wynos." });
       }
@@ -180,6 +175,11 @@ export function analyze(week, state, registry, builtIns, today) {
       }
       if (!ingredients.length) missingIngredients++;
       if (registry.cooks?.some(c=>c.id===day+"-"+slot) || historical || day < firstActiveDate) continue;
+      const prep = policy.preparation;
+      const overnight = slot < 2 && prep && (prep.eveningActive || prep.eveningPassive);
+      const neededBy = overnight ? isoAdd(day,-1) : day;
+      const cycle = cycles.find(item => item.start <= neededBy && neededBy <= item.end) ?? cycles[0];
+      if (overnight && neededBy < today) warnings.push({day, code:"past_preparation", text:"Wieczorny etap musi być wykonany przed dniem posiłku."});
       for (const value of ingredients) {
         const [name, quantity, unit] = mcpIngredient(value);
         const product = matchProduct(registry.products, name, unit);
@@ -191,7 +191,7 @@ export function analyze(week, state, registry, builtIns, today) {
         if (!product) {
           const wrongUnit = registry.products.some(item => [item.name, ...item.aliases].some(alias => nameKey(alias) === nameKey(name)));
           if (wrongUnit) warnings.push({ day, code: "unit", text: "Niezgodna jednostka katalogowa: " + name });
-          addToCycle(cycle, name, unit, quantity, day, null);
+          addToCycle(cycle, name, unit, quantity, neededBy, null);
           balance.toBuyForMeals = amount(balance.toBuyForMeals + quantity);
           continue;
         }
@@ -200,22 +200,22 @@ export function analyze(week, state, registry, builtIns, today) {
           warnings.push({ day, code: "alcohol", text: "Sprawdź skład dania. Produkt z dodanym alkoholem: " + name });
           continue;
         }
-        let missing = useStock(stock, product.id, day, quantity, true, slot);
+        let missing = useStock(stock, product.id, day, quantity, true, slot, neededBy);
         balance.stockUsed = amount(balance.stockUsed + quantity - missing);
         if (missing > 0) {
           const beforePackageReuse = missing;
-          missing = useStock(purchases.get(product.id) || [], product.id, day, missing, false);
+          missing = useStock(purchases.get(product.id) || [], product.id, day, missing, false, slot, neededBy);
           balance.packageRemainderUsed = amount(balance.packageRemainderUsed + beforePackageReuse - missing);
         }
         balance.toBuyForMeals = amount(balance.toBuyForMeals + missing);
-        if (missing > 0) addToCycle(cycle, name, unit, missing, day, product);
+        if (missing > 0) addToCycle(cycle, name, unit, missing, neededBy, product);
       }
     }
 
     if (morning > profile.morningMinutes) warnings.push({ day, code: "morning", text: "Śniadania: " + morning + " min przy limicie " + profile.morningMinutes + " min." });
     if (morningUnknown) warnings.push({ day, code: "unknown_time", text: "Brak czasu przygotowania dla " + morningUnknown + " śniadań." });
     if (missingIngredients) warnings.push({ day, code: "ingredients", text: "Posiłki bez gramatur: " + missingIngredients + "." });
-    daily.push({ day, meals: entries.length, target: profile.mealsPerDay, morningMinutes: morning, morningUnknown, nutritionCount, nutrition });
+    daily.push({ day, meals: entries.length, target: profile.mealsPerDay, morningMinutes: morning, morningUnknown, preparation: schedule, nutritionCount, nutrition });
   }
 
   const end = isoAdd(week, 6);
@@ -549,14 +549,14 @@ export function monthlyBudget(month,weeks,data) {
 
 export function estimateRecipeNutrition(recipe,products,portions=recipe.servings || 1) {
   const keys=["kcal","protein","fat","carbs","fiber"];
-  if(recipe.nutrition) return {source:"manual",missing:[],total:Object.fromEntries(keys.map(key=>[key,amount(recipe.nutrition[key]*portions)]))};
+  if(recipe.nutrition && keys.every(key=>Number.isFinite(recipe.nutrition[key]))) return {source:"manual",missing:[],total:Object.fromEntries(keys.map(key=>[key,amount(recipe.nutrition[key]*portions)]))};
   const subtotal=Object.fromEntries(keys.map(key=>[key,0]));
   const missing=[];
   let covered=0;
   for(const raw of recipe.ingredients) {
     const [name,quantity,unit]=Array.isArray(raw)?raw:[raw.name,raw.quantity,raw.unit];
     const product=matchProduct(products,name,unit);
-    if(!product?.nutrition) {missing.push({name,unit});continue;}
+    if(!product?.nutrition || !keys.every(key=>Number.isFinite(product.nutrition[key]))) {missing.push({name,unit});continue;}
     covered++;
     const scale=quantity/(unit==="szt."?1:100)*portions/(recipe.servings || 1);
     for(const key of keys) subtotal[key]+=product.nutrition[key]*scale;
@@ -592,3 +592,46 @@ export function menuWeightScores(candidates,weights) {
 export const defaultMenuWeights={cost:40,time:20,stock:20,variety:10,leftovers:10};
 export const menuWeightLabels={cost:"Koszt zakupów",time:"Czas przygotowania",stock:"Wykorzystanie zapasów",
   variety:"Różnorodność dań",leftovers:"Mniej resztek świeżych produktów"};
+
+export function recipeMealPolicy(recipe) {
+  return {
+    ...(recipe.mealSlots?.length || recipe.slot !== undefined ? {mealSlots: recipe.mealSlots ?? [recipe.slot]} : {}),
+    ...(recipe.preparation ? {preparation: recipe.preparation} : {}),
+    ...(recipe.allergens !== undefined ? {allergens: recipe.allergens} : {}),
+    ...(recipe.addedAlcohol !== undefined ? {addedAlcohol: recipe.addedAlcohol} : {})
+  };
+}
+
+export function mealPolicy(entry, base) {
+  return {...entry.meta, ...recipeMealPolicy(base ?? {}), minutes: base?.minutes ?? entry.meta?.minutes,
+    portable: base?.portable ?? entry.meta?.portable};
+}
+
+export function morningSchedule(entries, built) {
+  const tasks = [];
+  let morning = 0;
+  let evening = 0;
+  let unknown = 0;
+  for (const slot of [0, 1]) {
+    const entry = entries[slot];
+    if (!entry) continue;
+    const {minutes, preparation} = mealPolicy(entry, built.get(entry.recipe));
+    if (minutes == null) {
+      unknown++;
+      continue;
+    }
+    const prep = preparation ?? {morningActive: minutes, morningPassive: 0, eveningActive: 0, eveningPassive: 0};
+    for (const [phase, active, passive] of [
+      ["evening", prep.eveningActive, prep.eveningPassive], ["morning", prep.morningActive, prep.morningPassive]
+    ]) {
+      if (!active && !passive) continue;
+      const start = phase === "morning" ? morning : evening;
+      const end = start + active + passive;
+      tasks.push({slot, phase, start, end, active, passive,
+        ...(preparation ? {instructions: preparation.instructions} : {})});
+      if (phase === "morning") morning = end;
+      else evening = end;
+    }
+  }
+  return {morning, evening, unknown, tasks};
+}

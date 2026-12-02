@@ -1,6 +1,6 @@
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { recipeMealPolicy, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -264,9 +264,19 @@ function recordForm(collection, id = "", seed = null) {
     columns(quantityInput("Ilość w opakowaniu", "packSize", item.packSize), moneyInput("Cena opakowania (zł)", "packPrice", item.packPrice)) +
     area("Inne opakowania (ilość i opcjonalna cena w PLN, np. 250 = 4,99)", "packageVariants",(item.packageVariants||[]).map(v=>v.size+" = "+(v.price??"")).join("\n"),600) +
     columns(num("Stan MIN", "min", item.min, 100000), quantityInput("Stan MAX", "max", item.max)) +
-    check("Zawiera dodany alkohol", "addedAlcohol", item.addedAlcohol)+
+    select("Dodany alkohol", "addedAlcoholStatus", item.addedAlcoholStatus ?? (item.addedAlcohol ? "present" : "unknown"),
+      [["unknown","Nieustalony"],["absent","Brak według etykiety"],["present","Zawiera"]]) +
+    area("Alergeny potwierdzone na etykiecie (po jednym na wiersz)", "productAllergens", item.allergens?.join("\n"), 970) +
+    check("Skład i ślady alergenów sprawdzone", "allergensVerified", Array.isArray(item.allergens)) +
+    columns(quantityInput("Masa po odsączeniu (g)", "drainedWeightGrams", item.drainedWeightGrams),
+      num("Część jadalna (0–1)", "edibleFraction", item.edibleFraction, 1, 0.001)) +
+    text("Źródło danych odżywczych", "nutritionSource", item.nutritionSource, 220) +
+    text("Grupa zamienników (np. ryz-suchy)", "substitutionGroup", item.substitutionGroup, 70) +
     '<details><summary>Wartości odżywcze</summary><p>Podaj wartości na 100 g, 100 ml lub 1 sztukę zgodnie z jednostką produktu.</p>'+
-    columns(...nutritionFields.map(([key,label,max])=>num(label,key,item.nutrition?.[key],max)))+"</details>";
+    columns(...nutritionFields.map(([key,label,max])=>num(label,key,item.nutrition?.[key],max))) +
+    columns(...[["sugars","Cukry (g)",100],["saturatedFat","Kwasy nasycone (g)",100],
+      ["salt","Sól (g)",100],["sodiumMg","Sód (mg)",100000]]
+      .map(([key,label,max])=>num(label,key,item.nutritionDetails?.[key],max)))+"</details>";
   if (collection === "stocks") {
     if (!data.products.length) {
       showDialog("Partia zapasu", '<p>Najpierw dodaj produkt do katalogu.</p><div class="dialog-actions">' +
@@ -287,6 +297,15 @@ function recordForm(collection, id = "", seed = null) {
     check("Stały posiłek na wynos", "portable", item.portable) +
     check("Zawiera dodany alkohol", "addedAlcohol", item.addedAlcohol) +
     area("Alergeny", "allergens", item.allergens, 220) +
+    slots.map((label,slot)=>check(label,"mealSlot"+slot,item.mealSlots?.includes(slot))).join("") +
+    '<details><summary>Harmonogram przygotowania</summary>' +
+    check("Użyj harmonogramu zamiast jednego czasu", "usePreparation", Boolean(item.preparation)) +
+    columns(countInput("Wieczór · aktywnie (min)", "eveningActive", item.preparation?.eveningActive, 1000),
+      countInput("Wieczór · pasywnie (min)", "eveningPassive", item.preparation?.eveningPassive, 1000),
+      countInput("Rano · aktywnie (min)", "morningActive", item.preparation?.morningActive, 1000),
+      countInput("Rano · pasywnie (min)", "morningPassive", item.preparation?.morningPassive, 1000)) +
+    check("Przechowywanie przez noc w lodówce", "overnightFridge", item.preparation?.overnightStorage==="fridge") +
+    area("Instrukcja etapów i przechowywania", "preparationInstructions", item.preparation?.instructions, 600) + "</details>" +
     repeated("ingredient", item.ingredients || [{}], ingredientRow, "Dodaj składnik") +
     area("Instrukcje (jeden krok na wiersz)", "steps", item.steps?.join("\n"), 12100, true) +
     '<details><summary>Szacowane wartości odżywcze na porcję</summary>' +
@@ -317,7 +336,11 @@ function recordForm(collection, id = "", seed = null) {
       countInput("Lista zakupów wcześniej (dni)", "listLeadDays", item.listLeadDays, 2, 1, true)) +
     columns(countInput("Świeże i otwarte (maks. dni)", "freshDays", item.freshDays, 3, 1, true),
       countInput("Dwa śniadania rano (min)", "morningMinutes", item.morningMinutes, 180, 1, true)) +
-    check("II śniadanie w dni robocze musi być stałe i na wynos", "portableWeekdays", item.portableWeekdays);
+    check("II śniadanie w dni robocze musi być stałe i na wynos", "portableWeekdays", item.portableWeekdays) +
+    countInput("Maksymalna liczba powtórzeń przepisu w tygodniu", "maxRecipeRepeats", item.maxRecipeRepeats ?? 3, 7, 1) +
+    area("Wykluczone składniki (po jednym na wiersz)", "excludedIngredients", item.excludedIngredients?.join("\n"), 970) +
+    area("Alergeny do wykluczenia (po jednym na wiersz)", "avoidAllergens", item.avoidAllergens?.join("\n"), 970) +
+    check("Wymagaj potwierdzonego braku dodanego alkoholu dla każdego składnika", "requireVerifiedIngredients", item.requireVerifiedIngredients);
   form(collectionTitles[collection], "record", content, {
     data: { collection, id, revision: registry.revision },
     remove: id && collection !== "profile" ? action("Usuń", "delete-record", { collection, id }, "danger") : ""
@@ -356,16 +379,28 @@ function getNutrition(values) {
 
 function collectRecord(collection, values) {
   const { s, n, b, rows } = values;
+  const list = key => s(key).split("\n").map(value=>value.trim()).filter(Boolean);
   if (collection === "products") return { name: s("name"), aliases: s("aliases").split("\n").map(val => val.trim()).filter(Boolean),
     unit: s("unit"), kind: s("kind"), nutrition:getNutrition(values), barcode:s("barcode") || null, packageVariants:s("packageVariants").split("\n").filter(x=>x.trim()).map(line=>{
       const match=line.match(/^\s*(\d+(?:[.,]\d{1,3})?)\s*(?:=\s*(\d+(?:[.,]\d{1,2})?)?)?\s*$/);
       if(!match) throw new Error("Wpisz ilość i opcjonalną cenę opakowania, np. 250 = 4,99.");
       return {size:Number(match[1].replace(",",".")),price:match[2]?Number(match[2].replace(",",".")):null};
-    }), packSize: n("packSize"), packPrice: n("packPrice"), min: n("min"), max: n("max"), addedAlcohol: b("addedAlcohol") };
+    }), packSize: n("packSize"), packPrice: n("packPrice"), min: n("min"), max: n("max"), addedAlcoholStatus:s("addedAlcoholStatus"),
+      allergens:b("allergensVerified") ? list("productAllergens") : null,
+      drainedWeightGrams:n("drainedWeightGrams"), edibleFraction:n("edibleFraction"),
+      nutritionBasis:({g:"per_100_g",ml:"per_100_ml","szt.":"per_unit"})[s("unit")],
+      nutritionSource:s("nutritionSource"), substitutionGroup:s("substitutionGroup") || null,
+      nutritionDetails:Object.fromEntries(["sugars","saturatedFat","salt","sodiumMg"]
+        .map(key=>[key,n(key)]).filter(([,value])=>value!=null)) };
   if (collection === "stocks") return { productId: s("productId"), location: s("location"), quantity: n("quantity"),
     availableOn: s("availableOn"), openedOn: s("openedOn") || null, expiresOn: s("expiresOn") || null,
     afterOpeningUntil: s("afterOpeningUntil") || null, label: s("label") };
   if (collection === "recipes") return {
+    mealSlots:slots.flatMap((_,index)=>b("mealSlot"+index)?[index]:[]),
+    preparation:b("usePreparation") ? {
+      ...Object.fromEntries(["eveningActive","eveningPassive","morningActive","morningPassive"].map(key=>[key,n(key) ?? 0])),
+      overnightStorage:b("overnightFridge") ? "fridge" : "none", instructions:s("preparationInstructions")
+    } : null,
     name: s("name"), servings: n("servings"), minutes: n("minutes"), portable: b("portable"), addedAlcohol: b("addedAlcohol"),
     ingredients: rows("ingredient"), steps: s("steps").split("\n").map(x => x.trim()).filter(Boolean),
     allergens: s("allergens"), notes: s("notes"), nutrition: getNutrition(values), rating: n("rating")
@@ -377,7 +412,9 @@ function collectRecord(collection, values) {
   if (collection === "logs") return { date: s("date"), weight: n("weight"), activity: s("activity"),
     minutes: n("minutes"), steps: n("steps"), notes: s("notes") };
   return { name: s("name"), mealsPerDay: n("mealsPerDay"), weeklyBudget: n("weeklyBudget"), cycleDays: n("cycleDays"),
-    listLeadDays: n("listLeadDays"), freshDays: n("freshDays"), morningMinutes: n("morningMinutes"), portableWeekdays: b("portableWeekdays") };
+    listLeadDays: n("listLeadDays"), freshDays: n("freshDays"), morningMinutes: n("morningMinutes"), portableWeekdays: b("portableWeekdays"),
+    maxRecipeRepeats:n("maxRecipeRepeats") ?? 3, excludedIngredients:list("excludedIngredients"),
+    avoidAllergens:list("avoidAllergens"), requireVerifiedIngredients:b("requireVerifiedIngredients") };
 }
 
 function deleteDialog(title, message, type, data) {
@@ -412,9 +449,9 @@ function mealValues(values, prior) {
   if (type === "built") {
     const recipe = built.find(value => value.id === recipeId);
     if (!recipe) throw new Error("Przepis już nie jest dostępny.");
-    if (portions === 1) return { recipe: recipe.id, name: recipe.name, meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
+    if (portions === 1) return { recipe: recipe.id, name: recipe.name, meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions), ...recipeMealPolicy(recipe) } };
     return { recipe: "", name: recipe.name, ingredients: recipe.ingredients.map(([name, quantity, unit]) => [name, amount(quantity * portions), unit]),
-      meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
+      meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions), ...recipeMealPolicy(recipe) } };
   }
   if (type === "custom") {
     const recipe = registry.data.recipes.find(value => value.id === recipeId);
@@ -422,7 +459,7 @@ function mealValues(values, prior) {
     const multiplier = portions / recipe.servings;
     return { recipe: "", name: recipe.name, ingredients: recipe.ingredients.map(({ name, quantity, unit }) => [name, amount(quantity * multiplier), unit]),
       meta: { minutes: recipe.minutes, portions, portable: recipe.portable,
-        nutrition: completeRecipeNutrition(recipe,registry.data.products,portions) } };
+        nutrition: completeRecipeNutrition(recipe,registry.data.products,portions), ...recipeMealPolicy(recipe) } };
   }
   const override = rows("ingredient").map(({ name, quantity, unit }) => [name, quantity, unit]);
   const unchanged = prior?.name === s("name") && prior?.meta?.portions === portions &&
@@ -656,11 +693,11 @@ document.addEventListener("submit", event => {
       const result=await callPlanning("simulate_copy_week",{week,week_revision:target.revision,expected_revision:Number(data.reg),
         source_week:data.source,source_revision:Number(data.revision)});
       const menu="<ul>"+result.copied.map(row=>"<li>"+h(dayLabel(row.date)+" · "+slots[row.slot]+" · "+row.name)+"</li>").join("")+"</ul>";
-      const messages=[...result.conflicts,...result.warnings.map(item=>item.text)];
+      const messages=[...new Set([...result.findings.map(item=>item.level+" · "+item.text),...result.warnings.map(item=>item.text)])];
       const body="<p>Posiłki do dodania: "+result.copied.length+"</p>"+menu+planChangesMarkup(result.changes)+
         (messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
       keepDialog=true;
-      if(result.valid) form("Podgląd kopiowania tygodnia","plan-commit",body,{
+      if(result.ready_to_commit) form("Podgląd kopiowania tygodnia","plan-commit",body,{
         data:{simulation:result.simulation_id,key:crypto.randomUUID()},submit:"Zapisz w tygodniu docelowym"});
       else showDialog("Konflikt planu",body);
       return "Sprawdzono propozycję.";
@@ -673,16 +710,22 @@ document.addEventListener("submit", event => {
         ? Object.fromEntries(Object.keys(defaultMenuWeights).map(key=>[key,n(key+"Weight")])) : null;
       const savedWeights=registry.data.profile.menuWeights;
       const useSaved=weights && savedWeights && Object.keys(weights).every(key=>weights[key]===(savedWeights[key] ?? 0));
+      const nextWeek=isoAdd(data.week,7);
+      const rolling=automatic && isoAdd(s("autoStart"),n("days")-1)>=nextWeek;
+      const nextWeekRevision=rolling ? (await readWeek(nextWeek)).revision : undefined;
       const proposed = await callPlanning(automatic?"generate_menu":copying?"simulate_copy_day":moving?"simulate_move_meal":"simulate_plan", {
         week: data.week, week_revision: Number(data.revision), expected_revision: Number(data.reg),
-        ...(automatic?{start:s("autoStart"),days:n("days"),priority:s("priority"),...(weights && !useSaved?{weights}:{})}:copying?{source:data.source,destination:s("destination")}:moving?{source:data.source,destination:s("destination"),source_slot:Number(data.slot),destination_slot:n("destinationSlot")}:{changes:[{date:s("date"),meal:s("meal"),recipe_id:s("recipe")}]})
+        ...(automatic?{start:s("autoStart"),days:n("days"),priority:s("priority"),...(rolling?{next_week_revision:nextWeekRevision}:{}),...(weights && !useSaved?{weights}:{})}:copying?{source:data.source,destination:s("destination")}:moving?{source:data.source,destination:s("destination"),source_slot:Number(data.slot),destination_slot:n("destinationSlot")}:{changes:[{date:s("date"),meal:s("meal"),recipe_id:s("recipe")}]})
       });
-      const lines = [...proposed.conflicts, ...proposed.warnings.map(w=>w.text)];
+      const categorized=new Set(proposed.findings.map(item=>item.text));
+      const lines=[...new Set([...proposed.findings.map(item=>item.level+" · "+item.text),
+        ...proposed.warnings.filter(item=>!categorized.has(item.text)).map(item=>item.text)])];
       const dates=automatic?Array.from({length:n("days")},(_,i)=>isoAdd(s("autoStart"),i)):copying?[s("destination")]:moving?[...new Set([data.source,s("destination")])]:[];
       const menu = dates.map(day=>{
-        const offset=shortPlanDays().findIndex(([value])=>value===day);
-        const entries=proposed.plan.days[offset] || {};
-        const existing=active().state.days[offset] || {};
+        const part=proposed.weeks?.find(row=>row.week<=day && day<=isoAdd(row.week,6)) ?? proposed;
+        const offset=Array.from({length:7},(_,i)=>isoAdd(part.week,i)).indexOf(day);
+        const entries=part.plan.days[offset] || {};
+        const existing=weeks.get(part.week)?.state.days[offset] || {};
         const reasons={budget:"limit budżetu",breakfast_rules:"reguły śniadań",no_recipe:"brak przepisu"};
         const rows=slots.flatMap((label,slot)=>{
           if(slot>=registry.data.profile.mealsPerDay && !existing[slot] && !entries[slot]) return [];
@@ -701,19 +744,48 @@ document.addEventListener("submit", event => {
       const coverage=proposed.coverage;
       const coverageMarkup=coverage?"<p>"+h("Nowe: "+coverage.added+" · zachowane: "+coverage.kept+
         " · puste: "+coverage.missing+" / "+coverage.target)+"</p>":"";
-      const body = (automatic?"<p>Priorytet · "+h(menuPriorities[proposed.priority])+"</p>":"")+coverageMarkup+weightSummary+menu+
-        planChangesMarkup(proposed.changes)+
+      const body = (automatic?"<p>Priorytet · "+h(menuPriorities[proposed.priority])+"</p>":"")+coverageMarkup+"<p>"+h([
+        "Poprawność: "+(proposed.valid?"OK":"błędy"),
+        "Zakres: "+(proposed.complete?"kompletny":"niekompletny"),
+        "Wartości odżywcze: "+(proposed.nutrition_complete?"pełne":"braki"),
+        "Budżet: "+(proposed.budget_verified?"zweryfikowany":"brak cen")
+      ].join(" · "))+"</p>"+weightSummary+menu+
+        (proposed.weeks ? proposed.weeks.map(part=>"<h3>"+h(dayLabel(part.week))+"</h3>"+planChangesMarkup(part.changes)).join("")
+          : planChangesMarkup(proposed.changes))+
         (lines.length?"<ul>"+lines.map(l=>"<li>"+h(l)+"</li>").join("")+"</ul>":"");
       keepDialog = true;
-      if (proposed.valid) form("Wynik symulacji","plan-commit",body,{
+      if (proposed.ready_to_commit) form("Wynik symulacji","plan-commit",body,{
         data:{simulation:proposed.simulation_id,key:crypto.randomUUID()},submit:"Zapisz plan"
       });
-      else showDialog("Konflikt planu",body);
+      else showDialog(proposed.valid?"Wynik symulacji":"Konflikt planu",body);
+      return;
+    }
+    if (["choose-ingredient","substitute-ingredient"].includes(data.form)) {
+      const index=data.form==="choose-ingredient" ? n("ingredientIndex") : Number(data.index);
+      const substitution={date:data.date,slot:Number(data.slot),ingredient_index:index};
+      const choosing=data.form==="choose-ingredient";
+      if (!choosing) Object.assign(substitution,{product_id:s("productId"),quantity:n("quantity")});
+      const result=await callPlanning("simulate_plan",{week:data.week,week_revision:Number(data.revision),
+        expected_revision:Number(data.reg),substitutions:[substitution]});
+      keepDialog=true;
+      if (choosing) {
+        const options=result.substitution_options[0].options;
+        if(!options.length) { showDialog("Zamień składnik","<p>Brak zgodnych produktów w grupie zamienników.</p>"); return; }
+        form("Zamień składnik","substitute-ingredient",
+          select("Zamiennik","productId",options[0].id,options.map(option=>[option.id,option.name]),true) +
+          quantityInput("Ilość ("+options[0].unit+")","quantity","",true),
+          {data:{week:data.week,date:data.date,slot:data.slot,revision:data.revision,reg:data.reg,index},submit:"Przelicz zamianę"});
+        return;
+      }
+      const body=planChangesMarkup(result.changes)+"<ul>"+result.findings.map(item=>"<li>"+h(item.text)+"</li>").join("")+"</ul>";
+      if(result.ready_to_commit) form("Podgląd zamiany","plan-commit",body,{
+        data:{simulation:result.simulation_id,key:crypto.randomUUID()},submit:"Zapisz zamianę"});
+      else showDialog("Podgląd zamiany",body);
       return;
     }
     if (data.form === "plan-commit") {
       const saved = await callPlanning("commit_plan",{simulation_id:data.simulation,idempotency_key:data.key});
-      weeks.set(saved.week,await readWeek(saved.week));
+      for (const {week} of saved.weeks ?? [saved]) weeks.set(week,await readWeek(week));
       return "Zapisano plan.";
     }
     if (data.form === "receive" || data.form === "cook" || data.form === "undo" || data.form==="sync") return submitWorkflow(formNode,values);
@@ -763,12 +835,6 @@ document.addEventListener("change", event => {
   if(field.name==="priority" && field.form?.elements.menuWeights) {
     const group=field.form.elements.menuWeights;
     group.hidden=group.disabled=field.value!=="weighted";
-  }
-  if (field.name==="autoStart") {
-    const duration=field.form.elements.days;
-    const previous=Number(duration.value);
-    duration.replaceChildren(...menuDurations(field.value).map(([count,label])=>new Option(label,count)));
-    duration.value=String(Math.min(previous,Number(duration.options[duration.options.length-1].value)));
   }
   if (field.id === "price-filter") {
     settings.priceFilter = field.value;
@@ -829,7 +895,7 @@ document.addEventListener("click", event => {
     render();
     view.querySelector('[data-action="stock-filter"][data-value="' + data.value + '"]')?.focus();
   }
-  if (["scan","history","undo","receive","cook","swaps","choose-swap","sync-shopping"].includes(selected)) { void openWorkflow(selected,data).catch(error=>{setStatus(error.message);dialogError(error.message)}); return; }
+  if (["scan","history","undo","receive","cook","swaps","choose-swap","ingredient-swaps","sync-shopping"].includes(selected)) { void openWorkflow(selected,data).catch(error=>{setStatus(error.message);dialogError(error.message)}); return; }
   if (selected === "restore-backup") {
     pendingRestore=null;
     form("Sprawdź kopię JSON","restore-preview",'<label>Kopia NutriChef (do 200 KB)<input type="file" name="backupFile" accept=".json,application/json" required></label>'+
@@ -918,9 +984,8 @@ document.addEventListener("click", event => {
       {submit:"Pobierz plik"});
   }
   if (selected === "auto-menu") {
-    const maxStart=isoAdd(settings.week,5);
-    const starts=shortPlanDays().filter(([day])=>day>=today && day<=maxStart);
-    if(!starts.length) { showDialog("Ułóż menu","<p>Wybierz tydzień, w którym pozostały co najmniej dwa dni.</p>"); return; }
+    const starts=shortPlanDays().filter(([day])=>day>=today);
+    if(!starts.length) { showDialog("Ułóż menu","<p>Wybierz bieżący lub przyszły tydzień.</p>"); return; }
     const start=starts.find(([day])=>day===isoAdd(settings.week,settings.day))?.[0] ?? starts[0][0];
     autoMenuForm(start,starts);
 
@@ -1214,9 +1279,19 @@ async function openWorkflow(name,data) {
   } else if(name==="cook") {
     const slot=Number(data.slot),meal=ctx.plan.days[settings.day][slot],portions=data.portions || meal.meta?.portions || 1;
     form("Ugotowane · "+meal.name,"cook",countInput("Przygotowane porcje","cookedPortions",portions,20,1,true)+countInput("Porcje odłożone na jutro","leftovers",0,19,0,true)+'<h3>Rozchód partii FEFO</h3><div id="cook-lots">'+cookingRows(settings.day,slot,portions)+"</div>",{data:{slot,day:settings.day,week:ctx.week,revision:active().revision,reg:registry.revision},submit:"Potwierdź rozchód"});
+  } else if(name==="ingredient-swaps") {
+    const slot=Number(data.slot);
+    const entry=ctx.plan.days[settings.day]?.[slot];
+    const ingredients=built.find(recipe=>recipe.id===entry?.recipe)?.ingredients ?? entry?.ingredients ?? [];
+    const choices=ingredients.flatMap(([label,,unit],index)=>matchProduct(ctx.registry.products,label,unit)?.substitutionGroup ? [[index,label]] : []);
+    if (!choices.length) { showDialog("Zamień składnik","<p>Przypisz składnik do grupy zamienników w kartotece.</p>"); return; }
+    form("Zamień składnik","choose-ingredient",select("Składnik","ingredientIndex",choices[0][0],choices,true),{
+      data:{week:ctx.week,date:isoAdd(ctx.week,settings.day),slot,revision:active().revision,reg:registry.revision},
+      submit:"Szukaj zamiennika"});
   } else if(name==="swaps") {
     const slot=Number(data.slot),options=swapOptions(slot);
-    showDialog("Porównaj zamienniki",options.length?options.map(({r,type,stock,unknown,cost,uncertainMorning})=>'<section class="card"><h3>'+h(r.name)+'</h3><p>'+r.minutes+" min · "+(unknown?"brak pełnej ceny opakowań":pln(cost)+" dodatkowych zakupów")+" · z zapasów: "+h(stock.join(", ")||"brak")+(uncertainMorning?" · sprawdź czas drugiego posiłku":"")+"</p>"+action("Wybierz","choose-swap",{slot,source:type+":"+r.id})+"</section>").join(""):"<p>Brak zamienników spełniających reguły dnia. Dodaj odpowiedni przepis w książce kucharskiej.</p>");
+    const comparisons=options.length?options.map(({r,type,stock,unknown,cost,uncertainMorning})=>'<section class="card"><h3>'+h(r.name)+'</h3><p>'+r.minutes+" min · "+(unknown?"brak pełnej ceny opakowań":pln(cost)+" dodatkowych zakupów")+" · z zapasów: "+h(stock.join(", ")||"brak")+(uncertainMorning?" · sprawdź czas drugiego posiłku":"")+"</p>"+action("Wybierz","choose-swap",{slot,source:type+":"+r.id})+"</section>").join(""):"<p>Brak zamienników dań spełniających reguły dnia.</p>";
+    showDialog("Porównaj zamienniki",action("Zamień składnik","ingredient-swaps",{slot})+comparisons);
   } else if(name==="choose-swap") {
     mealForm(Number(data.slot));
     const source=modal.querySelector('[name="source"]');
@@ -1262,13 +1337,7 @@ async function callPlanning(name,args) {
 }
 
 
-function menuDurations(start) {
-  const offset=shortPlanDays().findIndex(([day])=>day===start);
-  return Array.from({length:6-offset},(_,index)=>{
-    const count=index+2;
-    return [count,count===7?"Pełny tydzień":count+" dni"];
-  });
-}
+const menuDurations=Array.from({length:6},(_,index)=>[index+2,(index+2)+" dni"]);
 
 function menuWeightFields(saved) {
   const values=saved?{variety:0,leftovers:0,...saved}:defaultMenuWeights;
@@ -1276,10 +1345,10 @@ function menuWeightFields(saved) {
 }
 
 function autoMenuForm(start,starts) {
-  const durations=menuDurations(start);
+  const durations=menuDurations;
   const saved=registry.data.profile.menuWeights;
   form("Ułóż menu","auto-preview",select("Początek","autoStart",start,starts)+
-    select("Liczba dni","days",durations.at(-1)[0],durations)+
+    select("Liczba dni","days",2,durations)+
     select("Priorytet","priority",saved?"weighted":"cost",Object.entries(menuPriorities))+
     '<fieldset name="menuWeights"'+(saved?"":" hidden disabled")+'><legend>Wagi od 0 do 100</legend>'+
     menuWeightFields(saved)+"</fieldset>",

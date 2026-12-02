@@ -191,3 +191,25 @@ Wynik generate_menu w trybie weighted zawiera weights_source o wartości profile
 ### NutriChef 2.37
 
 generate_menu zwraca coverage z liczbą planowanych miejsc (target), zachowanych posiłków (kept), nowych propozycji (added) i pustych miejsc (missing) w wybranym zakresie. Szczegóły braków nadal zwraca unfilled.
+
+## Zmiany odbiorcze przed 3.0
+
+Liczba i nazwy narzędzi pozostają zgodne z 2.37.0. `success` opisuje wykonanie wywołania. Wyniki planowania mają dodatkowe pola:
+
+| Pole | Znaczenie |
+| --- | --- |
+| `valid` | Brak naruszeń reguł technicznych i użytkownika, blokad, stwierdzonych problemów bezpieczeństwa i przekroczeń znanego limitu. |
+| `complete` | Każdy wymagany slot w zakresie dziennym ma posiłek. Przy edycji pojedynczych wpisów oceniany jest zakres edycji. |
+| `nutrition_complete` | Dla wszystkich ocenianych posiłków są dostępne kcal, białko, tłuszcz, węglowodany i błonnik. |
+| `budget_verified` | Ceny wszystkich uwzględnionych rzeczywistych i szacowanych zakupów są dostępne, a suma mieści się w limicie. |
+| `ready_to_commit` | Symulacja może być zatwierdzona. Generator i zamienniki dodatkowo wymagają pełnych wartości odżywczych i zweryfikowanego budżetu. |
+| `scope`, `scope_dates` | Zakres dzienny (`days`) dla walidacji i generatora lub zakres sąsiadujących reguł dla wskazanych edycji (`changes`). |
+| `findings` | Wpisy `level`, `code`, `text`, opcjonalnie `date` i `slot`. Poziomy to `BLOCKER` (bezpieczeństwo lub blokada), `ERROR` (reguła lub brak wymaganych posiłków), `WARNING` (np. brak ceny), `INFO` (np. niepełna informacja odżywcza). |
+
+`conflicts` i `warnings` pozostają w odpowiedziach. Do udostępnienia przycisku zatwierdzenia używaj `ready_to_commit` oraz `simulation_id`. `validate_plan` wyłącznie ocenia. Po aktualizacji otwartą symulację ze starszego kodu należy przeliczyć. Ponowienie już zatwierdzonej operacji zachowuje idempotencję.
+
+**Rolling Menu.** `generate_menu` przyjmuje `start`, `days` od 2 do 7 oraz `next_week_revision`, jeżeli zakres przechodzi przez niedzielę. Wynik zawiera `weeks` z osobnymi planami, bilansami, zmianami i budżetami. Zatwierdzenie zapisuje oba tygodnie wspólną transakcją. Historia zawiera osobny wpis dla każdego tygodnia, a istniejące cofanie działa na wskazanym wpisie.
+
+**Zamienniki.** Produkty można jawnie przypisać do `substitutionGroup`. `simulate_plan` i `validate_plan` akceptują listę `substitutions`, np. `{date:"2026-12-07",slot:2,ingredient_index:0}`. Odczyt kandydatów filtruje grupę, jednostkę, wykluczenia, alergeny i alkohol. Przed zastosowaniem podaj `product_id` oraz gramaturę `quantity`. Symulacja przelicza odżywianie, bilans, FEFO i zakupy. Treść kroków i sposób obróbki wymagają sprawdzenia przez użytkownika.
+
+**Produkty i receptury.** Dochodzą opcjonalne `addedAlcoholStatus` (`present`, `absent`, `unknown`), `allergens` (null oznacza brak danych), `drainedWeightGrams`, `edibleFraction`, `nutritionBasis`, `nutritionDetails`, `nutritionSource`, `substitutionGroup`, `mealSlots` oraz `preparation`. Dane o odsączeniu i części jadalnej są przechowywane informacyjnie. Ilości w przepisie nadal odpowiadają fazie produktu podanej w nazwie, np. „ciecierzyca odsączona”. `minutes` pozostaje sumą zadeklarowanych czasów aktywnych i pasywnych poszczególnych etapów. `preparation` dopuszcza czynności poprzedniego wieczoru z zapisem sposobu chłodzenia. Odczytywane są również starsze rekordy pozbawione tych pól.

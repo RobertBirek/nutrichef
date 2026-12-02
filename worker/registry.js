@@ -15,6 +15,21 @@ const nutritionShape = schema({
   kcal: number(0, 10000), protein: number(0, 500), fat: number(0, 500),
   carbs: number(0, 1000), fiber: number(0, 300)
 });
+const allergenList = array(string(80, 1), 30);
+const alcoholStatus = choice(["present", "absent", "unknown"]);
+const preparationShape = schema({
+  eveningActive: integer(0, 1000), eveningPassive: integer(0, 1000),
+  morningActive: integer(0, 1000), morningPassive: integer(0, 1000),
+  overnightStorage: choice(["none", "fridge"]), instructions: string(600, 1)
+});
+function verifyPreparation(value) {
+  const prep = value.preparation;
+  if (!prep) return;
+  check(prep.eveningActive + prep.eveningPassive === 0 || prep.overnightStorage === "fridge",
+    "Przygotowanie poprzedniego wieczoru wymaga planu chłodzenia.");
+  check(prep.eveningActive + prep.eveningPassive + prep.morningActive + prep.morningPassive === value.minutes,
+    "Czas przygotowania musi odpowiadać sumie etapów.");
+}
 const receiptLineShape = schema({
   name: string(80, 1), productId: optional(idValue), unit: unitValue, quantity: measure,
   packages: optional(integer(1, 10000)), total: moneyValue
@@ -26,7 +41,11 @@ const formSchemas = {
   products: schema({
     name: string(80, 1), nutrition:optional(nutritionShape), barcode:optional(string(14,8)), aliases: array(string(80, 1), 12), unit: unitValue,
     kind: choice(["fresh", "durable"]), packageVariants:array(schema({size:measure,price:optional(moneyValue)}),12), packSize: optional(measure), packPrice: optional(moneyValue),
-    min: optional(number(0, 10000000)), max: optional(measure), addedAlcohol: bool
+    min: optional(number(0, 10000000)), max: optional(measure), addedAlcohol: bool, addedAlcoholStatus: alcoholStatus,
+    allergens: optional(allergenList), drainedWeightGrams: optional(measure), edibleFraction: optional(number(0.001, 1)),
+    nutritionBasis: choice(["per_100_g", "per_100_ml", "per_unit"]), nutritionSource: string(220),
+    substitutionGroup: optional(idValue), nutritionDetails: optional(schema({sugars:number(0,100),
+      saturatedFat:number(0,100), salt:number(0,100), sodiumMg:number(0,100000)},[]))
   }, ["name", "unit", "kind"]),
   stocks: schema({
     productId: idValue, location: choice(Object.keys(locations)), quantity: measure,
@@ -35,7 +54,8 @@ const formSchemas = {
   }, ["productId", "location", "quantity", "availableOn"]),
   recipes: schema({
     name: string(100, 1), servings: integer(1, 100), minutes: integer(0, 1000),
-    portable: bool, addedAlcohol: bool, allergens: string(220),
+    portable: bool, addedAlcohol: bool, allergens: string(220), mealSlots: array(integer(0, 4), 5),
+    preparation: optional(preparationShape),
     ingredients: array(ingredientShape, 20, 1), steps: array(string(600, 1), 20, 1),
     nutrition: optional(nutritionShape), rating: optional(integer(1, 5)), notes: string(800)
   }, ["name", "servings", "minutes", "portable", "addedAlcohol", "ingredients", "steps"]),
@@ -53,7 +73,8 @@ const formSchemas = {
     minutes: optional(integer(1, 1440)), steps: optional(integer(0, 200000)), notes: string(300)
   }, ["date"]),
   profile: schema({
-    menuWeights:optional(menuWeightsShape),
+    menuWeights:optional(menuWeightsShape), excludedIngredients: allergenList,
+    avoidAllergens: allergenList, maxRecipeRepeats: integer(1, 7), requireVerifiedIngredients: bool,
     noticeMuted:array(choice(Object.keys(noticeKinds)),Object.keys(noticeKinds).length),
     dashboardLayout:array(schema({key:choice(Object.keys(dashboardWidgets)),visible:bool}),Object.keys(dashboardWidgets).length),
     name: string(70), mealsPerDay: integer(1, 5), weeklyBudget: moneyValue,
@@ -218,6 +239,18 @@ function cleanRegistryRecord(data, collection, input, id) {
       check(old.unit===value.unit,"Przy zmianie jednostki podaj nowe wartości odżywcze lub usuń poprzednie.");
       value.nutrition=old.nutrition;
     }
+    for (const key of ["addedAlcoholStatus","allergens","drainedWeightGrams","edibleFraction","nutritionBasis","nutritionSource","substitutionGroup","nutritionDetails"]) {
+      if (old && Object.hasOwn(old,key) && !Object.hasOwn(input,key)) value[key]=old[key];
+    }
+    if (value.addedAlcoholStatus) {
+      check(!Object.hasOwn(input,"addedAlcoholStatus") || !Object.hasOwn(input,"addedAlcohol") ||
+        value.addedAlcohol === (value.addedAlcoholStatus === "present"), "Sprzeczny status dodanego alkoholu.");
+      if (Object.hasOwn(input,"addedAlcohol") && !Object.hasOwn(input,"addedAlcoholStatus") &&
+          input.addedAlcohol !== (value.addedAlcoholStatus === "present")) value.addedAlcoholStatus=input.addedAlcohol?"present":"absent";
+      value.addedAlcohol=value.addedAlcoholStatus==="present";
+    }
+    check(!value.nutritionBasis || value.nutritionBasis === ({g:"per_100_g",ml:"per_100_ml","szt.":"per_unit"})[value.unit],
+      "Podstawa danych odżywczych musi być zgodna z jednostką produktu.");
     if(old?.barcode && !Object.hasOwn(input,"barcode")) value.barcode=old.barcode;
     if(old?.packageVariants && !Object.hasOwn(input,"packageVariants")) value.packageVariants=old.packageVariants;
     if(value.barcode!=null) {
@@ -239,6 +272,12 @@ function cleanRegistryRecord(data, collection, input, id) {
       "Termin po otwarciu wymaga daty otwarcia i nie może jej poprzedzać.");
   }
   if (collection === "recipes") {
+    const old = data.recipes.find(recipe=>recipe.id===id);
+    for (const key of ["mealSlots","preparation"]) {
+      if (old && Object.hasOwn(old,key) && !Object.hasOwn(input,key)) value[key]=old[key];
+    }
+    check(!value.mealSlots || new Set(value.mealSlots).size===value.mealSlots.length, "Kategorie posiłku muszą być unikalne.");
+    verifyPreparation(value);
     check(!value.addedAlcohol && value.ingredients.every(ingredient => ingredientAllowed(data, ingredient)), "Przepis zawiera produkt z dodanym alkoholem.");
   }
   if (collection === "prep") {
@@ -264,10 +303,12 @@ function editRegistry(data, collection, operation, id, input, allowDuplicate=fal
   if (id !== undefined) validateShape(id, idValue, "id");
   if (collection === "profile") {
     check(operation === "upsert" && (!id || id === "profile"), "Profil ma stały identyfikator.");
+    const preferences=Object.fromEntries(["excludedIngredients","avoidAllergens","maxRecipeRepeats","requireVerifiedIngredients"]
+      .filter(key=>Object.hasOwn(data.profile,key) && !Object.hasOwn(input,key)).map(key=>[key,data.profile[key]]));
     const layout=data.profile.dashboardLayout;
     const noticeMuted=data.profile.noticeMuted;
     const menuWeights=data.profile.menuWeights;
-    data.profile = cleanRegistryRecord(data, collection, input, "profile");
+    data.profile = cleanRegistryRecord(data, collection, {...preferences,...input}, "profile");
     if(layout && !Object.hasOwn(input,"dashboardLayout")) data.profile.dashboardLayout=layout;
     if(menuWeights && !Object.hasOwn(input,"menuWeights")) data.profile.menuWeights=menuWeights;
     if(noticeMuted && !Object.hasOwn(input,"noticeMuted")) data.profile.noticeMuted=noticeMuted;
@@ -400,7 +441,8 @@ async function callRegistryTool(db, user, name, args) {
       ingredients: recipe.ingredients.map(item => [item.name, amount(item.quantity * multiply), item.unit]),
       meta: {
         minutes: recipe.minutes, portable: recipe.portable, portions: args.servings,
-        nutrition: completeRecipeNutrition(recipe,registry.data.products,args.servings)
+        nutrition: completeRecipeNutrition(recipe,registry.data.products,args.servings),
+        ...recipeMealPolicy(recipe)
       }
     };
     return summarizeWeek(week, await writeWeek(db, user, week, plan.revision, plan.state));
@@ -409,10 +451,12 @@ async function callRegistryTool(db, user, name, args) {
 
 function cleanMealMeta(meta) {
   const shape = schema({
-    minutes: optional(integer(0, 1000)), portable: optional(bool), portions: integer(1, 20),
+    minutes: optional(integer(0, 1000)), mealSlots: array(integer(0, 4), 5, 1),
+    preparation: preparationShape, allergens: string(220), addedAlcohol: bool, portable: optional(bool), portions: integer(1, 20),
     nutrition: optional(schema(Object.fromEntries(Object.keys(nutritionShape.properties).map(key => [key, number(0, 200000)]))))
   }, ["portions"]);
   validateShape(meta, shape, "meal.meta");
+  verifyPreparation(meta);
   return meta;
 }
 
@@ -422,7 +466,36 @@ async function verifyMealProducts(db, user, week, state) {
     for (const [slot, entry] of Object.entries(slots)) {
       if (JSON.stringify(entry) === JSON.stringify(existing.state.days[index]?.[slot])) continue;
       const ingredients = recipesById.get(entry.recipe)?.ingredients ?? entry.ingredients ?? [];
-      check(ingredients.every(([name, , unit]) => ingredientAllowed(data, { name, unit })), "Posiłek zawiera produkt z dodanym alkoholem.");
+      const issue = mealIngredientIssues(data,ingredients,mealPolicy(entry,recipesById.get(entry.recipe)))[0];
+      check(!issue, issue?.text);
     }
   }
+}
+
+function mealIngredientIssues(data, ingredients, policy) {
+  const issues = [];
+  const add = (level, code, text) => issues.push({level, code, text});
+  const profile = data.profile;
+  const names = new Set(ingredients.map(item=>nameKey(Array.isArray(item) ? item[0] : item.name)));
+  const allergens = new Set((policy.allergens ?? "").split(/[,;]+/).map(nameKey).filter(Boolean));
+  if (policy.addedAlcohol) add("BLOCKER","added_alcohol","Przepis zawiera dodany alkohol.");
+  for (const ingredient of ingredients) {
+    const [name,,unit] = Array.isArray(ingredient) ? ingredient : [ingredient.name,ingredient.quantity,ingredient.unit];
+    const product = matchProduct(data.products,name,unit);
+    if (!ingredientAllowed(data,{name})) add("BLOCKER","added_alcohol","Dodany alkohol: "+name+".");
+    if (product?.addedAlcoholStatus === "unknown" || (profile.requireVerifiedIngredients && product?.addedAlcoholStatus !== "absent"))
+      add("BLOCKER","unverified_alcohol","Sprawdź etykietę pod kątem dodanego alkoholu: "+name+".");
+    if (profile.avoidAllergens?.length && !Array.isArray(product?.allergens))
+      add("BLOCKER","unverified_allergens","Brak potwierdzonego składu alergenów: "+name+".");
+    for (const alias of [product?.name,...(product?.aliases ?? [])].filter(Boolean)) names.add(nameKey(alias));
+    for (const allergen of product?.allergens ?? []) allergens.add(nameKey(allergen));
+  }
+  if (!ingredients.length && (profile.requireVerifiedIngredients || profile.avoidAllergens?.length))
+    add("BLOCKER","unknown_ingredients","Podaj skład posiłku do weryfikacji.");
+  for (const value of profile.excludedIngredients ?? [])
+    if (names.has(nameKey(value))) add("BLOCKER","excluded_ingredient","Wykluczony składnik: "+value+".");
+  for (const value of profile.avoidAllergens ?? [])
+    if ([...allergens].some(allergen=>allergen===nameKey(value) || allergen.startsWith(nameKey(value)+" ")))
+      add("BLOCKER","allergen","Zadeklarowany alergen: "+value+".");
+  return issues;
 }

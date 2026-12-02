@@ -15,7 +15,7 @@ function groups(state,data) {
   return values;
 }
 const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
-async function commitChanges(db,user,week,title,plan,reg,undoId,extraStatements=[]) {
+async function changeStatements(db,user,week,title,plan,reg,undoId,extraStatements=[]) {
   const before = groups(plan?.old.state,reg?.old.data);
   const after = groups(plan?.state,reg?.data);
   const changes = [];
@@ -63,6 +63,10 @@ async function commitChanges(db,user,week,title,plan,reg,undoId,extraStatements=
     add("INSERT INTO nutrichef_history(user_id,week,title,changes) VALUES(?,?,?,?)",user,week,title,JSON.stringify(changes));
     add("DELETE FROM nutrichef_history WHERE user_id=? AND id < COALESCE((SELECT id FROM nutrichef_history WHERE user_id=? ORDER BY id DESC LIMIT 1 OFFSET 99),0)",user,user);
   }
+  return commands;
+}
+async function commitChanges(db,user,week,title,plan,reg,undoId,extraStatements=[]) {
+  const commands = await changeStatements(db,user,week,title,plan,reg,undoId,extraStatements);
   try { await db.batch(commands); } catch(error) {
     if (/malformed JSON/i.test(error.message+" "+error.cause)) throw new RequestError("Dane zmieniły się podczas zapisu. Odśwież widok.",409);
     throw error;
