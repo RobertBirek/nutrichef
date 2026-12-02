@@ -573,7 +573,9 @@ export function menuWeightScores(candidates,weights) {
   const criteria={
     cost:row=>row.estimatedPurchases,
     time:row=>row.recipe.minutes,
-    stock:row=>-row.stockProductsUsed
+    stock:row=>-row.stockProductsUsed,
+    variety:row=>row.repeats,
+    leftovers:row=>row.freshRemainder
   };
   const costs=Math.min(...candidates.map(row=>row.unknownCosts));
   const bounds=Object.fromEntries(Object.entries(criteria).map(([key,get])=>{
@@ -583,6 +585,6 @@ export function menuWeightScores(candidates,weights) {
   return candidates.map(row=>Object.entries(criteria).reduce((sum,[key,get])=>{
     if(key==="cost" && row.unknownCosts>costs) return sum+weights.cost;
     const [min,max]=bounds[key];
-    return sum+weights[key]*(max>min?(get(row)-min)/(max-min):0);
+    return sum+(weights[key] ?? 0)*(max>min?(get(row)-min)/(max-min):0);
   },0));
 }

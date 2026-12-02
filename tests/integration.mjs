@@ -797,3 +797,13 @@ test("wartości przepisu wynikają z katalogu, a niepełny wynik oznacza braki",
   assert.equal(complete.total.kcal,300);
   assert.deepEqual(complete.missing,[]);
 });
+
+test("wagi różnorodności i resztek zmieniają ocenę kandydatów",async()=>{
+  const {menuWeightScores}=await import("../public/domain.js");
+  const candidates=[
+    {recipe:{minutes:10},estimatedPurchases:12,stockProductsUsed:1,unknownCosts:0,repeats:2,freshRemainder:0},
+    {recipe:{minutes:10},estimatedPurchases:12,stockProductsUsed:1,unknownCosts:0,repeats:0,freshRemainder:0.5}
+  ];
+  assert.deepEqual(menuWeightScores(candidates,{cost:0,time:0,stock:0,variety:100}),[100,0]);
+  assert.deepEqual(menuWeightScores(candidates,{cost:0,time:0,stock:0,leftovers:100}),[0,100]);
+});

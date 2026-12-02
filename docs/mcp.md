@@ -175,3 +175,7 @@ Produkty przyjmują opcjonalne nutrition: kcal, protein, fat, carbs i fiber na 1
 ### NutriChef 2.33
 
 generate_menu obsługuje priority=weighted oraz weights z polami cost, time i stock od 0 do 100. Co najmniej jedna waga musi być dodatnia. Suma wag jest dowolna. Kryteria są skalowane względem kandydatów danego posiłku. Dotychczasowe tryby zachowują kolejność i ograniczenia.
+
+### NutriChef 2.34
+
+Wagi generatora przyjmują opcjonalne variety i leftovers od 0 do 100. variety premiuje mniejszą liczbę wystąpień nazwy dania w planie. leftovers premiuje mniejszy udział niewykorzystanych ilości w zaplanowanych zakupach świeżych produktów. Starsze wywołania bez nowych pól przyjmują dla nich wagę zero.

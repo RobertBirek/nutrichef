@@ -664,7 +664,7 @@ document.addEventListener("submit", event => {
       const moving=data.form==="move-preview";
       const proposed = await callPlanning(automatic?"generate_menu":copying?"simulate_copy_day":moving?"simulate_move_meal":"simulate_plan", {
         week: data.week, week_revision: Number(data.revision), expected_revision: Number(data.reg),
-        ...(automatic?{start:s("autoStart"),days:n("days"),priority:s("priority"),...(s("priority")==="weighted"?{weights:{cost:n("costWeight"),time:n("timeWeight"),stock:n("stockWeight")}}:{})}:copying?{source:data.source,destination:s("destination")}:moving?{source:data.source,destination:s("destination"),source_slot:Number(data.slot),destination_slot:n("destinationSlot")}:{changes:[{date:s("date"),meal:s("meal"),recipe_id:s("recipe")}]})
+        ...(automatic?{start:s("autoStart"),days:n("days"),priority:s("priority"),...(s("priority")==="weighted"?{weights:{cost:n("costWeight"),time:n("timeWeight"),stock:n("stockWeight"),variety:n("varietyWeight"),leftovers:n("leftoversWeight")}}:{})}:copying?{source:data.source,destination:s("destination")}:moving?{source:data.source,destination:s("destination"),source_slot:Number(data.slot),destination_slot:n("destinationSlot")}:{changes:[{date:s("date"),meal:s("meal"),recipe_id:s("recipe")}]})
       });
       const lines = [...proposed.conflicts, ...proposed.warnings.map(w=>w.text)];
       const dates=automatic?Array.from({length:n("days")},(_,i)=>isoAdd(s("autoStart"),i)):copying?[s("destination")]:moving?[...new Set([data.source,s("destination")])]:[];
@@ -1255,8 +1255,10 @@ function autoMenuForm(start,starts) {
     select("Priorytet","priority","cost",Object.entries(menuPriorities))+
     '<fieldset name="menuWeights" hidden disabled><legend>Wagi od 0 do 100</legend>'+
     countInput("Koszt zakupów","costWeight",40,100,0,true)+
-    countInput("Czas przygotowania","timeWeight",30,100,0,true)+
-    countInput("Wykorzystanie zapasów","stockWeight",30,100,0,true)+"</fieldset>",
+    countInput("Czas przygotowania","timeWeight",20,100,0,true)+
+    countInput("Wykorzystanie zapasów","stockWeight",20,100,0,true)+
+    countInput("Różnorodność dań","varietyWeight",10,100,0,true)+
+    countInput("Mniej resztek świeżych produktów","leftoversWeight",10,100,0,true)+"</fieldset>",
     {data:{week:settings.week,revision:active().revision,reg:registry.revision},submit:"Ułóż propozycję"});
 }
 
