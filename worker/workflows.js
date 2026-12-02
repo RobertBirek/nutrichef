@@ -29,8 +29,8 @@ async function commitChanges(db,user,week,title,plan,reg,undoId,extraStatements=
   }
   if (plan) {
     if(!same(plan.old.state.days,plan.state.days)) {
-      const locks=reg?.old ?? await readRegistry(db,user);
-      const issues=lockedMealChanges(week,plan.old.state,plan.state,locks.data);
+      const locks=plan.recipeBackfill ?? reg?.old ?? await readRegistry(db,user);
+      const issues=plan.recipeBackfill ? [] : lockedMealChanges(week,plan.old.state,plan.state,locks.data);
       if(issues.length) throw Object.assign(new RequestError(issues[0],409),{code:"PLAN_CONFLICT"});
       guard("SELECT revision FROM nutrichef_registry WHERE user_id=?",[user],locks.revision);
     }
@@ -177,7 +177,7 @@ async function setMealSkipped(db,user,args) {
   if (args.skipped) state.days[day][args.slot].skipped=true;
   else {
     delete state.days[day][args.slot].skipped;
-    const ingredients=recipesById.get(entry.recipe)?.ingredients ?? entry.ingredients ?? [];
+    const ingredients=entry.ingredients ?? recipesById.get(entry.recipe)?.ingredients ?? [];
     check(ingredients.every(([name])=>ingredientAllowed(reg.data,{name})),"Posiłek zawiera produkt z dodanym alkoholem.");
   }
   const guard=db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_registry WHERE user_id=?),0)=? THEN 1 ELSE json('stale revision') END")

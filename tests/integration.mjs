@@ -355,10 +355,11 @@ test("układ pulpitu jest trwały, zachowuje zgodność ze starszą edycją prof
 });
 
 test("tryb gotowania dobiera jednoznaczny przepis i odlicza od rzeczywistej daty zakończenia",()=>{
-  const built=[{id:"a",name:"Danie"}],custom=[{id:"b",name:"Danie"}];
+  const ingredients=[["Jabłko",100,"g"]];
+  const built=[{id:"a",name:"Danie",ingredients}],custom=[{id:"b",name:"Danie",ingredients,servings:1}];
   assert.equal(recipeForMeal({recipe:"a"},built,custom),built[0]);
-  assert.equal(recipeForMeal({name:"Danie"},built,custom),null);
-  assert.equal(recipeForMeal({name:"Danie"},built,[]),built[0]);
+  assert.equal(recipeForMeal({name:"Danie",ingredients},built,custom),null);
+  assert.equal(recipeForMeal({name:"Danie",ingredients},built,[]),built[0]);
   assert.equal(remainingTimerSeconds(61000,1001),60);
   assert.equal(remainingTimerSeconds(61000,60999),1);
   assert.equal(remainingTimerSeconds(61000,62000),0);
@@ -762,7 +763,7 @@ test("widok miesiąca obejmuje tydzień z poprzedniego miesiąca i izoluje konta
   await request(apiWeek,"PUT",{revision:0,state},who);
   const dec=await tool("get_monthly_calendar",{month:"2026-12"},who);
   assert.equal(dec.data.days.length,31);
-  assert.deepEqual(dec.data.days[0],{date:"2026-12-01",week,day:1,meals:[{slot:2,name:"Danie",locked:false}]});
+  assert.deepEqual(dec.data.days[0],{date:"2026-12-01",week,day:1,meals:[{slot:2,name:"Danie",recipe_source:"manual",custom_recipe_id:null,locked:false}]});
   const leap=await tool("get_monthly_calendar",{month:"2028-02"},who);
   assert.equal(leap.data.days.length,29);
   assert.equal((await tool("get_monthly_calendar",{month:"2026-12"},"other_calendar")).data.days[0].meals.length,0);
@@ -1042,6 +1043,62 @@ test("pominięcie kolacji zwalnia rezerwacje, zachowuje danie i pozwala je przyw
   const restored=await post({...data,week_revision:skipped.data.week_revision,skipped:false});
   assert.equal(restored.status,200);
   assert.equal((await overview()).ingredientBalance.find(row=>row.name==="Ryż").stockUsed,200);
+});
+
+test("NC-001: UUID przepisu, zmiana nazwy, izolacja, blokada i zachowany snapshot", async () => {
+  const who = "nc001";
+  const recipe = {name:"Danie testowe",servings:2,minutes:12,portable:true,addedAlcohol:false,
+    ingredients:[{name:"Jabłko",quantity:200,unit:"g"}],steps:["Pokrój."]};
+  const save = (record, expected_revision, id) => tool("write_registry",
+    {collection:"recipes",operation:"upsert",expected_revision,record,...(id ? {id} : {})},who);
+  const a = (await save(recipe,0)).record;
+  const b = (await save(recipe,1)).record;
+  const schedule = (id, expected_revision, meal, owner = who) => tool("schedule_recipe",
+    {week,date:week,meal,recipe_id:id,servings:1,expected_revision},owner);
+  await schedule(a.id,0,"obiad");
+  await schedule(b.id,1,"kolacja");
+  const original = (await request(apiWeek,"GET",undefined,who)).data.state;
+  const entry = original.days[0][2];
+  assert.equal(entry.customRecipeId,a.id);
+  assert.deepEqual(entry.ingredients,[["Jabłko",100,"g"]]);
+  assert.equal(original.days[0][4].customRecipeId,b.id);
+  assert.equal((await request(apiWeek,"PUT",{revision:0,state:original},"nc001-other")).status,400);
+  assert.equal((await schedule(a.id,0,"obiad","nc001-other")).isError,true);
+  await save({...recipe,name:"Nowa nazwa",steps:["Zetrzyj."]},2,a.id);
+  const read = await tool("get_week",{week},who);
+  const lunch = read.menu.find(row=>row.meal==="obiad");
+  assert.deepEqual([lunch.name,lunch.recipe_id,lunch.recipe_source,lunch.custom_recipe_id],[recipe.name,null,"custom",a.id]);
+  assert.deepEqual(recipeForMeal(entry,[],[{...a,name:"Nowa nazwa"}]).steps,["Pokrój."]);
+  await tool("set_meal_lock",{week,date:week,slot:2,locked:true,week_revision:2,expected_revision:3},who);
+  assert.equal((await schedule(b.id,2,"obiad")).isError,true);
+  const current = await tool("get_registry",{collection:"recipes"},who);
+  await tool("write_registry",{collection:"recipes",operation:"delete",id:a.id,expected_revision:current.revision},who);
+  assert.equal(recipeForMeal(entry,[],[]).id,a.id);
+  assert.deepEqual((await request(apiWeek,"GET",undefined,who)).data.state,original);
+});
+
+test("NC-001: podgląd migracji, kontrola rewizji, jednoznaczność i kopia zapasowa", async () => {
+  const who = "nc001_migration";
+  const recipe = {name:"Danie historyczne",servings:2,minutes:12,portable:true,addedAlcohol:false,
+    ingredients:[{name:"Jabłko",quantity:200,unit:"g"}],steps:["Pokrój."]};
+  const created = await tool("write_registry",{collection:"recipes",operation:"upsert",expected_revision:0,record:recipe},who);
+  const old = {recipe:"",name:recipe.name,ingredients:[["Jabłko",100,"g"]],meta:{portions:1},skipped:true};
+  const unresolved = {...old,meta:{portions:2}};
+  await request(apiWeek,"PUT",{revision:0,state:{budget:400,items:[],days:{0:{2:old,4:unresolved}}}},who);
+  const path = apiWeek+"/recipe-links";
+  const preview = (await request(path,"GET",undefined,who)).data;
+  assert.equal(preview.changes[0].custom_recipe_id,created.record.id);
+  assert.equal(preview.unresolved.length,1);
+  assert.equal((await request(apiWeek,"GET",undefined,who)).data.state.days[0][2].customRecipeId,undefined);
+  assert.equal((await request(path,"POST",{apply:true,week_revision:0,registry_revision:1},who)).status,409);
+  assert.equal((await request(path,"POST",{apply:true,week_revision:1,registry_revision:1},who)).status,200);
+  const backup = (await request("/api/backup","POST",{include_health:false},who)).data;
+  assert.deepEqual(backup.weeks[0].state.days[0][2],{...old,customRecipeId:created.record.id});
+  assert.equal(backup.weeks[0].state.days[0][4].customRecipeId,undefined);
+  const restore = await request("/api/backup/restore","POST",{backup,include_health:false,apply:true,
+    registry_revision:0,calendar_revision:0},"nc001_restore");
+  assert.equal(restore.status,200);
+  assert.equal((await request(apiWeek,"GET",undefined,"nc001_restore")).data.state.days[0][2].customRecipeId,created.record.id);
 });
 
 test("przekroczenie budżetu przez całe opakowanie blokuje zatwierdzenie planu", async () => {

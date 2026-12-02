@@ -418,15 +418,8 @@ async function callRegistryTool(db, user, name, args) {
     const recipe = registry.data.recipes.find(item => item.id === args.recipe_id);
     check(recipe && recipe.ingredients.every(ingredient => ingredientAllowed(registry.data, ingredient)), "Przepis nie istnieje lub zawiera produkt wykluczony.");
     const entry = plan.state.days[day] ??= {};
-    const multiply = args.servings / recipe.servings;
-    entry[slot] = {
-      name: recipe.name, recipe: "",
-      ingredients: recipe.ingredients.map(item => [item.name, amount(item.quantity * multiply), item.unit]),
-      meta: {
-        minutes: recipe.minutes, portable: recipe.portable, portions: args.servings,
-        nutrition: completeRecipeNutrition(recipe,registry.data.products,args.servings)
-      }
-    };
+    check(!recipe.addedAlcohol, "Przepis zawiera dodany alkohol.");
+    entry[slot] = customRecipeMeal(recipe, registry.data.products, args.servings);
     return summarizeWeek(week, await writeWeek(db, user, week, plan.revision, plan.state));
   }
 }
@@ -442,10 +435,19 @@ function cleanMealMeta(meta) {
 
 async function verifyMealProducts(db, user, week, state) {
   const [{ data }, existing] = await Promise.all([readRegistry(db, user), readWeek(db, user, week)]);
+  const own = new Set(data.recipes.map(recipe => recipe.id));
+  let savedMeals;
   for (const [index, slots] of Object.entries(state.days)) {
     for (const [slot, entry] of Object.entries(slots)) {
-      if (entry.skipped || JSON.stringify(entry) === JSON.stringify(existing.state.days[index]?.[slot])) continue;
-      const ingredients = recipesById.get(entry.recipe)?.ingredients ?? entry.ingredients ?? [];
+      if (same(entry, existing.state.days[index]?.[slot])) continue;
+      if (entry.customRecipeId && !own.has(entry.customRecipeId)) {
+        savedMeals ??= (await db.prepare("SELECT state FROM nutrichef_weeks WHERE user_id=?").bind(user).all()).results
+          .flatMap(row => Object.values(JSON.parse(row.state).days).flatMap(Object.values));
+        check(savedMeals.some(meal => meal.customRecipeId === entry.customRecipeId &&
+            sameBackup({...cleanMeal(meal), skipped:undefined},{...entry, skipped:undefined})), "Przepis jest niedostępny.");
+      }
+      if (entry.skipped) continue;
+      const ingredients = entry.ingredients ?? recipesById.get(entry.recipe)?.ingredients ?? [];
       check(ingredients.every(([name, , unit]) => ingredientAllowed(data, { name, unit })), "Posiłek zawiera produkt z dodanym alkoholem.");
     }
   }

@@ -148,6 +148,14 @@ async function restoreBackup(db,user,body) {
     versions.set(key,row);
     newVersions.push(row);
   }
+  const availableRecipes = new Set([...snapshot.recipes.map(recipe=>recipe.id), ...[...versions.values()].map(row=>row.recipe_id)]);
+  for (const {state} of newWeeks) {
+    for (const day of Object.values(state.days)) {
+      for (const meal of Object.values(day)) {
+        check(!meal.customRecipeId || availableRecipes.has(meal.customRecipeId), "Kopia zawiera posiłek bez receptury lub jej historii.");
+      }
+    }
+  }
   if(newVersions.length) additions.recipe_versions=newVersions.length;
   const revision=weekRows.results.reduce((sum,row)=>sum+row.revision,0);
   const preview={conflicts:conflicts.slice(0,100),additions,weeks:newWeeks.map(row=>row.week),profile:!same(snapshot.profile,current.data.profile),

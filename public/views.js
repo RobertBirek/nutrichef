@@ -167,7 +167,7 @@ function todayCard(ctx, date) {
     const meal=entries[i];
     if(!meal) return row(label,"Do zaplanowania");
     if(meal.skipped) return row(label,meal.name+" · Pominięte");
-    const recipe=ctx.built.find(r=>r.id===meal.recipe) || [...ctx.registry.recipes,...ctx.built].find(r=>r.name===meal.name);
+    const recipe=recipeForMeal(meal,ctx.built,ctx.registry.recipes);
     const ingredients=meal.ingredients || recipe?.ingredients || [];
     return `<li><details><summary>${h(label)} · <strong>${h(meal.name)}</strong></summary><ul>${ingredients.map(v=>Array.isArray(v)?v:[v.name,v.quantity,v.unit]).map(([n,q,u])=>"<li>"+h(n)+" · "+h(qty(q))+" "+h(u)+"</li>").join("")}</ul><ol>${(recipe?.steps||[]).map(t=>"<li>"+h(t)+"</li>").join("")}</ol></details></li>`;
   });
@@ -222,7 +222,7 @@ function calendar(ctx) {
       const status=(prep?.status==="ready"?" · Przygotowane":"")+(locked?" · Zablokowane":"")+(cooked?" · Ugotowane"+(cost.known_cost==null?" · koszt nieustalony":" · składniki "+pln(cost.known_cost)+(cost.unknown_lots?" + braki cen":"")):"")+(consumed?" · Zjedzone ("+consumed.portions+")":"");
       const details = entry?.meta?.portions ? " · " + entry.meta.portions + " porcji" : "";
       return row(slot, entry ? entry.name + details + status : "Do zaplanowania",
-        skip + prepare + (entry ? (day.day<=ctx.today?action(consumed?"Cofnij spożycie":"Oznacz jako zjedzone","meal-consumption",{slot:index}):"")+(recipeForMeal(entry,ctx.built,ctx.registry.recipes) ? action("Gotuj","cooking-meal",{slot:index}) : "")+ (locked?"":action("Zamienniki","swaps",{slot:index})+(!cooked && !consumed?action("Przenieś","move-meal",{slot:index}):"")) + (day.day <= ctx.today && !ctx.registry.cooks?.some(c=>c.id===day.day+"-"+index) ? action("Ugotowane","cook",{slot:index}) : "") : "") + (entry?action(locked?"Odblokuj":"Zablokuj","meal-lock",{slot:index}):"") + (locked?"":action((entry ? "Zmień " : "Dodaj ") + slotObjects[index], "meal", { slot: index })));
+        skip + prepare + (entry ? action("Szczegóły dania","meal-recipe",{slot:index}) + (day.day<=ctx.today?action(consumed?"Cofnij spożycie":"Oznacz jako zjedzone","meal-consumption",{slot:index}):"")+(recipeForMeal(entry,ctx.built,ctx.registry.recipes) ? action("Gotuj","cooking-meal",{slot:index}) : "")+ (locked?"":action("Zamienniki","swaps",{slot:index})+(!cooked && !consumed?action("Przenieś","move-meal",{slot:index}):"")) + (day.day <= ctx.today && !ctx.registry.cooks?.some(c=>c.id===day.day+"-"+index) ? action("Ugotowane","cook",{slot:index}) : "") : "") + (entry?action(locked?"Odblokuj":"Zablokuj","meal-lock",{slot:index}):"") + (locked?"":action((entry ? "Zmień " : "Dodaj ") + slotObjects[index], "meal", { slot: index })));
     }), "Brak posiłków.") + nutrition) + consumedNutritionCard(ctx) + card("Reguły dnia", warnings(ctx, day.day)) + "</div>";
 }
 

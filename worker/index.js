@@ -147,11 +147,30 @@ function cleanMeal(entry) {
   };
   if (entry.recipe) {
     check(recipesById.has(entry.recipe), "Przepis nie istnieje.");
-    return { recipe: entry.recipe, name: recipesById.get(entry.recipe).name, ...meta };
+    check(!entry.customRecipeId && !entry.manual, "Sprzeczne źródło przepisu.");
+    return { recipe: entry.recipe, name: recipesById.get(entry.recipe).name,
+      ...(entry.ingredients === undefined ? {} : {ingredients: cleanMealIngredients(entry.ingredients)}), ...meta };
   }
-  const ingredients = entry.ingredients ?? [];
+  const reference = {};
+  if (entry.customRecipeId !== undefined) {
+    check(!entry.manual && typeof entry.customRecipeId === "string" &&
+      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(entry.customRecipeId), "Nieprawidłowy identyfikator receptury.");
+    reference.customRecipeId = entry.customRecipeId;
+    if (entry.recipeSteps !== undefined) {
+      validateShape(entry.recipeSteps,array(string(600,1),20,1),"recipeSteps");
+      reference.recipeSteps = entry.recipeSteps;
+    }
+    if (entry.recipeStepTips !== undefined) {
+      validateShape(entry.recipeStepTips,array(string(300),20),"recipeStepTips");
+      reference.recipeStepTips = entry.recipeStepTips;
+    }
+  } else if (entry.manual === true) reference.manual = true;
+  return { recipe: "", ...reference, name: cleanText(entry.name, 100), ingredients: cleanMealIngredients(entry.ingredients ?? []), ...meta };
+}
+
+function cleanMealIngredients(ingredients) {
   check(Array.isArray(ingredients) && ingredients.length <= 20, "Danie może mieć do 20 składników.");
-  return { recipe: "", name: cleanText(entry.name, 100), ingredients: ingredients.map(cleanIngredient), ...meta };
+  return ingredients.map(cleanIngredient);
 }
 
 function cleanItem(entry) {
@@ -254,13 +273,23 @@ async function listPurchasedItems(db,user) {
   return [...items.values()];
 }
 
-function summarizeWeek(week, { revision, state }) {
+function mealRecipeFields(entry) {
+  return {recipe_source: entry.recipe ? "built" : entry.customRecipeId ? "custom" : "manual",
+    custom_recipe_id: entry.customRecipeId ?? null};
+}
+
+function resolvedMealRecipeFields(entry, custom) {
+  const match = custom && legacyRecipeMatch(entry, recipes, custom);
+  return match && custom.includes(match) ? {recipe_source:"custom", custom_recipe_id:match.id} : mealRecipeFields(entry);
+}
+
+function summarizeWeek(week, { revision, state }, custom) {
   const monday = weekDate(week);
   const totals = new Map();
   let mealsWithoutIngredients = 0;
   const menu = Object.entries(state.days).flatMap(([day, entries]) =>
     Object.entries(entries).map(([slot, entry]) => {
-      const ingredients = recipesById.get(entry.recipe)?.ingredients ?? entry.ingredients ?? [];
+      const ingredients = entry.ingredients ?? recipesById.get(entry.recipe)?.ingredients ?? [];
       if (!entry.skipped && !ingredients.length) mealsWithoutIngredients++;
       for (const [name, quantity, unit] of entry.skipped ? [] : ingredients) {
         const key = name.toLocaleLowerCase("pl") + " " + unit;
@@ -269,7 +298,7 @@ function summarizeWeek(week, { revision, state }) {
         totals.set(key, item);
       }
       return { date: shiftDay(monday, Number(day)), meal: meals[slot], name: entry.name,
-        recipe_id: entry.recipe || null, ...(entry.skipped ? {skipped:true} : {}), ingredients: ingredients.map(([name, quantity, unit]) => ({ name, quantity, unit })) };
+        recipe_id: entry.recipe || null, ...resolvedMealRecipeFields(entry, custom), ...(entry.skipped ? {skipped:true} : {}), ingredients: ingredients.map(([name, quantity, unit]) => ({ name, quantity, unit })) };
     })
   );
   return {
@@ -298,7 +327,7 @@ function applyMeals(state, week, changes) {
     check(Array.isArray(ingredients) && ingredients.length <= 20 && ingredients.every(record), "Nieprawidłowe składniki.");
     const entries = state.days[day] ??= {};
     entries[slot] = cleanMeal({
-      recipe: change.recipe_id, name: change.name,
+      recipe: change.recipe_id, name: change.name, manual: !change.recipe_id,
       ingredients: ingredients.map(({ name, quantity, unit }) => [name, quantity, unit])
     });
   }
@@ -334,7 +363,7 @@ async function callTool(db, user, name, args) {
   const week = name === "get_week" ? (args.week ?? activeWeek()) : args.week;
   weekDate(week);
   const result = await readWeek(db, user, week);
-  if (name === "get_week") return summarizeWeek(week, result);
+  if (name === "get_week") return summarizeWeek(week, result, (await readRegistry(db,user)).data.recipes);
   if (result.revision !== args.expected_revision) {
     throw new RequestError("Tydzień zmienił się od odczytu. Pobierz aktualną wersję przez get_week.", 409);
   }
@@ -366,11 +395,11 @@ async function mcp(request, env, user) {
   const reply = result => json({ jsonrpc: "2.0", id, result });
   if (body.method === "server/discover") {
     return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.37.0" } });
+      serverInfo: { name: "NutriChef", version: "2.38.0" } });
   }
   if (body.method === "initialize") {
     return reply({ protocolVersion: "2026-07-28", capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.37.0" } });
+      serverInfo: { name: "NutriChef", version: "2.38.0" } });
   }
   if (body.method === "ping") return reply({});
   if (typeof body.method === "string" && body.method.startsWith("notifications/")) {
@@ -394,6 +423,34 @@ async function mcp(request, env, user) {
   }
 }
 
+async function migrateMealRecipes(db, user, week, input) {
+  weekDate(week);
+  const [plan, registry] = await Promise.all([readWeek(db,user,week), readRegistry(db,user)]);
+  const state = structuredClone(plan.state);
+  const changes = [], unresolved = [];
+  for (const [day, entries] of Object.entries(state.days)) {
+    for (const [slot, entry] of Object.entries(entries)) {
+      if (entry.recipe || entry.customRecipeId || entry.manual) continue;
+      const match = legacyRecipeMatch(entry, recipes, registry.data.recipes);
+      const location = {date:isoAdd(week,Number(day)), slot:Number(slot), name:entry.name, portions:entry.meta?.portions ?? 1};
+      if (!match || !registry.data.recipes.includes(match)) {
+        unresolved.push(location);
+        continue;
+      }
+      entry.customRecipeId = match.id;
+      // The historical meal has no instruction snapshot. Do not copy today's version into its history.
+      changes.push({...location, custom_recipe_id:match.id});
+    }
+  }
+  if (input?.apply === true) {
+    requireRevision(plan,input.week_revision);
+    requireRevision(registry,input.registry_revision);
+    if (changes.length) await commitChanges(db,user,week,"Powiązano receptury zapisanych posiłków",
+      {old:plan,state,recipeBackfill:registry});
+  }
+  return {week, week_revision:plan.revision, registry_revision:registry.revision, changes, unresolved};
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -401,13 +458,18 @@ export default {
     try {
       if (url.pathname === "/mcp" && request.method === "POST") return await mcp(request, env, user);
       if (url.pathname === "/docs/mcp.json" && request.method === "GET") {
-        return user ? json({ version: "2.37.0", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
+        return user ? json({ version: "2.38.0", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
       }
       if (url.pathname.startsWith("/api/")) {
         if (!user) return json({ error: "Zaloguj się do prywatnego planera NutriChef." }, 401);
         if (!env.DB) return json({ error: "Baza NutriChef jest niedostępna." }, 503);
         if (request.headers.get("sec-fetch-site") === "cross-site") {
           return json({ error: "Żądanie spoza planera." }, 403);
+        }
+        const recipeMigration = url.pathname.match(/^\/api\/weeks\/(20\d\d-\d\d-\d\d)\/recipe-links$/);
+        if (recipeMigration && ["GET","POST"].includes(request.method)) {
+          const input = request.method === "POST" ? await request.json() : null;
+          return json(await migrateMealRecipes(env.DB,user,recipeMigration[1],input));
         }
         if (url.pathname === "/api/offline-owner" && request.method === "GET") {
           const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("nutrichef-offline:"+user));

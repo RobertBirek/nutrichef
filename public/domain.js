@@ -163,7 +163,7 @@ export function analyze(week, state, registry, builtIns, today) {
     for (const [slot, entry] of entries) {
       const base = built.get(entry.recipe);
       const meta = entry.meta || {};
-      const ingredients = base?.ingredients || entry.ingredients || [];
+      const ingredients = entry.ingredients || base?.ingredients || [];
       if (Number(slot) < 2) {
         const minutes = meta.minutes ?? base?.minutes;
         if (minutes == null) morningUnknown++;
@@ -331,11 +331,38 @@ export function dashboardLayout(profile) {
   return [...saved,...Object.keys(dashboardWidgets).filter(key=>!selected.has(key)).map(key=>({key,visible:true}))];
 }
 
-export function recipeForMeal(meal,built,custom) {
-  if(!meal) return null;
-  if(meal.recipe) return built.find(recipe=>recipe.id===meal.recipe) || null;
-  const matches=[...custom,...built].filter(recipe=>recipe.name===meal.name);
-  return matches.length===1 ? matches[0] : null;
+export function customRecipeMeal(recipe, products, portions) {
+  return {
+    recipe: "", customRecipeId: recipe.id, name: recipe.name,
+    ingredients: recipe.ingredients.map(({name, quantity, unit}) => [name, amount(quantity * portions / recipe.servings), unit]),
+    recipeSteps: recipe.steps, ...(recipe.stepTips ? {recipeStepTips: recipe.stepTips} : {}),
+    meta: {portions, minutes: recipe.minutes, portable: recipe.portable,
+      nutrition: completeRecipeNutrition(recipe, products, portions)}
+  };
+}
+
+export function legacyRecipeMatch(meal, built, custom) {
+  if (meal.manual || meal.recipe || meal.customRecipeId || !meal.ingredients?.length) return null;
+  const portions = meal.meta?.portions ?? 1;
+  const fingerprint = ingredients => JSON.stringify(ingredients.map(([name, quantity, unit]) =>
+    JSON.stringify([nameKey(name), quantity, unit])).sort());
+  const expected = fingerprint(meal.ingredients);
+  const matches = [...custom, ...built].filter(recipe => recipe.ingredients?.length && nameKey(recipe.name) === nameKey(meal.name) &&
+    fingerprint(recipe.ingredients.map(value => Array.isArray(value) ?
+      [value[0], amount(value[1] * portions), value[2]] :
+      [value.name, amount(value.quantity * portions / recipe.servings), value.unit])) === expected);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export function recipeForMeal(meal, built, custom) {
+  if (!meal) return null;
+  if (meal.recipe) return built.find(recipe => recipe.id === meal.recipe) || null;
+  if (!meal.customRecipeId) return legacyRecipeMatch(meal, built, custom);
+  const current = custom.find(recipe => recipe.id === meal.customRecipeId);
+  if (!meal.recipeSteps) return current || null;
+  return {id: meal.customRecipeId, name: meal.name, photo: current?.photo,
+    ingredients: meal.ingredients, servings: meal.meta?.portions ?? 1, minutes: meal.meta?.minutes,
+    steps: meal.recipeSteps, stepTips: meal.recipeStepTips};
 }
 
 export function remainingTimerSeconds(end, now=Date.now()) {
@@ -405,7 +432,11 @@ export function matchesSearch(terms,...fields) {
 }
 
 export function mealConsumption(registry,date,slot,entry) {
-  return registry.mealConsumption?.find(row=>row.id===date+"-"+slot && row.meal===JSON.stringify(entry)) || null;
+  if (!entry) return null;
+  const snapshot = JSON.stringify(entry);
+  const {customRecipeId, ...withoutLink} = entry;
+  const legacy = customRecipeId && !entry.recipeSteps ? JSON.stringify(withoutLink) : null;
+  return registry.mealConsumption?.find(row=>row.id===date+"-"+slot && (row.meal===snapshot || row.meal===legacy)) || null;
 }
 
 export function consumedNutrition(week,plan,registry) {

@@ -101,7 +101,7 @@ async function planningData(db,user,name,args) {
       const week=reservationStart(date);
       const day=(new Date(date+"T12:00Z").getUTCDay()+6)%7;
       const meals=Object.entries(plans.get(week)?.days[day] || {}).map(([slot,meal])=>({
-        slot:Number(slot),name:meal.name,...(meal.skipped ? {skipped:true} : {}),locked:mealLocked(registry.data,date,slot)
+        slot:Number(slot),name:meal.name,...resolvedMealRecipeFields(meal,registry.data.recipes),...(meal.skipped ? {skipped:true} : {}),locked:mealLocked(registry.data,date,slot)
       }));
       return {date,week,day,meals};
     });
@@ -168,7 +168,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.37.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.38.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -236,13 +236,12 @@ async function planningData(db,user,name,args) {
       const task=registry.data.prep.find(item=>item.id===id);
       check(availableLeftover(task,date),"Porcja meal prep jest niedostępna w tym dniu.");
       check(slot>=2,"Porcję meal prep zaplanuj od obiadu do kolacji.");
-      entries[slot]={name:task.name,recipe:"",ingredients:[],meta:{portions:1}};
+      entries[slot]={name:task.name,recipe:"",manual:true,ingredients:[],meta:{portions:1}};
       leftover={id,date,slot,name:task.name,remaining:task.portions-1};
     } else {
       const recipe=registry.data.recipes.find(item=>item.id===id);
       check(recipe && !recipe.addedAlcohol,"Przepis jest niedostępny.");
-      entries[slot]={name:recipe.name,recipe:"",ingredients:recipe.ingredients.map(item=>[item.name,amount(item.quantity/recipe.servings),item.unit]),
-        meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable,nutrition:completeRecipeNutrition(recipe,registry.data.products,1)}};
+      entries[slot]=customRecipeMeal(recipe, registry.data.products, 1);
     }
   }
   const state=cleanWeek(proposed);
@@ -323,8 +322,7 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
     ...recipes.map(recipe=>({...recipe, entry:{recipe:recipe.id,name:recipe.name,
       meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.products,1)}}})),
     ...registry.recipes.filter(recipe=>!recipe.addedAlcohol).slice(0,40).map(recipe=>({...recipe,
-      entry:{name:recipe.name,ingredients:recipe.ingredients.map(i=>[i.name,amount(i.quantity/recipe.servings),i.unit]),
-        meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable,nutrition:completeRecipeNutrition(recipe,registry.products,1)}}}))
+      entry:customRecipeMeal(recipe, registry.products, 1)}))
   ].filter(recipe=> recipePreference(registry.profile,recipe,recipesById.get(recipe.id)?.name===recipe.name ? "built" : "custom")!=="exclude" && (recipe.ingredients||[]).every(value=>ingredientAllowed(registry,Array.isArray(value)?{name:value[0]}:value)));
   const profile=registry.profile;
   const stockProducts=new Map(registry.stocks.map(lot=>[lot.id,lot.productId]));
@@ -378,7 +376,7 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
       if(chosen) {
         slots[slot]=chosen.recipe.entry;
         countRecipe(chosen.recipe.name);
-        recommendations.push({date:isoAdd(week,day),slot,minutes:chosen.recipe.minutes,stock_products:chosen.stockProductsUsed});
+        recommendations.push({date:isoAdd(week,day),slot,...mealRecipeFields(chosen.recipe.entry),minutes:chosen.recipe.minutes,stock_products:chosen.stockProductsUsed});
       }
       else unfilled.push({date:isoAdd(week,day),slot,
         reason:eligible ? "budget" : candidates.length && slot<2 ? "breakfast_rules" : "no_recipe"});
@@ -466,7 +464,7 @@ function lockedMealChanges(week,previous,proposed,data) {
     if(date<week || date>isoAdd(week,6)) return [];
     const day=Math.round((utcDay(date)-utcDay(week))/86400000);
     const before=previous.days[day]?.[slot];
-    if(!before || same(before,proposed.days[day]?.[slot])) return [];
+    if(!before || sameBackup(before,proposed.days[day]?.[slot])) return [];
     return ["Zablokowany posiłek · "+date+" · "+before.name];
   });
 }

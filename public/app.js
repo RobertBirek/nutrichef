@@ -1,7 +1,7 @@
 import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -523,7 +523,8 @@ function mealForm(index) {
   const entry = planned.state.days[day]?.[index];
   const options = [["", "Własne danie"], ...registry.data.recipes.map(recipe => ["custom:" + recipe.id, recipe.name]),
     ...built.map(recipe => ["built:" + recipe.id, recipe.name + " · wbudowany"])];
-  const selected = entry?.recipe ? "built:" + entry.recipe : "";
+  const selected = entry?.recipe ? "built:" + entry.recipe : entry?.customRecipeId ? "custom:" + entry.customRecipeId : "";
+  if (selected && !options.some(([value]) => value === selected)) options.push([selected, entry.name + " · zapisany posiłek"]);
   const manual = (entry?.ingredients || []).map(([name, quantity, unit]) => ({ name, quantity, unit }));
   form(slots[index] + " · " + dayLabel(isoAdd(settings.week, day)), "meal",
     select("Źródło posiłku", "source", selected, options) +
@@ -542,25 +543,24 @@ function mealValues(values, prior) {
   const { n, s, rows } = values;
   const portions = n("portions");
   const [type, recipeId] = s("source").split(":");
+  if (prior && (prior.meta?.portions ?? 1) === portions &&
+      ((type === "custom" && prior.customRecipeId === recipeId) || (type === "built" && prior.recipe === recipeId))) return prior;
   if (type === "built") {
     const recipe = built.find(value => value.id === recipeId);
     if (!recipe) throw new Error("Przepis już nie jest dostępny.");
     if (portions === 1) return { recipe: recipe.id, name: recipe.name, meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
-    return { recipe: "", name: recipe.name, ingredients: recipe.ingredients.map(([name, quantity, unit]) => [name, amount(quantity * portions), unit]),
+    return { recipe: recipe.id, name: recipe.name, ingredients: recipe.ingredients.map(([name, quantity, unit]) => [name, amount(quantity * portions), unit]),
       meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
   }
   if (type === "custom") {
     const recipe = registry.data.recipes.find(value => value.id === recipeId);
     if (!recipe) throw new Error("Przepis już nie jest dostępny.");
-    const multiplier = portions / recipe.servings;
-    return { recipe: "", name: recipe.name, ingredients: recipe.ingredients.map(({ name, quantity, unit }) => [name, amount(quantity * multiplier), unit]),
-      meta: { minutes: recipe.minutes, portions, portable: recipe.portable,
-        nutrition: completeRecipeNutrition(recipe,registry.data.products,portions) } };
+    return customRecipeMeal(recipe, registry.data.products, portions);
   }
   const override = rows("ingredient").map(({ name, quantity, unit }) => [name, quantity, unit]);
   const unchanged = prior?.name === s("name") && prior?.meta?.portions === portions &&
     JSON.stringify(prior?.ingredients || []) === JSON.stringify(override);
-  return { recipe: "", name: s("name"), ingredients: override, meta: { minutes: n("minutes"), portions,
+  return { recipe: "", manual: true, name: s("name"), ingredients: override, meta: { minutes: n("minutes"), portions,
     portable: s("portable") ? s("portable") === "true" : null, nutrition: unchanged ? prior.meta.nutrition ?? null : null } };
 }
 
@@ -1345,6 +1345,20 @@ document.addEventListener("click", event => {
       "<p>"+h(entry.name)+" · "+h(dayLabel(day))+"</p>"+(consumed?"":countInput("Zjedzone porcje","portions",entry.meta?.portions || 1,20,1,true)),
       {data:{week:settings.week,date:day,slot,"week-revision":active().revision,revision:registry.revision,clear:consumed?"yes":""},
         submit:consumed?"Cofnij oznaczenie":"Zapisz spożycie"});
+  }
+  if (selected === "meal-recipe") {
+    const meal = active().state.days[settings.day]?.[Number(data.slot)];
+    const recipe = recipeForMeal(meal, built, registry.data.recipes);
+    const ingredients = meal?.ingredients ?? recipe?.ingredients ?? [];
+    if (!meal) return;
+    showDialog(meal.name, `<div class="recipe-art-detail">${recipe ? recipeArt(recipe, meal.recipe ? "built" : "custom") : ""}</div>
+      <h3>Składniki</h3><ul>${ingredients.map(item => {
+        const [name, quantity, unit] = Array.isArray(item) ? item : [item.name, item.quantity, item.unit];
+        return `<li>${h(name)} · ${h(qty(quantity))} ${h(unit)}</li>`;
+      }).join("")}</ul>
+      ${recipe?.steps?.length ? '<h3>Przygotowanie</h3><ol>'+recipe.steps.map(step=>'<li>'+h(step)+'</li>').join("")+'</ol>' : ""}
+      <div class="dialog-actions">${recipe?.steps?.length ? action("Tryb gotowania","cooking-meal",{slot:data.slot},"") : ""}${closeAction()}</div>`);
+    return;
   }
   if (selected === "recipe") recipeDetails(data.source, data.id);
   if (selected === "recipe-versions") void showRecipeVersions(data.id,data.before).catch(error=>dialogError(error.message));
