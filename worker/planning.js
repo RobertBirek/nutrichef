@@ -19,6 +19,10 @@ const openingInput={lot_id:idValue,opened_on:dateValue,after_opening_until:optio
 const cookingCostShape=schema({lotId:idValue,quantity:measure,costCents:optional(integer(0,Number.MAX_SAFE_INTEGER))});
 const monthlyInput=schema({month:{type:"string",pattern:"^20[0-9]{2}-(0[1-9]|1[0-2])$"}},[]);
 const planningTools = [
+  ["preview_recipe_links","Pokaż powiązania receptur do migracji i rekordy nierozpoznane",schema({week:weekField})],
+  ["apply_recipe_links","Zapisz powiązania po zatwierdzeniu podglądu przez użytkownika",schema({
+    week:weekField,week_revision:revisionField,registry_revision:revisionField
+  })],
   ["estimate_recipe_nutrition","Oszacuj wartości odżywcze przepisu dla podanej liczby porcji",
     schema({recipe_id:idValue,source:choice(["built","custom"]),portions:integer(1,100)})],
   ["simulate_copy_week","Skopiuj posiłki na wolne miejsca innego tygodnia",
@@ -59,7 +63,7 @@ const planningTools = [
   })]
 ].map(([name,description,inputSchema])=>({
   name, title:description, description,inputSchema,
-  annotations:{readOnlyHint:!["commit_plan","simulate_plan","generate_menu","log_food_waste","restore_recipe_version","record_meal_consumption","set_meal_lock","simulate_copy_day","simulate_move_meal","simulate_copy_week","transfer_stock","open_package"].includes(name),openWorldHint:false}
+  annotations:{readOnlyHint:!["apply_recipe_links","commit_plan","simulate_plan","generate_menu","log_food_waste","restore_recipe_version","record_meal_consumption","set_meal_lock","simulate_copy_day","simulate_move_meal","simulate_copy_week","transfer_stock","open_package"].includes(name),openWorldHint:false}
 }));
 
 async function planningCall(db,user,name,args) {
@@ -79,6 +83,9 @@ async function planningCall(db,user,name,args) {
 }
 
 async function planningData(db,user,name,args) {
+  if (name==="preview_recipe_links" || name==="apply_recipe_links") {
+    return migrateMealRecipes(db,user,args.week,{...args,apply:name==="apply_recipe_links"});
+  }
   if(name==="estimate_recipe_nutrition") {
     const {revision,data}=await readRegistry(db,user);
     const recipe=args.source==="built"?recipesById.get(args.recipe_id):data.recipes.find(row=>row.id===args.recipe_id);
@@ -168,7 +175,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.38.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.38.1",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));

@@ -517,6 +517,21 @@ function deleteDialog(title, message, type, data) {
   form(title, type, '<p>' + h(message) + "</p>", { submit: "Usuń", data });
 }
 
+async function previewRecipeLinks(week) {
+  const preview = await request("/api/weeks/" + week + "/recipe-links");
+  const rows = entries => "<ul>" + entries.map(row =>
+    `<li>${h(row.date)} · ${h(slots[row.slot])} · ${h(row.name)} · porcje: ${h(row.portions)}</li>`).join("") + "</ul>";
+  const body = '<h3>Do powiązania ('+preview.changes.length+')</h3>' + rows(preview.changes) +
+    '<h3>Nierozpoznane ('+preview.unresolved.length+')</h3>' + rows(preview.unresolved);
+  if (!preview.changes.length) {
+    showDialog("Powiązania receptur", body + closeAction());
+    return;
+  }
+  form("Powiązania receptur", "apply-recipe-links", body, {
+    data:{week,revision:preview.week_revision,registry:preview.registry_revision}, submit:"Zatwierdź powiązania"
+  });
+}
+
 function mealForm(index) {
   const day = settings.day;
   const planned = active();
@@ -723,6 +738,13 @@ document.addEventListener("submit", event => {
   const { s, n, b } = values;
   if (data.form === "import") { void importWeeks(); return; }
   void perform(async () => {
+    if (data.form === "apply-recipe-links") {
+      const result = await request("/api/weeks/" + data.week + "/recipe-links", "POST", {
+        apply:true, week_revision:Number(data.revision), registry_revision:Number(data.registry)
+      });
+      weeks.set(data.week, await readWeek(data.week));
+      return result.applied ? "Zapisano powiązania receptur." : "Brak zmian do zapisania.";
+    }
     if (data.form === "meal-lock") {
       const result=await callPlanning("set_meal_lock",{week:data.week,date:data.date,slot:Number(data.slot),
         week_revision:Number(data.weekRevision),expected_revision:Number(data.revision),locked:data.lock==="yes"});
@@ -1290,6 +1312,10 @@ document.addEventListener("click", event => {
       select("Dzień docelowy","destination",options[0][0],options)+
       "<p>Skopiowane zostaną posiłki pasujące do wolnych miejsc.</p>",
       {data:{source,week:settings.week,revision:active().revision,reg:registry.revision},submit:"Pokaż podgląd"});
+  }
+  if (selected === "recipe-links") {
+    void previewRecipeLinks(settings.week).catch(error=>setStatus(error.message));
+    return;
   }
   if (selected === "plan-simulation") {
     const keys=["sniadanie","drugie_sniadanie","obiad","podwieczorek","kolacja"];

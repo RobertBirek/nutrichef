@@ -196,7 +196,7 @@ function calendar(ctx) {
     : empty("Brak danych odżywczych dla tego dnia.");
   const heading=head("Jadłospis",action("Symuluj zmianę","plan-simulation")+action("Ułóż menu","auto-menu")+
     action(ctx.weekView?"Widok dnia":"Widok tygodnia","week-view")+action("Widok miesiąca","month-view")+
-    (Object.values(ctx.plan.days).some(day=>Object.keys(day).length)?action("Kopiuj tydzień","copy-week"):"")+
+    (Object.values(ctx.plan.days).some(day=>Object.keys(day).length)?action("Kopiuj tydzień","copy-week")+action("Powiąż receptury","recipe-links"):"")+
     (!ctx.weekView && Object.keys(records).length?action("Kopiuj dzień","copy-day"):""))+period(ctx);
   if(ctx.weekView) return heading+'<div class="grid two">'+ctx.analysis.daily.map((item,index)=>
     card(shortDays[index]+" · "+dayLabel(item.day),list(slots.flatMap((label,slot)=>{

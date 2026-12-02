@@ -191,3 +191,21 @@ Wynik generate_menu w trybie weighted zawiera weights_source o wartości profile
 ### NutriChef 2.37
 
 generate_menu zwraca coverage z liczbą planowanych miejsc (target), zachowanych posiłków (kept), nowych propozycji (added) i pustych miejsc (missing) w wybranym zakresie. Szczegóły braków nadal zwraca unfilled.
+
+### NC-001-R1 · Powiązania receptur
+
+`preview_recipe_links` przyjmuje poniedziałek w polu `week`. Zwraca
+`changes`, `unresolved` oraz rewizje tygodnia i rejestru.
+Po zatwierdzeniu podglądu wywołaj `apply_recipe_links` z `week`,
+`week_revision` i `registry_revision`. Ponowne zatwierdzenie z aktualnymi
+rewizjami zwraca `applied: false`, jeżeli nic nie zostało do zapisania.
+
+`recipe_link_status`: `persisted` oznacza zapisany identyfikator, `inferred`
+jednoznaczne dopasowanie starszego wpisu, `unresolved` brak dopasowania,
+a `not_applicable` jawnie ręczne danie.
+
+Rewizja wersji receptury powstaje przy archiwizacji, więc bieżąca receptura nie
+ma identyfikatora wersji, który można zapisać podczas planowania. Nowy posiłek
+zapisuje kopię składników, ilości, porcji, wartości odżywczych i instrukcji.
+Migracja starszych posiłków dodaje wyłącznie UUID, ponieważ historycznych
+instrukcji nie można odtworzyć z bieżącej receptury.

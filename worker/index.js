@@ -275,12 +275,13 @@ async function listPurchasedItems(db,user) {
 
 function mealRecipeFields(entry) {
   return {recipe_source: entry.recipe ? "built" : entry.customRecipeId ? "custom" : "manual",
-    custom_recipe_id: entry.customRecipeId ?? null};
+    custom_recipe_id: entry.customRecipeId ?? null,
+    recipe_link_status: entry.recipe || entry.customRecipeId ? "persisted" : entry.manual ? "not_applicable" : "unresolved"};
 }
 
 function resolvedMealRecipeFields(entry, custom) {
   const match = custom && legacyRecipeMatch(entry, recipes, custom);
-  return match && custom.includes(match) ? {recipe_source:"custom", custom_recipe_id:match.id} : mealRecipeFields(entry);
+  return match && custom.includes(match) ? {recipe_source:"custom", custom_recipe_id:match.id, recipe_link_status:"inferred"} : mealRecipeFields(entry);
 }
 
 function summarizeWeek(week, { revision, state }, custom) {
@@ -395,11 +396,11 @@ async function mcp(request, env, user) {
   const reply = result => json({ jsonrpc: "2.0", id, result });
   if (body.method === "server/discover") {
     return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.38.0" } });
+      serverInfo: { name: "NutriChef", version: "2.38.1" } });
   }
   if (body.method === "initialize") {
     return reply({ protocolVersion: "2026-07-28", capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.38.0" } });
+      serverInfo: { name: "NutriChef", version: "2.38.1" } });
   }
   if (body.method === "ping") return reply({});
   if (typeof body.method === "string" && body.method.startsWith("notifications/")) {
@@ -448,7 +449,8 @@ async function migrateMealRecipes(db, user, week, input) {
     if (changes.length) await commitChanges(db,user,week,"Powiązano receptury zapisanych posiłków",
       {old:plan,state,recipeBackfill:registry});
   }
-  return {week, week_revision:plan.revision, registry_revision:registry.revision, changes, unresolved};
+  const applied = input?.apply === true && changes.length > 0;
+  return {week, week_revision:plan.revision + Number(applied), registry_revision:registry.revision, applied, changes, unresolved};
 }
 
 export default {
@@ -458,7 +460,7 @@ export default {
     try {
       if (url.pathname === "/mcp" && request.method === "POST") return await mcp(request, env, user);
       if (url.pathname === "/docs/mcp.json" && request.method === "GET") {
-        return user ? json({ version: "2.38.0", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
+        return user ? json({ version: "2.38.1", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
       }
       if (url.pathname.startsWith("/api/")) {
         if (!user) return json({ error: "Zaloguj się do prywatnego planera NutriChef." }, 401);

@@ -41,7 +41,7 @@ test("migracja zachowuje dotychczasowe dane i cztery narzędzia MCP", async () =
   const result = await rpc("tools/list");
   assert.deepEqual(result.tools.slice(0, 4).map(entry => entry.name),
     ["get_week", "list_recipes", "update_meals", "update_shopping"]);
-  assert.equal(result.tools.length, 44);
+  assert.equal(result.tools.length, 46);
   assert.deepEqual((await rpc("server/discover")).supportedVersions, ["2026-07-28"]);
   assert.equal((await tool("get_week", { week })).revision, 4);
   assert.ok((await tool("list_recipes", {})).recipes.length > 0);
@@ -763,7 +763,7 @@ test("widok miesiąca obejmuje tydzień z poprzedniego miesiąca i izoluje konta
   await request(apiWeek,"PUT",{revision:0,state},who);
   const dec=await tool("get_monthly_calendar",{month:"2026-12"},who);
   assert.equal(dec.data.days.length,31);
-  assert.deepEqual(dec.data.days[0],{date:"2026-12-01",week,day:1,meals:[{slot:2,name:"Danie",recipe_source:"manual",custom_recipe_id:null,locked:false}]});
+  assert.deepEqual(dec.data.days[0],{date:"2026-12-01",week,day:1,meals:[{slot:2,name:"Danie",recipe_source:"manual",custom_recipe_id:null,recipe_link_status:"unresolved",locked:false}]});
   const leap=await tool("get_monthly_calendar",{month:"2028-02"},who);
   assert.equal(leap.data.days.length,29);
   assert.equal((await tool("get_monthly_calendar",{month:"2026-12"},"other_calendar")).data.days[0].meals.length,0);
@@ -1089,9 +1089,20 @@ test("NC-001: podgląd migracji, kontrola rewizji, jednoznaczność i kopia zapa
   const preview = (await request(path,"GET",undefined,who)).data;
   assert.equal(preview.changes[0].custom_recipe_id,created.record.id);
   assert.equal(preview.unresolved.length,1);
+  const remote = (await tool("preview_recipe_links",{week},who)).data;
+  assert.deepEqual(remote,preview);
+  const readStatuses = async () => (await tool("get_week",{week},who)).menu.map(row=>row.recipe_link_status);
+  assert.deepEqual(await readStatuses(),["inferred","unresolved"]);
   assert.equal((await request(apiWeek,"GET",undefined,who)).data.state.days[0][2].customRecipeId,undefined);
   assert.equal((await request(path,"POST",{apply:true,week_revision:0,registry_revision:1},who)).status,409);
-  assert.equal((await request(path,"POST",{apply:true,week_revision:1,registry_revision:1},who)).status,200);
+  const revision = {week,week_revision:1,registry_revision:1};
+  assert.equal((await tool("apply_recipe_links",revision,who)).data.applied,true);
+  assert.deepEqual(await readStatuses(),["persisted","unresolved"]);
+  const history = (await tool("get_history",{},who)).events;
+  const again = (await tool("apply_recipe_links",{...revision,week_revision:2},who)).data;
+  assert.equal(again.applied,false);
+  assert.equal(again.week_revision,2);
+  assert.deepEqual((await tool("get_history",{},who)).events,history);
   const backup = (await request("/api/backup","POST",{include_health:false},who)).data;
   assert.deepEqual(backup.weeks[0].state.days[0][2],{...old,customRecipeId:created.record.id});
   assert.equal(backup.weeks[0].state.days[0][4].customRecipeId,undefined);
