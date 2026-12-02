@@ -546,3 +546,25 @@ export function monthlyBudget(month,weeks,data) {
     waste:knownWaste.length?knownWaste.reduce((sum,row)=>sum+cents(row.cost),0)/100:null,
     unpriced_losses:waste.length-knownWaste.length};
 }
+
+export function estimateRecipeNutrition(recipe,products,portions=recipe.servings || 1) {
+  const keys=["kcal","protein","fat","carbs","fiber"];
+  if(recipe.nutrition) return {source:"manual",missing:[],total:Object.fromEntries(keys.map(key=>[key,amount(recipe.nutrition[key]*portions)]))};
+  const subtotal=Object.fromEntries(keys.map(key=>[key,0]));
+  const missing=[];
+  let covered=0;
+  for(const raw of recipe.ingredients) {
+    const [name,quantity,unit]=Array.isArray(raw)?raw:[raw.name,raw.quantity,raw.unit];
+    const product=matchProduct(products,name,unit);
+    if(!product?.nutrition) {missing.push({name,unit});continue;}
+    covered++;
+    const scale=quantity/(unit==="szt."?1:100)*portions/(recipe.servings || 1);
+    for(const key of keys) subtotal[key]+=product.nutrition[key]*scale;
+  }
+  return {source:"catalog",missing,total:covered?Object.fromEntries(keys.map(key=>[key,amount(subtotal[key])])):null};
+}
+
+export function completeRecipeNutrition(recipe,products,portions) {
+  const report=estimateRecipeNutrition(recipe,products,portions);
+  return report.missing.length || !report.total || Object.values(report.total).some(value=>value>200000)?null:report.total;
+}

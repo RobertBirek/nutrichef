@@ -17,6 +17,8 @@ const openingInput={lot_id:idValue,opened_on:dateValue,after_opening_until:optio
 const cookingCostShape=schema({lotId:idValue,quantity:measure,costCents:optional(integer(0,Number.MAX_SAFE_INTEGER))});
 const monthlyInput=schema({month:{type:"string",pattern:"^20[0-9]{2}-(0[1-9]|1[0-2])$"}},[]);
 const planningTools = [
+  ["estimate_recipe_nutrition","Oszacuj wartości odżywcze przepisu dla podanej liczby porcji",
+    schema({recipe_id:idValue,source:choice(["built","custom"]),portions:integer(1,100)})],
   ["simulate_copy_week","Skopiuj posiłki na wolne miejsca innego tygodnia",
     schema({...motion,source_week:weekField,source_revision:revisionField})],
   ["get_monthly_calendar","Pokaż posiłki z dni wybranego miesiąca",monthlyInput],
@@ -75,6 +77,12 @@ async function planningCall(db,user,name,args) {
 }
 
 async function planningData(db,user,name,args) {
+  if(name==="estimate_recipe_nutrition") {
+    const {revision,data}=await readRegistry(db,user);
+    const recipe=args.source==="built"?recipesById.get(args.recipe_id):data.recipes.find(row=>row.id===args.recipe_id);
+    check(recipe,"Przepis nie istnieje.");
+    return {revision,portions:args.portions,...estimateRecipeNutrition(recipe,data.products,args.portions)};
+  }
   if(name==="get_monthly_calendar") {
     const month=args.month ?? todayInPoland().toISOString().slice(0,7);
     const start=month+"-01";
@@ -158,7 +166,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.31.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.32.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -272,10 +280,10 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
   check(start>=today && offset>=0 && offset+days<=7,"Wybierz przyszłe dni w obrębie tygodnia, włącznie z dzisiejszym.");
   const candidates=[
     ...recipes.map(recipe=>({...recipe, entry:{recipe:recipe.id,name:recipe.name,
-      meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable ?? null}}})),
+      meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.products,1)}}})),
     ...registry.recipes.filter(recipe=>!recipe.addedAlcohol).slice(0,40).map(recipe=>({...recipe,
       entry:{name:recipe.name,ingredients:recipe.ingredients.map(i=>[i.name,amount(i.quantity/recipe.servings),i.unit]),
-        meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable,nutrition:recipe.nutrition ?? null}}}))
+        meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable,nutrition:completeRecipeNutrition(recipe,registry.products,1)}}}))
   ].filter(recipe=> (recipe.ingredients||[]).every(value=>ingredientAllowed(registry,Array.isArray(value)?{name:value[0]}:value)));
   const profile=registry.profile;
   const stockProducts=new Map(registry.stocks.map(lot=>[lot.id,lot.productId]));

@@ -1,6 +1,6 @@
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -264,7 +264,9 @@ function recordForm(collection, id = "", seed = null) {
     columns(quantityInput("Ilość w opakowaniu", "packSize", item.packSize), moneyInput("Cena opakowania (zł)", "packPrice", item.packPrice)) +
     area("Inne opakowania (ilość i opcjonalna cena w PLN, np. 250 = 4,99)", "packageVariants",(item.packageVariants||[]).map(v=>v.size+" = "+(v.price??"")).join("\n"),600) +
     columns(num("Stan MIN", "min", item.min, 100000), quantityInput("Stan MAX", "max", item.max)) +
-    check("Zawiera dodany alkohol", "addedAlcohol", item.addedAlcohol);
+    check("Zawiera dodany alkohol", "addedAlcohol", item.addedAlcohol)+
+    '<details><summary>Wartości odżywcze</summary><p>Podaj wartości na 100 g, 100 ml lub 1 sztukę zgodnie z jednostką produktu.</p>'+
+    columns(...nutritionFields.map(([key,label,max])=>num(label,key,item.nutrition?.[key],max)))+"</details>";
   if (collection === "stocks") {
     if (!data.products.length) {
       showDialog("Partia zapasu", '<p>Najpierw dodaj produkt do katalogu.</p><div class="dialog-actions">' +
@@ -355,7 +357,7 @@ function getNutrition(values) {
 function collectRecord(collection, values) {
   const { s, n, b, rows } = values;
   if (collection === "products") return { name: s("name"), aliases: s("aliases").split("\n").map(val => val.trim()).filter(Boolean),
-    unit: s("unit"), kind: s("kind"), barcode:s("barcode") || null, packageVariants:s("packageVariants").split("\n").filter(x=>x.trim()).map(line=>{
+    unit: s("unit"), kind: s("kind"), nutrition:getNutrition(values), barcode:s("barcode") || null, packageVariants:s("packageVariants").split("\n").filter(x=>x.trim()).map(line=>{
       const match=line.match(/^\s*(\d+(?:[.,]\d{1,3})?)\s*(?:=\s*(\d+(?:[.,]\d{1,2})?)?)?\s*$/);
       if(!match) throw new Error("Wpisz ilość i opcjonalną cenę opakowania, np. 250 = 4,99.");
       return {size:Number(match[1].replace(",",".")),price:match[2]?Number(match[2].replace(",",".")):null};
@@ -410,9 +412,9 @@ function mealValues(values, prior) {
   if (type === "built") {
     const recipe = built.find(value => value.id === recipeId);
     if (!recipe) throw new Error("Przepis już nie jest dostępny.");
-    if (portions === 1) return { recipe: recipe.id, name: recipe.name, meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null } };
+    if (portions === 1) return { recipe: recipe.id, name: recipe.name, meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
     return { recipe: "", name: recipe.name, ingredients: recipe.ingredients.map(([name, quantity, unit]) => [name, amount(quantity * portions), unit]),
-      meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null } };
+      meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
   }
   if (type === "custom") {
     const recipe = registry.data.recipes.find(value => value.id === recipeId);
@@ -420,7 +422,7 @@ function mealValues(values, prior) {
     const multiplier = portions / recipe.servings;
     return { recipe: "", name: recipe.name, ingredients: recipe.ingredients.map(({ name, quantity, unit }) => [name, amount(quantity * multiplier), unit]),
       meta: { minutes: recipe.minutes, portions, portable: recipe.portable,
-        nutrition: recipe.nutrition ? Object.fromEntries(Object.entries(recipe.nutrition).map(([key, value]) => [key, amount(value * portions)])) : null } };
+        nutrition: completeRecipeNutrition(recipe,registry.data.products,portions) } };
   }
   const override = rows("ingredient").map(({ name, quantity, unit }) => [name, quantity, unit]);
   const unchanged = prior?.name === s("name") && prior?.meta?.portions === portions &&
@@ -443,12 +445,15 @@ function shoppingForm(index, seed = null) {
 function recipeDetails(type, id) {
   const recipe = (type === "built" ? built : registry.data.recipes).find(item => item.id === id);
   const ingredients = recipe.ingredients.map(value => Array.isArray(value) ? { name: value[0], quantity: value[1], unit: value[2] } : value);
+  const report=estimateRecipeNutrition(recipe,registry.data.products,1);
+  const nutrition=report.total?"<p>Na porcję · "+h(Object.entries(report.total).map(([key,value])=>
+    qty(value)+" "+nutritionFields.find(item=>item[0]===key)[1]).join(" · "))+"</p>":"<p>Brak danych odżywczych.</p>";
+  const missing=report.missing.length?"<p>Brak danych dla: "+h(report.missing.map(item=>item.name+" ("+item.unit+")").join(", "))+"</p>":"";
   showDialog(recipe.name, `<p class="muted">${recipe.minutes} min · ${recipe.servings || 1} porcji${recipe.rating ? " · ocena " + recipe.rating + "/5" : ""}</p>
     <h3 class="section-title">Składniki</h3><ul>${ingredients.map(item => `<li>${h(item.name)} · ${h(qty(item.quantity))} ${h(item.unit)}</li>`).join("")}</ul>
     <h3 class="section-title">Przygotowanie</h3><ol>${recipe.steps.map(step => '<li>' + h(step) + '</li>').join("")}</ol>
     ${recipe.allergens ? `<p class="muted">Alergeny · ${h(recipe.allergens)}</p>` : ""}${recipe.notes ? `<p>${h(recipe.notes)}</p>` : ""}
-    ${recipe.nutrition ? `<p class="muted">Na porcję · ${Object.entries(recipe.nutrition).map(([key, value]) =>
-      h(qty(value) + " " + nutritionFields.find(item => item[0] === key)[1])).join(" · ")}</p>` : ""}
+    ${report.missing.length && report.total?"<strong>Suma częściowa</strong>":""}${nutrition}${missing}
     <div class="dialog-actions">${action("Tryb gotowania","cooking-recipe",{source:type,id},"")}${type === "custom" ? action("Wersje","recipe-versions",{id})+action("Edytuj przepis", "edit", { collection: "recipes", id }) : ""}${closeAction()}</div>`);
 }
 

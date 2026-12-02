@@ -22,7 +22,7 @@ const receiptLineShape = schema({
 
 const formSchemas = {
   products: schema({
-    name: string(80, 1), barcode:optional(string(14,8)), aliases: array(string(80, 1), 12), unit: unitValue,
+    name: string(80, 1), nutrition:optional(nutritionShape), barcode:optional(string(14,8)), aliases: array(string(80, 1), 12), unit: unitValue,
     kind: choice(["fresh", "durable"]), packageVariants:array(schema({size:measure,price:optional(moneyValue)}),12), packSize: optional(measure), packPrice: optional(moneyValue),
     min: optional(number(0, 10000000)), max: optional(measure), addedAlcohol: bool
   }, ["name", "unit", "kind"]),
@@ -208,6 +208,10 @@ function cleanRegistryRecord(data, collection, input, id) {
     check(!data.products.some(item => item.id !== id && item.unit === value.unit &&
       [item.name, ...item.aliases].some(alias => keys.includes(nameKey(alias)))), "Nazwa lub alias są już zajęte w tej jednostce.");
     const old = data.products.find(item => item.id === id);
+    if(old?.nutrition && !Object.hasOwn(input,"nutrition")) {
+      check(old.unit===value.unit,"Przy zmianie jednostki podaj nowe wartości odżywcze lub usuń poprzednie.");
+      value.nutrition=old.nutrition;
+    }
     if(old?.barcode && !Object.hasOwn(input,"barcode")) value.barcode=old.barcode;
     if(old?.packageVariants && !Object.hasOwn(input,"packageVariants")) value.packageVariants=old.packageVariants;
     if(value.barcode!=null) {
@@ -388,7 +392,7 @@ async function callRegistryTool(db, user, name, args) {
       ingredients: recipe.ingredients.map(item => [item.name, amount(item.quantity * multiply), item.unit]),
       meta: {
         minutes: recipe.minutes, portable: recipe.portable, portions: args.servings,
-        nutrition: recipe.nutrition ? Object.fromEntries(Object.entries(recipe.nutrition).map(([key, value]) => [key, amount(value * args.servings)])) : null
+        nutrition: completeRecipeNutrition(recipe,registry.data.products,args.servings)
       }
     };
     return summarizeWeek(week, await writeWeek(db, user, week, plan.revision, plan.state));

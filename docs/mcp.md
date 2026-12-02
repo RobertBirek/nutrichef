@@ -167,3 +167,7 @@ get_monthly_calendar przyjmuje opcjonalny month jako RRRR-MM. Zwraca wszystkie d
 ### NutriChef 2.31
 
 simulate_copy_week przyjmuje week i week_revision tygodnia docelowego, source_week i source_revision tygodnia źródłowego oraz expected_revision rejestru. Kopiuje posiłki od dzisiejszej daty do wolnych miejsc, zachowując istniejące wpisy, zakupowy budżet i listę zakupów. commit_plan sprawdza także aktualność źródła.
+
+### NutriChef 2.32
+
+Produkty przyjmują opcjonalne nutrition: kcal, protein, fat, carbs i fiber na 100 g, 100 ml lub 1 sztukę zgodnie z jednostką produktu. estimate_recipe_nutrition zwraca szacunek dla wskazanej liczby porcji, źródło i listę braków. Ręczne wartości w przepisie mają pierwszeństwo. Podczas planowania zapisywany jest wyłącznie kompletny szacunek.

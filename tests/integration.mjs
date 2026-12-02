@@ -40,7 +40,7 @@ test("migracja zachowuje dotychczasowe dane i cztery narzędzia MCP", async () =
   const result = await rpc("tools/list");
   assert.deepEqual(result.tools.slice(0, 4).map(entry => entry.name),
     ["get_week", "list_recipes", "update_meals", "update_shopping"]);
-  assert.equal(result.tools.length, 43);
+  assert.equal(result.tools.length, 44);
   assert.deepEqual((await rpc("server/discover")).supportedVersions, ["2026-07-28"]);
   assert.equal((await tool("get_week", { week })).revision, 4);
   assert.ok((await tool("list_recipes", {})).recipes.length > 0);
@@ -769,4 +769,23 @@ test("kopiowanie tygodnia zachowuje zakupy i wpisane dania oraz sprawdza źród�
   assert.equal((await commit(preview)).error.code,"REVISION_CONFLICT");
   assert.equal((await commit(await tool("simulate_copy_week",{...args,source_revision:2},who))).success,true);
   assert.equal((await tool("get_week",{week:target},who)).menu[0].name,"Nowe");
+});
+
+test("wartości przepisu wynikają z katalogu, a niepełny wynik oznacza braki",async()=>{
+  const who="recipe_nutrition_fixture";
+  const nutrition={kcal:100,protein:7,fat:2,carbs:15,fiber:3};
+  await tool("write_registry",{collection:"products",operation:"upsert",expected_revision:0,record:{...product,nutrition}},who);
+  const recipe={name:"Danie",servings:2,minutes:12,portable:false,addedAlcohol:false,
+    ingredients:[{name:"ryż suchy",quantity:400,unit:"g"},{name:"Brak",quantity:50,unit:"g"}],steps:["Przygotuj."]};
+  const created=await tool("write_registry",{collection:"recipes",operation:"upsert",expected_revision:1,record:recipe},who);
+  const args={recipe_id:created.record.id,source:"custom",portions:1};
+  const partial=(await tool("estimate_recipe_nutrition",args,who)).data;
+  assert.equal(partial.total.kcal,200);
+  assert.deepEqual(partial.missing,[{name:"Brak",unit:"g"}]);
+  await tool("write_registry",{collection:"recipes",operation:"upsert",id:created.record.id,expected_revision:2,
+    record:{...recipe,nutrition}},who);
+  const complete=(await tool("estimate_recipe_nutrition",{...args,portions:3},who)).data;
+  assert.equal(complete.source,"manual");
+  assert.equal(complete.total.kcal,300);
+  assert.deepEqual(complete.missing,[]);
 });
