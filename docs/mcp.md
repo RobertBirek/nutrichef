@@ -187,3 +187,7 @@ Profil przyjmuje menuWeights zgodne z polami weights generatora. Przekazanie nul
 ### NutriChef 2.36
 
 Wynik generate_menu w trybie weighted zawiera weights_source o wartości profile lub request, zależnie od źródła wag.
+
+### NutriChef 2.37
+
+generate_menu zwraca coverage z liczbą planowanych miejsc (target), zachowanych posiłków (kept), nowych propozycji (added) i pustych miejsc (missing) w wybranym zakresie. Szczegóły braków nadal zwraca unfilled.

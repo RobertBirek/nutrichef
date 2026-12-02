@@ -310,6 +310,7 @@ test("pełny tydzień generuje i zapisuje 35 posiłków, z zachowaniem śniadań
   const generated=await tool("generate_menu",args,who);
   assert.equal(generated.success,true,JSON.stringify(generated));
   assert.deepEqual(generated.data.unfilled,[]);
+  assert.deepEqual(generated.data.coverage,{target:35,kept:0,added:35,missing:0});
   assert.equal(Object.values(generated.data.plan.days).flatMap(Object.values).length,35);
   for(let i=0;i<5;i++) {
     const slots=generated.data.plan.days[i];

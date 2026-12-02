@@ -7,5 +7,5 @@
     "dev": "node scripts/build.mjs && node tests/preview.mjs",
     "test": "node scripts/build.mjs && node --test tests/integration.mjs"
   },
-  "version": "2.36.0"
+  "version": "2.37.0"
 }

@@ -692,13 +692,16 @@ document.addEventListener("submit", event => {
           const reason=pick?" · "+pick.minutes+" min · produkty z zapasów: "+pick.stock_products:"";
           return "<li>"+h(label)+" · "+h(title)+(existing[slot] && JSON.stringify(existing[slot])===JSON.stringify(entries[slot])?" · zachowany":"")+h(reason)+"</li>";
         });
-        return "<details><summary>"+h(dayLabel(day))+"</summary><ul>"+rows.join("")+"</ul></details>";
+        return "<details"+(automatic && proposed.unfilled.some(item=>item.date===day)?" open":"")+"><summary>"+h(dayLabel(day))+"</summary><ul>"+rows.join("")+"</ul></details>";
       }).join("");
       const weightSummary=proposed.weights
         ? "<p>"+h(proposed.weights_source==="profile"?"Wagi z profilu":"Wagi tej propozycji")+"</p><ul>"+
           Object.entries(menuWeightLabels).map(([key,label])=>"<li>"+h(label)+" · "+h(proposed.weights[key] ?? 0)+"</li>").join("")+"</ul>"
         : "";
-      const body = (automatic?"<p>Priorytet · "+h(menuPriorities[proposed.priority])+"</p>":"")+weightSummary+menu+
+      const coverage=proposed.coverage;
+      const coverageMarkup=coverage?"<p>"+h("Nowe: "+coverage.added+" · zachowane: "+coverage.kept+
+        " · puste: "+coverage.missing+" / "+coverage.target)+"</p>":"";
+      const body = (automatic?"<p>Priorytet · "+h(menuPriorities[proposed.priority])+"</p>":"")+coverageMarkup+weightSummary+menu+
         planChangesMarkup(proposed.changes)+
         (lines.length?"<ul>"+lines.map(l=>"<li>"+h(l)+"</li>").join("")+"</ul>":"");
       keepDialog = true;

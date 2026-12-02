@@ -166,7 +166,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.36.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.37.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -233,7 +233,8 @@ async function planningData(db,user,name,args) {
   const warnings=[...analysis.warnings];
   if(analysis.budget.unknownCosts || analysis.budget.missingManualPrices) warnings.push({code:"unknown_prices",text:"Część zakupów nie ma znanej ceny."});
   if(unfilled.length) warnings.push({code:"unfilled",text:"Brak pasujących przepisów dla "+unfilled.length+" pozycji."});
-  const result={...(name==="generate_menu"?{priority,recommendations,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
+  const coverage=name==="generate_menu"?menuCoverage(week,args.start,args.days,old.state,registry.data.profile.mealsPerDay,recommendations,unfilled):null;
+  const result={...(name==="generate_menu"?{priority,recommendations,coverage,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
     balance:analysis.ingredientBalance,shopping:analysis.shopping,budget:analysis.budget,daily:analysis.daily,inventory:analysis.inventory};
   if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid) {
     result.simulation_id=crypto.randomUUID();
@@ -344,7 +345,7 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
         recommendations.push({date:isoAdd(week,day),slot,minutes:chosen.recipe.minutes,stock_products:chosen.stockProductsUsed});
       }
       else unfilled.push({date:isoAdd(week,day),slot,
-        reason:eligible ? "budget" : slot<2 ? "breakfast_rules" : "no_recipe"});
+        reason:eligible ? "budget" : candidates.length && slot<2 ? "breakfast_rules" : "no_recipe"});
     }
   }
   return unfilled;
@@ -524,4 +525,13 @@ async function changeStockLot(db,user,name,args) {
   await commitChanges(db,user,"",(opening?"Otwarto partię · ":"Przeniesiono partię · ")+product.name,null,{old:snapshot,data},null,
     [guardReservationCalendar(db,user,today,calendar)]);
   return {...preview,revision:snapshot.revision+1};
+}
+
+function menuCoverage(week,start,days,state,mealsPerDay,recommendations,unfilled) {
+  const offset=(utcDay(start)-weekDate(week))/86400000;
+  let kept=0;
+  for(let day=offset;day<offset+days;day++) {
+    for(let slot=0;slot<mealsPerDay;slot++) if(state.days[day]?.[slot]) kept++;
+  }
+  return {target:days*mealsPerDay,kept,added:recommendations.length,missing:unfilled.length};
 }
