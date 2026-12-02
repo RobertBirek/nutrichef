@@ -608,10 +608,14 @@ test("kopia przenosi wersje przepisu i pozwala archiwizować po odtworzeniu",asy
 
 test("odbiór: tekst paragonu, przyjęcie przez HTTP, zmiana z MCP i rozliczenie posiłku",async()=>{
   const who="acceptance_receipt_to_meal";
+  const {week}=await tool("get_week",{},who);
+  const apiWeek="/api/weeks/"+week;
+  const today=new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Warsaw",dateStyle:"short"}).format(new Date());
+  const day=Math.round((Date.parse(today)-Date.parse(week))/86400000);
   const {parseReceiptText}=await import("../public/receipt-scan.mjs");
-  const parsed=parseReceiptText("Kaufland\n"+week+"\nPARAGON FISKALNY\nPOMIDORY 0,450 kg x 10,00 4,50 A\nSUMA PLN 4,50");
+  const parsed=parseReceiptText("Kaufland\n"+today+"\nPARAGON FISKALNY\nPOMIDORY 0,450 kg x 10,00 4,50 A\nSUMA PLN 4,50");
   const lines=parsed.lines.map(row=>({name:"Pomidory",quantity:row.quantity*1000,unit:"g",total:row.total}));
-  assert.equal((await request(apiWeek,"PUT",{revision:0,state:{budget:400,days:{0:{2:{recipe:"",name:"Obiad",ingredients:[["Pomidory",100,"g"]]}}},
+  assert.equal((await request(apiWeek,"PUT",{revision:0,state:{budget:400,days:{[day]:{0:{recipe:"",name:"Zostaje",ingredients:[]},2:{recipe:"",name:"Obiad",ingredients:[["Pomidory",100,"g"]]}}},
     items:[{name:"Pomidory",amount:"450 g",bought:false,price:null}]}},who)).status,200);
 
   const receipt=(await request("/api/registry","POST",{action:"write_registry",collection:"receipts",operation:"upsert",
@@ -621,13 +625,17 @@ test("odbiór: tekst paragonu, przyjęcie przez HTTP, zmiana z MCP i rozliczenie
     lines:[{index:0,quantity:450,kind:"fresh",location:"fridge",shoppingIndex:0}]};
   assert.equal((await request("/api/workflow","POST",intake,who)).status,200);
   assert.equal((await tool("get_week",{week},who)).shopping[0].bought,true);
+  const locked=await tool("set_meal_lock",{week,date:today,slot:0,week_revision:2,expected_revision:2,locked:true},who);
+  assert.equal(locked.data.locked,true);
   const updated=await tool("update_meals",{week,expected_revision:2,
-    changes:[{date:week,meal:"obiad",name:"Nowy obiad",ingredients:[{name:"Pomidory",quantity:200,unit:"g"}]}]},who);
-  assert.equal(updated.menu[0].name,"Nowy obiad");
+    changes:[{date:today,meal:"obiad",name:"Nowy obiad",ingredients:[{name:"Pomidory",quantity:200,unit:"g"}]}]},who);
+  assert.equal(updated.menu.map(item=>item.name).join(","),"Zostaje,Nowy obiad");
 
   const lot=(await tool("get_registry",{collection:"stocks"},who)).records[0];
-  const cooked=await request("/api/workflow","POST",{action:"cook_meal",week,week_revision:3,expected_revision:2,
-    day:0,slot:2,portions:1,leftovers:0,lots:[{id:lot.id,quantity:200}]},who);
+  const inventory=await tool("get_overview",{week,view:"inventory"},who);
+  assert.ok(inventory.reservations.find(row=>row.id===lot.id).allocations.some(row=>row.day===today && row.slot===2 && row.quantity===200));
+  const cooked=await request("/api/workflow","POST",{action:"cook_meal",week,week_revision:3,expected_revision:3,
+    day,slot:2,portions:1,leftovers:0,lots:[{id:lot.id,quantity:200}]},who);
   assert.equal(cooked.status,200);
   assert.equal((await tool("get_registry",{collection:"stocks"},who)).records[0].quantity,250);
   const budget=await tool("get_overview",{week,view:"budget"},who);
