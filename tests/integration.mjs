@@ -807,3 +807,18 @@ test("wagi różnorodności i resztek zmieniają ocenę kandydatów",async()=>{
   assert.deepEqual(menuWeightScores(candidates,{cost:0,time:0,stock:0,variety:100}),[100,0]);
   assert.deepEqual(menuWeightScores(candidates,{cost:0,time:0,stock:0,leftovers:100}),[0,100]);
 });
+
+test("generator korzysta z zapisanych wag, a starsza edycja profilu je zachowuje",async()=>{
+  const who="menu_profile_fixture";
+  const {id,...profile}=profileDefaults;
+  const menuWeights={cost:10,time:50,stock:20,variety:10,leftovers:10};
+  const save={operation:"upsert",collection:"profile",id,expected_revision:0,record:{...profile,menuWeights}};
+  assert.equal((await tool("write_registry",save,who)).revision,1);
+  assert.equal((await tool("write_registry",{...save,expected_revision:1,record:{...profile,name:"Profil"}},who)).revision,2);
+  const {week:now}=await tool("get_week",{},who);
+  const target=isoAdd(now,7);
+  const result=await tool("generate_menu",{week:target,week_revision:0,expected_revision:2,start:target,days:2,priority:"weighted"},who);
+  assert.deepEqual(result.data.weights,menuWeights);
+  assert.equal((await tool("write_registry",{...save,expected_revision:2,record:{...profile,menuWeights:null}},who)).revision,3);
+  assert.equal((await tool("get_registry",{collection:"profile"},who)).records[0].menuWeights,null);
+});

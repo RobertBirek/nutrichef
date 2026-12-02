@@ -588,3 +588,7 @@ export function menuWeightScores(candidates,weights) {
     return sum+(weights[key] ?? 0)*(max>min?(get(row)-min)/(max-min):0);
   },0));
 }
+
+export const defaultMenuWeights={cost:40,time:20,stock:20,variety:10,leftovers:10};
+export const menuWeightLabels={cost:"Koszt zakupów",time:"Czas przygotowania",stock:"Wykorzystanie zapasów",
+  variety:"Różnorodność dań",leftovers:"Mniej resztek świeżych produktów"};

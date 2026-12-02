@@ -1,6 +1,6 @@
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -571,6 +571,13 @@ document.addEventListener("submit", event => {
         expected_revision:Number(data.revision),record:{...profile,noticeMuted}});
       return "Zapisano ustawienia powiadomień.";
     }
+    if (data.form==="menu-weight-profile") {
+      const {id,...profile}=registry.data.profile;
+      const menuWeights=b("useDefaults")?null:Object.fromEntries(Object.keys(defaultMenuWeights).map(key=>[key,n(key+"Weight")]));
+      await saveRegistry("write_registry",{collection:"profile",operation:"upsert",id,
+        expected_revision:Number(data.revision),record:{...profile,menuWeights}});
+      return "Zapisano ustawienia generatora.";
+    }
     if (data.form === "dashboard-layout") {
       const dashboardLayout=[...formNode.querySelectorAll("[data-widget]")].map(row=>({
         key:row.dataset.widget,visible:row.querySelector("input").checked
@@ -890,6 +897,10 @@ document.addEventListener("click", event => {
   }
   if(selected==="monthly-budget") {
     form("Podsumowanie miesiąca","monthly-budget",input("Miesiąc","month",today.slice(0,7),{type:"month",required:true}),{submit:"Pokaż"});
+  }
+  if(selected==="menu-weight-profile") {
+    form("Wagi generatora","menu-weight-profile",menuWeightFields(registry.data.profile.menuWeights)+
+      check("Wróć do trybów domyślnych przy otwieraniu generatora","useDefaults",false),{data:{revision:registry.revision}});
   }
   if (selected === "backup") {
     form("Eksport kopii JSON","backup",check("Dołącz prywatne pomiary i aktywność","includeHealth",false),
@@ -1248,17 +1259,19 @@ function menuDurations(start) {
   });
 }
 
+function menuWeightFields(saved) {
+  const values=saved?{variety:0,leftovers:0,...saved}:defaultMenuWeights;
+  return Object.entries(menuWeightLabels).map(([key,label])=>countInput(label,key+"Weight",values[key],100,0,true)).join("");
+}
+
 function autoMenuForm(start,starts) {
   const durations=menuDurations(start);
+  const saved=registry.data.profile.menuWeights;
   form("Ułóż menu","auto-preview",select("Początek","autoStart",start,starts)+
     select("Liczba dni","days",durations.at(-1)[0],durations)+
-    select("Priorytet","priority","cost",Object.entries(menuPriorities))+
-    '<fieldset name="menuWeights" hidden disabled><legend>Wagi od 0 do 100</legend>'+
-    countInput("Koszt zakupów","costWeight",40,100,0,true)+
-    countInput("Czas przygotowania","timeWeight",20,100,0,true)+
-    countInput("Wykorzystanie zapasów","stockWeight",20,100,0,true)+
-    countInput("Różnorodność dań","varietyWeight",10,100,0,true)+
-    countInput("Mniej resztek świeżych produktów","leftoversWeight",10,100,0,true)+"</fieldset>",
+    select("Priorytet","priority",saved?"weighted":"cost",Object.entries(menuPriorities))+
+    '<fieldset name="menuWeights"'+(saved?"":" hidden disabled")+'><legend>Wagi od 0 do 100</legend>'+
+    menuWeightFields(saved)+"</fieldset>",
     {data:{week:settings.week,revision:active().revision,reg:registry.revision},submit:"Ułóż propozycję"});
 }
 

@@ -179,3 +179,7 @@ generate_menu obsługuje priority=weighted oraz weights z polami cost, time i st
 ### NutriChef 2.34
 
 Wagi generatora przyjmują opcjonalne variety i leftovers od 0 do 100. variety premiuje mniejszą liczbę wystąpień nazwy dania w planie. leftovers premiuje mniejszy udział niewykorzystanych ilości w zaplanowanych zakupach świeżych produktów. Starsze wywołania bez nowych pól przyjmują dla nich wagę zero.
+
+### NutriChef 2.35
+
+Profil przyjmuje menuWeights zgodne z polami weights generatora. Przekazanie null usuwa zapisane preferencje. Pominięcie pola w starszej edycji zachowuje ustawienia. generate_menu w trybie weighted może użyć zapisanych wag, jeśli wywołanie nie podaje własnych.

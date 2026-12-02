@@ -20,6 +20,8 @@ const receiptLineShape = schema({
   packages: optional(integer(1, 10000)), total: moneyValue
 }, ["name", "unit", "quantity", "total"]);
 
+const menuWeightsShape=schema(Object.fromEntries(Object.keys(defaultMenuWeights).map(key=>[key,integer(0,100)])),["cost","time","stock"]);
+
 const formSchemas = {
   products: schema({
     name: string(80, 1), nutrition:optional(nutritionShape), barcode:optional(string(14,8)), aliases: array(string(80, 1), 12), unit: unitValue,
@@ -51,6 +53,7 @@ const formSchemas = {
     minutes: optional(integer(1, 1440)), steps: optional(integer(0, 200000)), notes: string(300)
   }, ["date"]),
   profile: schema({
+    menuWeights:optional(menuWeightsShape),
     noticeMuted:array(choice(Object.keys(noticeKinds)),Object.keys(noticeKinds).length),
     dashboardLayout:array(schema({key:choice(Object.keys(dashboardWidgets)),visible:bool}),Object.keys(dashboardWidgets).length),
     name: string(70), mealsPerDay: integer(1, 5), weeklyBudget: moneyValue,
@@ -194,6 +197,9 @@ function ingredientAllowed(data, { name }) {
 function cleanRegistryRecord(data, collection, input, id) {
   validateShape(input, formSchemas[collection], "record");
   const value = { ...input, id };
+  if (collection === "profile" && value.menuWeights) {
+    check(Object.values(value.menuWeights).some(weight=>weight>0),"Ustaw przynajmniej jedną wagę powyżej zera.");
+  }
   if (collection === "profile" && value.dashboardLayout) {
     check(new Set(value.dashboardLayout.map(item=>item.key)).size===value.dashboardLayout.length,
       "Sekcja pulpitu może wystąpić tylko raz.");
@@ -260,8 +266,10 @@ function editRegistry(data, collection, operation, id, input, allowDuplicate=fal
     check(operation === "upsert" && (!id || id === "profile"), "Profil ma stały identyfikator.");
     const layout=data.profile.dashboardLayout;
     const noticeMuted=data.profile.noticeMuted;
+    const menuWeights=data.profile.menuWeights;
     data.profile = cleanRegistryRecord(data, collection, input, "profile");
     if(layout && !Object.hasOwn(input,"dashboardLayout")) data.profile.dashboardLayout=layout;
+    if(menuWeights && !Object.hasOwn(input,"menuWeights")) data.profile.menuWeights=menuWeights;
     if(noticeMuted && !Object.hasOwn(input,"noticeMuted")) data.profile.noticeMuted=noticeMuted;
     return data.profile;
   }
