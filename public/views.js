@@ -1,10 +1,11 @@
-import { isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
+import { renderIcon } from "./icons.js";
+import { preparedMealTask, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
 
 export const nav = [
-  ["pulpit", "Pulpit", "▦"], ["plan", "Jadłospis", "▤"], ["zakupy", "Zakupy", "▣"],
-  ["zapasy", "Zapasy", "▥"], ["przepisy", "Przepisy", "▧"], ["prep", "Meal prep", "◷"],
-  ["paragony", "Paragony", "≡"], ["budzet", "Budżet", "◈"], ["monitoring", "Monitoring", "⌁"],
-  ["profil", "Profil", "◉"]
+  ["pulpit", "Pulpit", "layout-dashboard"], ["plan", "Jadłospis", "calendar-days"], ["zakupy", "Zakupy", "shopping-basket"],
+  ["zapasy", "Zapasy", "warehouse"], ["przepisy", "Przepisy", "book-open"], ["prep", "Meal prep", "timer"],
+  ["paragony", "Paragony", "receipt-text"], ["budzet", "Budżet", "wallet"], ["monitoring", "Monitoring", "activity"],
+  ["profil", "Profil", "circle-user-round"]
 ];
 export const slots = ["Śniadanie", "II śniadanie", "Obiad", "Podwieczorek", "Kolacja"];
 const slotObjects = ["śniadanie", "II śniadanie", "obiad", "podwieczorek", "kolację"];
@@ -19,9 +20,70 @@ export const pln = value => value == null ? "—" : moneyFormat.format(value);
 export const qty = value => value == null ? "—" : numberFormat.format(value);
 export const dayLabel = value => value ? new Date(value + "T12:00:00Z").toLocaleDateString("pl-PL", { day: "numeric", month: "short", timeZone: "UTC" }) : "—";
 
+const actionIcons = new Map(Object.entries({
+  "global-search": "search",
+  "theme": "sun-moon",
+  "refresh": "refresh-cw",
+  "close-icon": "x",
+  "notices": "bell",
+  "dashboard-layout": "panels-top-left",
+  "history": "history",
+  "month-view": "calendar-range",
+  "copy-day": "copy",
+  "copy-week": "copy-plus",
+  "plan-simulation": "flask-conical",
+  "menu-weight-profile": "sliders-horizontal",
+  "recipe-versions": "book-copy",
+  "meal-lock": "lock-keyhole",
+  "meal-consumption": "utensils",
+  "move-meal": "calendar-arrow-up",
+  "transfer-stock": "truck",
+  "swaps": "arrow-right-left",
+  "cooking-meal": "chef-hat",
+  "cook": "circle-check",
+  "prepare-planned-meal": "package-check",
+  "skip-meal": "circle-minus",
+  "restore-meal": "undo-2",
+  "open-package": "package-open",
+  "package-options": "boxes",
+  "remove-row": "minus",
+  "delete-record": "trash-2",
+  "delete-meal": "trash-2",
+  "delete-shopping": "trash-2",
+  "notice-settings": "settings",
+  "notice-read": "check",
+  "notice-snooze": "clock",
+  "cycle-add": "list-plus",
+  "export-csv": "file-spreadsheet",
+  "backup": "database-backup",
+  "widget-up": "arrow-up",
+  "widget-down": "arrow-down"
+}));
+
+function actionIcon(label, name, data) {
+  if (name === "edit" || name === "shopping-item") {
+    if (label === "Na liście") return "list-checks";
+    if (label === "Edytuj" || (data.id && label.startsWith("Edytuj"))) return "pencil";
+    return "";
+  }
+  if (name === "meal") return label.startsWith("Dodaj") ? "plus" : "pencil";
+  if (name === "week") return ({ "-1": "chevron-left", 0: "calendar-check", 1: "chevron-right" })[data.offset];
+  if (name === "month-view" && label.startsWith("Poprzedni")) return "chevron-left";
+  if (name === "month-view" && label.startsWith("Następny")) return "chevron-right";
+  if (name === "meal-lock" && label.startsWith("Odblokuj")) return "lock-keyhole-open";
+  if (name === "meal-consumption" && label.startsWith("Cofnij")) return "undo-2";
+  return actionIcons.get(name);
+}
+
 export function action(label, name, data = {}, style = "ghost") {
-  return `<button type="button" class="${h(style)}" data-action="${h(name)}" ${Object.entries(data).map(([key, val]) =>
-    `data-${key}="${h(val)}"`).join(" ")}>${h(label)}</button>`;
+  const icon = actionIcon(label, name, data);
+  const unread = name === "notices" ? label.match(/\((\d+)\)$/)?.[1] : null;
+  const attrs = icon ? ` aria-label="${h(label)}" data-tooltip="${h(label)}"` : "";
+  const content = icon ? `${renderIcon(icon)}${unread
+    ? `<span class="icon-count" aria-hidden="true">${h(unread)}</span>` : ""}` : h(label);
+  const handler = name === "close-icon" ? "close" : name;
+  return `<button type="button" class="${h(style)}${icon ? " icon-button" : ""}" data-action="${h(handler)}"${attrs} ${Object.entries(data).map(([key, val]) =>
+    `data-${key}="${h(val)}"`).join(" ")}>${content}</button>`;
 }
 
 function head(title, tools = "", note = "") {
@@ -34,7 +96,8 @@ function card(title, body, tools = "") {
 const empty = text => `<p class="empty">${h(text)}</p>`;
 const pill = (text, type = "") => `<span class="pill ${h(type)}">${h(text)}</span>`;
 const metric = (label, value) => `<article class="metric"><span>${h(label)}</span><strong>${h(value)}</strong></article>`;
-const link = (label, target) => `<a class="button ghost" href="#${h(target)}">${h(label)}</a>`;
+const link = (label, target) => `<a class="button ghost icon-button" href="#${h(target)}"
+  aria-label="${h(label)}" data-tooltip="${h(label)}">${renderIcon("arrow-up-right")}</a>`;
 const row = (title, subtitle, trail = "") => `<li class="list-row"><div><strong>${h(title)}</strong>${subtitle ? `<small>${h(subtitle)}</small>` : ""}</div><div class="actions">${trail}</div></li>`;
 const list = (rows, message) => rows.length ? `<ul class="list">${rows.join("")}</ul>` : empty(message);
 const edit = (collection, id, label = "Edytuj") => action(label, "edit", { collection, id });
@@ -42,9 +105,9 @@ const tab = (label, name, value, current) => `<button class="ghost" type="button
 
 function period(ctx) {
   return `<div class="period" role="group" aria-label="Wybór tygodnia">
-    <button type="button" class="icon-button ghost" data-action="week" data-offset="-1" aria-label="Poprzedni tydzień">‹</button>
+    ${action("Poprzedni tydzień", "week", { offset: -1 })}
     <strong>${dayLabel(ctx.week)} – ${dayLabel(isoAdd(ctx.week, 6))}</strong>
-    <button type="button" class="icon-button ghost" data-action="week" data-offset="1" aria-label="Następny tydzień">›</button>
+    ${action("Następny tydzień", "week", { offset: 1 })}
     ${action("Bieżący tydzień", "week", { offset: 0 })}
   </div>`;
 }
@@ -91,6 +154,8 @@ function dashboard(ctx) {
   return head("Pulpit",action("Powiadomienia"+(ctx.unreadNotices?" ("+ctx.unreadNotices+")":""),"notices")+action("Dostosuj","dashboard-layout")+action("Historia zmian","history"))+period(ctx)+
     `<section class="hero"><div><h2>${day.day===ctx.today?"Dzisiaj w kuchni":dayLabel(day.day)}</h2>
       <p>${planned} / ${target} posiłków w planie tygodnia</p></div><a class="button" href="#plan">Jadłospis</a></section>`+
+    `<div class="toolbar kitchen-shortcuts">${action("Co ugotuję z tego, co mam?","cook-from-stock",{},"")}
+      ${action("Zmieniły się plany","plans-changed")}${action("Plan gotowania na jutro","tomorrow-workflow")}</div>`+
     (enabled.length ? '<div class="grid two">'+enabled.map(item=>widgets[item.key]()).join("")+"</div>" : empty("Wybierz sekcje przyciskiem Dostosuj."));
 
 }
@@ -101,6 +166,7 @@ function todayCard(ctx, date) {
   const meals=slots.map((label,i)=>{
     const meal=entries[i];
     if(!meal) return row(label,"Do zaplanowania");
+    if(meal.skipped) return row(label,meal.name+" · Pominięte");
     const recipe=ctx.built.find(r=>r.id===meal.recipe) || [...ctx.registry.recipes,...ctx.built].find(r=>r.name===meal.name);
     const ingredients=meal.ingredients || recipe?.ingredients || [];
     return `<li><details><summary>${h(label)} · <strong>${h(meal.name)}</strong></summary><ul>${ingredients.map(v=>Array.isArray(v)?v:[v.name,v.quantity,v.unit]).map(([n,q,u])=>"<li>"+h(n)+" · "+h(qty(q))+" "+h(u)+"</li>").join("")}</ul><ol>${(recipe?.steps||[]).map(t=>"<li>"+h(t)+"</li>").join("")}</ol></details></li>`;
@@ -135,7 +201,7 @@ function calendar(ctx) {
   if(ctx.weekView) return heading+'<div class="grid two">'+ctx.analysis.daily.map((item,index)=>
     card(shortDays[index]+" · "+dayLabel(item.day),list(slots.flatMap((label,slot)=>{
       const meal=ctx.plan.days[index]?.[slot];
-      return meal?[row(label,meal.name+(mealLocked(ctx.registry,item.day,slot)?" · Zablokowane":""))]:[];
+      return meal?[row(label,meal.name+(meal.skipped?" · Pominięte":"")+(mealLocked(ctx.registry,item.day,slot)?" · Zablokowane":""))]:[];
     }),"Brak posiłków."),action("Otwórz dzień","open-plan-day",{value:index}))
   ).join("")+"</div>";
   return heading + `<div class="days" role="group" aria-label="Dni tygodnia">${ctx.analysis.daily.map((item, index) =>
@@ -147,10 +213,16 @@ function calendar(ctx) {
       const cooked=entry && ctx.registry.cooks?.find(row=>row.id===day.day+"-"+index);
       const cost=cooked?cookingCostSummary(cooked):null;
       const locked=entry && mealLocked(ctx.registry,day.day,index);
-      const status=(locked?" · Zablokowane":"")+(cooked?" · Ugotowane"+(cost.known_cost==null?" · koszt nieustalony":" · składniki "+pln(cost.known_cost)+(cost.unknown_lots?" + braki cen":"")):"")+(consumed?" · Zjedzone ("+consumed.portions+")":"");
+      const prep=entry && preparedMealTask(ctx.registry,entry,day.day,index);
+      if (entry?.skipped) return row(slot,entry.name+" · Pominięte",
+        locked ? "" : action("Cofnij pominięcie","restore-meal",{slot:index}));
+      const skip=entry && !locked && !cooked && !consumed ? action("Pomiń danie","skip-meal",{slot:index}) : "";
+      const prepare=entry && !consumed && day.day>=ctx.today && prep?.status!=="ready" && prep?.status!=="used"
+        ? action("Oznacz jako przygotowane","prepare-planned-meal",{slot:index}) : "";
+      const status=(prep?.status==="ready"?" · Przygotowane":"")+(locked?" · Zablokowane":"")+(cooked?" · Ugotowane"+(cost.known_cost==null?" · koszt nieustalony":" · składniki "+pln(cost.known_cost)+(cost.unknown_lots?" + braki cen":"")):"")+(consumed?" · Zjedzone ("+consumed.portions+")":"");
       const details = entry?.meta?.portions ? " · " + entry.meta.portions + " porcji" : "";
       return row(slot, entry ? entry.name + details + status : "Do zaplanowania",
-        (entry ? (day.day<=ctx.today?action(consumed?"Cofnij spożycie":"Oznacz jako zjedzone","meal-consumption",{slot:index}):"")+(recipeForMeal(entry,ctx.built,ctx.registry.recipes) ? action("Gotuj","cooking-meal",{slot:index}) : "")+ (locked?"":action("Zamienniki","swaps",{slot:index})+(!cooked && !consumed?action("Przenieś","move-meal",{slot:index}):"")) + (day.day <= ctx.today && !ctx.registry.cooks?.some(c=>c.id===day.day+"-"+index) ? action("Ugotowane","cook",{slot:index}) : "") : "") + (entry?action(locked?"Odblokuj":"Zablokuj","meal-lock",{slot:index}):"") + (locked?"":action((entry ? "Zmień " : "Dodaj ") + slotObjects[index], "meal", { slot: index })));
+        skip + prepare + (entry ? (day.day<=ctx.today?action(consumed?"Cofnij spożycie":"Oznacz jako zjedzone","meal-consumption",{slot:index}):"")+(recipeForMeal(entry,ctx.built,ctx.registry.recipes) ? action("Gotuj","cooking-meal",{slot:index}) : "")+ (locked?"":action("Zamienniki","swaps",{slot:index})+(!cooked && !consumed?action("Przenieś","move-meal",{slot:index}):"")) + (day.day <= ctx.today && !ctx.registry.cooks?.some(c=>c.id===day.day+"-"+index) ? action("Ugotowane","cook",{slot:index}) : "") : "") + (entry?action(locked?"Odblokuj":"Zablokuj","meal-lock",{slot:index}):"") + (locked?"":action((entry ? "Zmień " : "Dodaj ") + slotObjects[index], "meal", { slot: index })));
     }), "Brak posiłków.") + nutrition) + consumedNutritionCard(ctx) + card("Reguły dnia", warnings(ctx, day.day)) + "</div>";
 }
 
@@ -215,13 +287,39 @@ function stock(ctx) {
       : empty("Brak wpisów strat w tym tygodniu."))+ "</div>";
 }
 
+const recipeArtPositions = new Map([
+  ["owsianka", "0% 0%"],
+  ["skyr", "50% 0%"],
+  ["kasza", "100% 0%"],
+  ["gruszka", "0% 100%"],
+  ["tosty", "50% 100%"]
+]);
+
+export function recipeArt(recipe, source) {
+  if (source==="custom" && /^data:image\/webp;base64,UklGR[A-Za-z0-9+/]+={0,2}$/.test(recipe.photo || "")) {
+    return `<img class="recipe-art recipe-art-photo" src="${h(recipe.photo)}" alt="" decoding="async" loading="lazy">`;
+  }
+  if (source === "custom" && casedName(recipe.name) === "chlebki twarogowo-owsiane bez mąki") {
+    return '<img class="recipe-art recipe-art-photo" src="/chlebki-twarogowe.webp" width="720" height="480" alt="" decoding="async">';
+  }
+  const position = (source === "built" && recipeArtPositions.get(recipe.id)) || "100% 100%";
+  return `<span class="recipe-art" style="--recipe-position:${position}" aria-hidden="true"></span>`;
+}
+
+function illustratedRecipe(recipe, source, subtitle) {
+  return `<li class="list-row illustrated-recipe">
+    ${recipeArt(recipe, source)}<div><strong>${h(recipe.name)}</strong><small>${h(subtitle)}</small></div>
+    <div class="actions">${action("Otwórz", "recipe", { id: recipe.id, source })}
+    ${source === "custom" ? edit("recipes", recipe.id) : ""}</div></li>`;
+}
+
 function recipes(ctx) {
   return head("Książka kucharska", action("Dodaj przepis", "edit", { collection: "recipes" }, "")) +
     `<div class="grid two">` +
-    card("Moje przepisy", list(ctx.registry.recipes.map(recipe => row(recipe.name,
-      [recipe.servings + " porcji", recipe.minutes + " min", recipe.portable ? "Na wynos" : "", recipe.rating ? "Ocena " + recipe.rating + "/5" : ""].filter(Boolean).join(" · "),
-      action("Otwórz", "recipe", { id: recipe.id, source: "custom" }) + edit("recipes", recipe.id))), "Brak własnych przepisów.")) +
-    card("Przepisy wbudowane", list(ctx.built.map(recipe => row(recipe.name, recipe.minutes + " min · 1 porcja", action("Otwórz", "recipe", { id: recipe.id, source: "built" }))),
+    card("Moje przepisy", list(ctx.registry.recipes.map(recipe => illustratedRecipe(recipe, "custom",
+      [recipe.servings + " porcji", recipe.minutes + " min", recipe.portable ? "Na wynos" : "", recipe.rating ? "Ocena " + recipe.rating + "/5" : ""].filter(Boolean).join(" · "))),
+      "Brak własnych przepisów.")) +
+    card("Przepisy wbudowane", list(ctx.built.map(recipe => illustratedRecipe(recipe, "built", recipe.minutes + " min · 1 porcja")),
       "Brak przepisów.")) + "</div>";
 }
 

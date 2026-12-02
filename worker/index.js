@@ -7,7 +7,14 @@ const schema = (properties, required = Object.keys(properties)) => ({
   type: "object", properties, required, additionalProperties: false
 });
 const priceField = { type: "number", minimum: 0, maximum: 100000 };
+const purchaseShape = schema({
+  quantity:{type:"number",exclusiveMinimum:0,maximum:10000000},
+  unit:{type:"string",enum:purchaseUnits},
+  packageSize:{type:"number",exclusiveMinimum:0,maximum:10000000},
+  baseUnit:{type:"string",enum:unitNames}
+},["quantity","unit"]);
 const itemFields = {
+  purchase:purchaseShape,
   name: textField(80), amount: { type: "string", maxLength: 35 },
   bought: { type: "boolean" }, price: { anyOf: [priceField, { type: "null" }] }
 };
@@ -133,7 +140,11 @@ function cleanIngredient(entry) {
 
 function cleanMeal(entry) {
   check(record(entry), "Nieprawidłowy posiłek.");
-  const meta = entry.meta === undefined ? {} : { meta: cleanMealMeta(entry.meta) };
+  check(entry.skipped===undefined || typeof entry.skipped==="boolean","Nieprawidłowy status pominięcia.");
+  const meta = {
+    ...(entry.meta===undefined ? {} : {meta:cleanMealMeta(entry.meta)}),
+    ...(entry.skipped===true ? {skipped:true} : {})
+  };
   if (entry.recipe) {
     check(recipesById.has(entry.recipe), "Przepis nie istnieje.");
     return { recipe: entry.recipe, name: recipesById.get(entry.recipe).name, ...meta };
@@ -147,10 +158,19 @@ function cleanItem(entry) {
   check(record(entry), "Nieprawidłowa pozycja zakupów.");
   check(entry.bought === undefined || typeof entry.bought === "boolean", "Status zakupu musi być wartością logiczną.");
   if (entry.cycleStart != null) utcDay(entry.cycleStart);
+  let measure={};
+  if (entry.purchase !== undefined) {
+    validateShape(entry.purchase,purchaseShape,"purchase");
+    check(normalizePurchase(entry.purchase),"Sprawdź ilość, jednostkę i przelicznik opakowania.");
+    measure={purchase:entry.purchase};
+  }
   return {
-    name: cleanText(entry.name, 80), amount: cleanText(entry.amount ?? "", 35, true),
+    name: cleanText(entry.name, 80), amount: measure.purchase ? purchaseLabel(measure.purchase) : cleanText(entry.amount ?? "", 35, true),
+    ...measure,
     bought: entry.bought ?? false, price: entry.price == null ? null : cleanPrice(entry.price),
     ...(entry.cycleStart ? { cycleStart: entry.cycleStart } : {}),
+    ...(entry.bought && typeof entry.purchasedAt==="string" && /^20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(entry.purchasedAt)
+      ? {purchasedAt:entry.purchasedAt} : {}),
     ...(entry.generated === true ? {generated:true} : {})
   };
 }
@@ -191,8 +211,47 @@ async function writeWeek(db, user, week, revision, input) {
   await verifyMealProducts(db, user, week, state);
   const old = await readWeek(db,user,week);
   requireRevision(old,revision);
+  const now=new Date().toISOString();
+  const previous=new Map();
+  for (const item of old.state.items) {
+    if (!item.bought) continue;
+    const key=purchaseIdentity(item);
+    const matches=previous.get(key) ?? [];
+    matches.push(item);
+    previous.set(key,matches);
+  }
+  for (const item of state.items) {
+    if (!item.bought) continue;
+    const prior=previous.get(purchaseIdentity(item))?.shift();
+    if (!prior || prior.purchasedAt) item.purchasedAt=prior?.purchasedAt ?? now;
+    else delete item.purchasedAt;
+  }
   await commitChanges(db,user,week,"Zmiana tygodnia", {old, state});
   return { revision: revision + 1, state };
+}
+
+function purchaseIdentity(item) {
+  return JSON.stringify([nameKey(item.name),item.cycleStart ?? "",item.amount ?? "",item.price ?? null]);
+}
+
+async function listPurchasedItems(db,user) {
+  const {results}=await db.prepare(`SELECT w.week, j.value AS item
+    FROM nutrichef_weeks AS w, json_each(w.state, '$.items') AS j
+    WHERE w.user_id=? AND json_extract(j.value, '$.bought')=1
+    ORDER BY COALESCE(json_extract(j.value, '$.purchasedAt'), w.week) DESC, w.week DESC, CAST(j.key AS INTEGER) DESC
+    LIMIT 3000`).bind(user).all();
+  const items=new Map();
+  const dateFormat=new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Warsaw",dateStyle:"short"});
+  for (const row of results) {
+    const item=JSON.parse(row.item);
+    const key=purchaseNameKey(item.name);
+    if (!items.has(key)) items.set(key,{
+      name:item.name,amount:item.amount, purchase:item.purchase, price:item.price,
+      date:item.purchasedAt ? dateFormat.format(new Date(item.purchasedAt)) : row.week,
+      order:item.purchasedAt ?? row.week
+    });
+  }
+  return [...items.values()];
 }
 
 function summarizeWeek(week, { revision, state }) {
@@ -202,15 +261,15 @@ function summarizeWeek(week, { revision, state }) {
   const menu = Object.entries(state.days).flatMap(([day, entries]) =>
     Object.entries(entries).map(([slot, entry]) => {
       const ingredients = recipesById.get(entry.recipe)?.ingredients ?? entry.ingredients ?? [];
-      if (!ingredients.length) mealsWithoutIngredients++;
-      for (const [name, quantity, unit] of ingredients) {
+      if (!entry.skipped && !ingredients.length) mealsWithoutIngredients++;
+      for (const [name, quantity, unit] of entry.skipped ? [] : ingredients) {
         const key = name.toLocaleLowerCase("pl") + " " + unit;
         const item = totals.get(key) ?? { name, quantity: 0, unit };
         item.quantity = Math.round((item.quantity + quantity) * 1000) / 1000;
         totals.set(key, item);
       }
       return { date: shiftDay(monday, Number(day)), meal: meals[slot], name: entry.name,
-        recipe_id: entry.recipe || null, ingredients: ingredients.map(([name, quantity, unit]) => ({ name, quantity, unit })) };
+        recipe_id: entry.recipe || null, ...(entry.skipped ? {skipped:true} : {}), ingredients: ingredients.map(([name, quantity, unit]) => ({ name, quantity, unit })) };
     })
   );
   return {
@@ -261,7 +320,9 @@ function applyShopping(state, args) {
     return;
   }
   check(args.action === "edit" && record(args.item) && Object.keys(args.item).length, "Podaj pola do zmiany.");
-  state.items[index] = cleanItem({ ...state.items[index], ...args.item });
+  const edited={...state.items[index],...args.item};
+  if (Object.hasOwn(args.item,"amount") && !Object.hasOwn(args.item,"purchase")) delete edited.purchase;
+  state.items[index] = cleanItem(edited);
 }
 
 async function callTool(db, user, name, args) {
@@ -352,6 +413,9 @@ export default {
           const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("nutrichef-offline:"+user));
           return json({owner:Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("")});
         }
+        if (url.pathname === "/api/purchase-history" && request.method === "GET") {
+          return json(await listPurchasedItems(env.DB,user));
+        }
         if (url.pathname === "/api/reservations" && request.method === "GET") {
           const today=todayInPoland().toISOString().slice(0,10);
           return json(await readReservationCalendar(env.DB,user,today));
@@ -380,7 +444,9 @@ export default {
         }
         if (url.pathname === "/api/workflow" && request.method === "POST") {
           const {action, ...args} = await readJson(request);
-          return json(await workflow(env.DB,user,action,args));
+          if (action==="set_meal_skipped") return json(await setMealSkipped(env.DB,user,args));
+          if (action==="prepare_planned_meal") return json(await preparePlannedMeal(env.DB,user,args));
+          return json(await (action==="settle_receipt" ? settleReceipt(env.DB,user,args) : workflow(env.DB,user,action,args)));
         }
         if (url.pathname === "/api/registry" && request.method === "GET") return json(await readRegistry(env.DB, user));
         if (url.pathname === "/api/registry" && request.method === "POST") {

@@ -17,7 +17,8 @@ const nutritionShape = schema({
 });
 const receiptLineShape = schema({
   name: string(80, 1), productId: optional(idValue), unit: unitValue, quantity: measure,
-  packages: optional(integer(1, 10000)), total: moneyValue
+  packages: optional(integer(1, 10000)), total: moneyValue,
+  purchase:purchaseShape, receiptName:string(80,1)
 }, ["name", "unit", "quantity", "total"]);
 
 const menuWeightsShape=schema(Object.fromEntries(Object.keys(defaultMenuWeights).map(key=>[key,integer(0,100)])),["cost","time","stock"]);
@@ -37,15 +38,18 @@ const formSchemas = {
     name: string(100, 1), servings: integer(1, 100), minutes: integer(0, 1000),
     portable: bool, addedAlcohol: bool, allergens: string(220),
     ingredients: array(ingredientShape, 20, 1), steps: array(string(600, 1), 20, 1),
+    photo: optional({type:"string",maxLength:60000,pattern:"^data:image/webp;base64,UklGR[A-Za-z0-9+/]+={0,2}$"}),
+    activeMinutes: optional(integer(0,1000)), morningMinutes: optional(integer(0,1000)),
+    eveningInstructions: optional(string(600,1)), stepTips: optional(array(string(300),20)),
     nutrition: optional(nutritionShape), rating: optional(integer(1, 5)), notes: string(800)
   }, ["name", "servings", "minutes", "portable", "addedAlcohol", "ingredients", "steps"]),
   prep: schema({
     name: string(100, 1), prepOn: dateValue, useOn: dateValue, deadline: optional(dateValue),
     portions: integer(1, 150), minutes: integer(0, 1000), location: choice(Object.keys(locations)),
-    recipeId: optional(idValue), status: choice(["planned", "ready", "used"]), notes: string(600)
+    recipeId: optional(idValue), plannedMeal:string(12,12), status: choice(["planned", "ready", "used"]), notes: string(600)
   }, ["name", "prepOn", "useOn", "portions", "minutes", "location", "status"]),
   receipts: schema({
-    date: dateValue, shop: string(100, 1), number: string(80), declaredTotal:optional(moneyValue), alreadyCounted: bool,
+    date: dateValue, shop: string(100, 1), number: string(80), settled:bool, declaredTotal:optional(moneyValue), alreadyCounted: bool,
     lines: array(receiptLineShape, 80, 1)
   }, ["date", "shop", "alreadyCounted", "lines"]),
   logs: schema({
@@ -54,6 +58,7 @@ const formSchemas = {
   }, ["date"]),
   profile: schema({
     menuWeights:optional(menuWeightsShape),
+    recipePreferences: array(schema({key:string(100,1), value:choice(["repeat","too_much_work","exclude"])}),100),
     noticeMuted:array(choice(Object.keys(noticeKinds)),Object.keys(noticeKinds).length),
     dashboardLayout:array(schema({key:choice(Object.keys(dashboardWidgets)),visible:bool}),Object.keys(dashboardWidgets).length),
     name: string(70), mealsPerDay: integer(1, 5), weeklyBudget: moneyValue,
@@ -187,12 +192,6 @@ function productFor(data, id) {
   return product;
 }
 
-function ingredientAllowed(data, { name }) {
-  const alcoholName = /(?:^|[^\p{L}])(?:wino|wina|winem|winie|piwo|piwa|piwem|wódk[ąaię]|rum(?:u|em)?|likier(?:u|em)?|whisk(?:y|ey)|koniak(?:u|iem)?|brandy|tequil[aiąę]|cydr(?:u|em)?|prosecco|sherry|marsala|sake|mirin|spirytus(?:u|em)?|szampan(?:a|em)?|gin(?:u|em)?)(?=$|[^\p{L}])/iu;
-  if (alcoholName.test(name)) return false;
-  return !data.products.some(item => item.addedAlcohol &&
-    [item.name, ...item.aliases].some(alias => nameKey(alias) === nameKey(name)));
-}
 
 function cleanRegistryRecord(data, collection, input, id) {
   validateShape(input, formSchemas[collection], "record");
@@ -239,9 +238,25 @@ function cleanRegistryRecord(data, collection, input, id) {
       "Termin po otwarciu wymaga daty otwarcia i nie może jej poprzedzać.");
   }
   if (collection === "recipes") {
+    const old = data.recipes.find(recipe=>recipe.id===id);
+    for (const field of ["photo","activeMinutes","morningMinutes","eveningInstructions","stepTips"]) {
+      if (old && Object.hasOwn(old,field) && !Object.hasOwn(input,field)) value[field]=old[field];
+    }
+    if (value.photo) {
+      let bytes="";
+      try { bytes=atob(value.photo.split(",")[1]); } catch { /* Invalid Base64 is rejected below. */ }
+      check(bytes.startsWith("RIFF") && bytes.slice(8,12)==="WEBP","Nieprawidłowe zdjęcie WebP.");
+    }
+    check(value.activeMinutes == null || value.activeMinutes <= value.minutes,"Czas aktywny przekracza czas całkowity.");
+    check(value.morningMinutes == null || (value.eveningInstructions && value.morningMinutes <= value.minutes),
+      "Krótszy etap poranny wymaga instrukcji przygotowania wieczorem.");
+    check(!value.stepTips || value.stepTips.length<=value.steps.length,"Dopasuj wskazówki do kroków przepisu.");
     check(!value.addedAlcohol && value.ingredients.every(ingredient => ingredientAllowed(data, ingredient)), "Przepis zawiera produkt z dodanym alkoholem.");
   }
   if (collection === "prep") {
+    const old=data.prep.find(task=>task.id===id);
+    if (!value.plannedMeal && old?.plannedMeal && old.useOn===value.useOn && old.name===value.name) value.plannedMeal=old.plannedMeal;
+    if (value.plannedMeal) check(new RegExp("^"+value.useOn+"-[0-4]$").test(value.plannedMeal),"Nieprawidłowe powiązanie z posiłkiem.");
     check(value.useOn >= value.prepOn && (!value.deadline || value.deadline >= value.prepOn),
       "Sprawdź kolejność dat przygotowania, wykorzystania i terminu.");
     check(!value.recipeId || data.recipes.some(recipe => recipe.id === value.recipeId), "Przepis nie istnieje.");
@@ -250,6 +265,13 @@ function cleanRegistryRecord(data, collection, input, id) {
     check(value.declaredTotal==null || cents(value.declaredTotal)===receiptLineCents(value.lines),"Suma pozycji różni się od kwoty na paragonie. Sprawdź rabaty i ceny.");
     for (const line of value.lines) {
       if (line.productId) check(productFor(data, line.productId).unit === line.unit, "Jednostka na paragonie różni się od jednostki katalogowej.");
+      if (line.purchase) {
+        const normalized=normalizePurchase(line.purchase);
+        check(normalized?.baseUnit===line.unit && normalized.baseQuantity===line.quantity,
+          "Przelicznik pozycji paragonu nie odpowiada zapisanej ilości.");
+        check(line.purchase.unit!=="opk." || line.purchase.quantity===line.packages,
+          "Liczba opakowań na paragonie nie odpowiada przelicznikowi.");
+      }
     }
   }
   if (collection === "logs") {
@@ -264,16 +286,18 @@ function editRegistry(data, collection, operation, id, input, allowDuplicate=fal
   if (id !== undefined) validateShape(id, idValue, "id");
   if (collection === "profile") {
     check(operation === "upsert" && (!id || id === "profile"), "Profil ma stały identyfikator.");
+    const preferences=data.profile.recipePreferences;
     const layout=data.profile.dashboardLayout;
     const noticeMuted=data.profile.noticeMuted;
     const menuWeights=data.profile.menuWeights;
     data.profile = cleanRegistryRecord(data, collection, input, "profile");
+    if(preferences && !Object.hasOwn(input,"recipePreferences")) data.profile.recipePreferences=preferences;
     if(layout && !Object.hasOwn(input,"dashboardLayout")) data.profile.dashboardLayout=layout;
     if(menuWeights && !Object.hasOwn(input,"menuWeights")) data.profile.menuWeights=menuWeights;
     if(noticeMuted && !Object.hasOwn(input,"noticeMuted")) data.profile.noticeMuted=noticeMuted;
     return data.profile;
   }
-  if (collection === "receipts" && id) check(!data.intakes?.some(i => i.receiptId === id), "Aby zmienić przyjęty paragon, najpierw cofnij przyjęcie w historii.");
+  if (collection === "receipts" && id) check(!data.receipts.some(row=>row.id===id && row.settled) && !data.intakes?.some(i => i.receiptId === id), "Aby zmienić przyjęty paragon, najpierw cofnij przyjęcie w historii.");
   const entries = data[collection];
   const index = entries.findIndex(item => item.id === id);
   if (operation === "delete") {
@@ -420,7 +444,7 @@ async function verifyMealProducts(db, user, week, state) {
   const [{ data }, existing] = await Promise.all([readRegistry(db, user), readWeek(db, user, week)]);
   for (const [index, slots] of Object.entries(state.days)) {
     for (const [slot, entry] of Object.entries(slots)) {
-      if (JSON.stringify(entry) === JSON.stringify(existing.state.days[index]?.[slot])) continue;
+      if (entry.skipped || JSON.stringify(entry) === JSON.stringify(existing.state.days[index]?.[slot])) continue;
       const ingredients = recipesById.get(entry.recipe)?.ingredients ?? entry.ingredients ?? [];
       check(ingredients.every(([name, , unit]) => ingredientAllowed(data, { name, unit })), "Posiłek zawiera produkt z dodanym alkoholem.");
     }

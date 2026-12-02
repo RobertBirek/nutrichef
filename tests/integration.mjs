@@ -837,6 +837,212 @@ test("generator korzysta z zapisanych wag, a starsza edycja profilu je zachowuje
   assert.equal((await tool("get_registry",{collection:"profile"},who)).records[0].menuWeights,null);
 });
 
+test("przepis zachowuje zdjęcie po zmianie nazwy, a własny przepis można zaplanować z metadanymi", async()=>{
+  const owner="photo_and_plan";
+  const recipe={name:"Przepis",servings:2,minutes:10,portable:true,addedAlcohol:false,
+    ingredients:[{name:"Ryż",quantity:200,unit:"g"}],steps:["Przygotuj."],stepTips:["Wskazówka."],
+    photo:"data:image/webp;base64,UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAgA0JaQAA3AA/vuUAAA="};
+  const save=(record,expected_revision,id)=>tool("write_registry",{collection:"recipes",operation:"upsert",record,expected_revision,id},owner);
+  const added=await save(recipe,0);
+  assert.equal(added.revision,1,JSON.stringify(added));
+  const {photo,...record}=recipe;
+  const renamed=await save({...record,name:"Nowa nazwa"},1,added.record.id);
+  assert.equal(renamed.record.photo,photo);
+  const {week:current}=await tool("get_week",{},owner);
+  const target=isoAdd(current,7);
+  const proposal=await tool("simulate_plan",{week:target,week_revision:0,expected_revision:2,
+    custom_recipe:{id:added.record.id,date:target,slot:2}},owner);
+  assert.equal(proposal.data.plan.days[0][2].meta.minutes,10);
+  assert.deepEqual(proposal.data.plan.days[0][2].ingredients,[["Ryż",100,"g"]]);
+});
+
+test("planowanie gotowej porcji rozlicza ją atomowo, po zatwierdzeniu", async()=>{
+  const owner="leftovers_into_menu";
+  const {week:current}=await tool("get_week",{},owner);
+  const target=isoAdd(current,7);
+  const saved=await tool("write_registry",{collection:"prep",operation:"upsert",expected_revision:0,
+    record:{name:"Gotowy obiad",prepOn:isoAdd(target,-1),useOn:target,deadline:target,portions:2,minutes:0,location:"fridge",status:"ready"}},owner);
+  const args={week:target,week_revision:0,expected_revision:1,leftover:{id:saved.record.id,date:target,slot:2}};
+  const proposal=await tool("simulate_plan",args,owner);
+  assert.equal(proposal.data.leftover.remaining,1);
+  assert.equal((await tool("get_registry",{collection:"prep"},owner)).records[0].portions,2);
+  assert.equal((await tool("get_week",{week:target},owner)).menu.length,0);
+  const commit={simulation_id:proposal.data.simulation_id,idempotency_key:"leftover"};
+  assert.equal((await tool("commit_plan",commit,owner)).success,true);
+  assert.equal((await tool("commit_plan",commit,owner)).success,true);
+  assert.equal((await tool("get_registry",{collection:"prep"},owner)).records[0].portions,1);
+  assert.equal((await tool("get_week",{week:target},owner)).menu[0].name,"Gotowy obiad");
+});
+
+test("propozycje z zapasów pomijają rezerwacje, przeterminowane partie i wykluczone przepisy", async()=>{
+  const {cookFromStock}=await import("../public/domain.js");
+  const ingredient={name:"Ryż",quantity:100,unit:"g"};
+  const recipe={id:"rice",name:"Ryż",minutes:12,servings:1,ingredients:[ingredient]};
+  const registry={profile:{...profileDefaults,recipePreferences:[{key:"custom:excluded",value:"exclude"}]},
+    recipes:[recipe,{...recipe,id:"excluded",minutes:1}],products:[{id:"p",name:"Ryż",unit:"g",aliases:[],kind:"durable"}],
+    stocks:[{id:"lot",productId:"p",availableOn:week,expiresOn:week,location:"pantry",quantity:120},
+      {id:"expired",productId:"p",availableOn:isoAdd(week,-3),expiresOn:isoAdd(week,-1),location:"pantry",quantity:100}]};
+  const picks=cookFromStock(registry,[],week,[{id:"lot",free:50}]);
+  assert.equal(picks[0].pick.recipe.id,"rice");
+  assert.deepEqual(picks[0].pick.missing,[{name:"Ryż",unit:"g",quantity:50}]);
+  assert.equal(picks[1].pick,undefined);
+  assert.equal(picks[2].pick.recipe.id,"rice");
+});
+
+test("zakupy przechowują jednostkę, liczbę i kwotę oraz akceptują starszy zapis tekstowy", async()=>{
+  const {normalizePurchase,purchaseProduct,purchaseOptions,readPurchase}=await import("../public/domain.js");
+  const owner="shopping_units";
+  assert.deepEqual(normalizePurchase({quantity:0.3,unit:"kg"}),{baseQuantity:300,baseUnit:"g"});
+  assert.deepEqual(normalizePurchase({quantity:0.75,unit:"l"}),{baseQuantity:750,baseUnit:"ml"});
+  assert.deepEqual(readPurchase({amount:"0,3 kg"}),{quantity:0.3,unit:"kg"});
+  const eggs=purchaseProduct([],"Jaja ekologiczne");
+  assert.ok(purchaseOptions(eggs).some(([value])=>value==="opk.:szt.:10"));
+  assert.equal(purchaseProduct([],"Orzechy włoskie").unit,"g");
+  assert.equal(normalizePurchase({quantity:0.5,unit:"opk.",baseUnit:"szt.",packageSize:10}),null);
+  const purchase={quantity:1,unit:"opk.",baseUnit:"szt.",packageSize:10};
+  const item={name:"Jajka",purchase,price:12.99,bought:true};
+  const added=await tool("update_shopping",{week,expected_revision:0,action:"add",item},owner);
+  assert.equal(added.revision,1,JSON.stringify(added));
+  assert.deepEqual(added.shopping[0].purchase,purchase);
+  assert.equal(added.shopping[0].amount,"1 opk. × 10 szt.");
+  assert.equal(added.spent_pln,12.99);
+  assert.deepEqual(normalizePurchase(purchase),normalizePurchase({quantity:10,unit:"szt."}));
+  const edited=await tool("update_shopping",{week,expected_revision:1,action:"edit",item_index:0,item:{amount:"10 szt."}},owner);
+  assert.equal(edited.shopping[0].purchase,undefined);
+  assert.equal(edited.shopping[0].amount,"10 szt.");
+});
+
+test("historia podpowiada ostatni zakup, pomija planowane wpisy i oddziela konta", async ()=>{
+  const owner="last_purchase_history";
+  const add=(expected_revision,item)=>tool("update_shopping",{week,expected_revision,action:"add",item},owner);
+  const base={name:"Jajka",bought:true,price:11.99,purchase:{quantity:1,unit:"opk.",baseUnit:"szt.",packageSize:10}};
+  const first=await add(0,base);
+  const second=await add(first.revision,{...base,price:12.99,purchase:{...base.purchase,quantity:2}});
+  await add(second.revision,{...base,bought:false,price:19.99});
+  const result=await request("/api/purchase-history","GET",undefined,owner);
+  assert.equal(result.status,200,JSON.stringify(result.data));
+  assert.equal(result.data.length,1);
+  assert.equal(result.data[0].price,12.99);
+  assert.equal(result.data[0].purchase.quantity,2);
+  assert.deepEqual((await request("/api/purchase-history","GET",undefined,"another_owner")).data,[]);
+  assert.equal((await request("/api/purchase-history","GET",undefined,"")).status,401);
+});
+
+test("paragon podpowiada opakowanie z tego sklepu z zachowaniem nowej liczby opakowań", async ()=>{
+  const {scannedPurchaseHint,lastProductPurchase}=await import("../public/domain.js");
+  const owner="last_receipt_history";
+  const line={name:"Jajka",receiptName:"JAJA EKOLOGICZNE",unit:"szt.",quantity:10,total:12.99,packages:1,
+    purchase:{quantity:1,unit:"opk.",baseUnit:"szt.",packageSize:10}};
+  const record={date:week,shop:"Delikatesy Centrum",alreadyCounted:false,lines:[line]};
+  const saved=await tool("write_registry",{collection:"receipts",operation:"upsert",expected_revision:0,record},owner);
+  assert.equal(saved.revision,1,JSON.stringify(saved));
+  const history=(await tool("get_registry",{collection:"receipts"},owner)).records;
+  const scan={name:"Jaja ekologiczne",unit:"szt",quantity:2,total:24.50};
+  const hint=scannedPurchaseHint(history,"DELIKATESY CENTRUM",scan,week);
+  assert.equal(hint.name,"Jajka");
+  assert.equal(hint.purchase.quantity,2);
+  assert.equal(hint.purchase.packageSize,10);
+  assert.equal(scannedPurchaseHint(history,"Kaufland",scan,week),null);
+  assert.equal(scannedPurchaseHint(history,record.shop,{...scan,unit:"kg"},week).purchase,null);
+  assert.deepEqual(lastProductPurchase([],history,"Jajka").purchase,line.purchase);
+  const wrong=await tool("write_registry",{collection:"receipts",operation:"upsert",expected_revision:1,
+    record:{...record,lines:[{...line,quantity:20}]}},owner);
+  assert.equal(wrong.isError,true);
+});
+
+test("rozliczenie paragonu jest atomowe, odporne na ponowny zapis i możliwe do cofnięcia", async()=>{
+  const owner="receipt_settlement";
+  const purchased={name:"Jajka",amount:"10 szt.",bought:false,price:13};
+  const seed=await tool("update_shopping",{week,expected_revision:0,action:"add",item:purchased},owner);
+  const draft={action:"settle_receipt",week,week_revision:seed.revision,expected_revision:0,
+    receipt:{shop:"Sklep testowy",date:week,number:"R456",alreadyCounted:false,declaredTotal:12.99,
+      lines:[{name:"Jajka",unit:"szt.",quantity:10,total:12.99}]},
+    lines:[{index:0,shoppingIndex:0,intake:{quantity:10,location:"fridge",kind:"fresh"}}]};
+  const post=payload=>request("/api/workflow","POST",payload,owner);
+  const invalid=await post({...draft,lines:[...draft.lines,{index:0}]});
+  assert.equal(invalid.status,400);
+  assert.equal((await tool("get_registry",{collection:"receipts"},owner)).total,0);
+  assert.equal((await tool("get_registry",{collection:"stocks"},owner)).total,0);
+  assert.equal((await tool("get_week",{week},owner)).shopping[0].bought,false);
+
+  const attempts=await Promise.all([post(draft),post(draft)]);
+  assert.deepEqual(attempts.map(row=>row.status).sort(),[200,409]);
+  assert.equal((await tool("get_registry",{collection:"receipts"},owner)).total,1);
+  const stocks=await tool("get_registry",{collection:"stocks"},owner);
+  assert.equal(stocks.records[0].quantity,10);
+  assert.equal((await tool("get_week",{week},owner)).shopping[0].bought,true);
+  assert.equal((await tool("get_overview",{week,view:"budget"},owner)).budget.actual,12.99);
+  assert.equal((await post({...draft,week_revision:2,expected_revision:1})).status,409);
+
+  const history=await tool("get_history",{},owner);
+  assert.equal((await tool("undo_change",{id:history.events[0].id},owner)).undone,history.events[0].id);
+  assert.equal((await tool("get_registry",{collection:"receipts"},owner)).total,0);
+  assert.equal((await tool("get_registry",{collection:"stocks"},owner)).total,0);
+  assert.equal((await tool("get_week",{week},owner)).shopping[0].bought,false);
+});
+
+test("OCR rozlicza jednoznaczny opust na produkcie, pomija podsumowanie i zachowuje nieprzypisany rabat", async()=>{
+  const {parseReceiptText}=await import("../public/receipt-scan.mjs");
+  const parsed=parseReceiptText("Delikatesy Centrum\nnr: 731\nPARAGON FISKALNY\nFILET Z PIERSI KURCZAKA 0,480 kg x21,99 10,56C\nOPUST FILET Z PIERSI -2,88C\nOPUSTY ŁĄCZNIE -2,88\nSUMA PLN 7,68");
+  assert.equal(parsed.number,"731");
+  assert.equal(parsed.lines[0].total,7.68);
+  assert.equal(parsed.declaredTotal,7.68);
+  assert.deepEqual(parsed.unmatchedDiscounts,[]);
+  const unmatched=parseReceiptText("Sklep\nPARAGON FISKALNY\nPRODUKT 1 x10,00 10,00C\nRABAT KUPON -2,00\nSUMA PLN 8,00");
+  assert.equal(unmatched.lines[0].total,10);
+  assert.deepEqual(unmatched.unmatchedDiscounts,[2]);
+});
+
+test("przygotowanie z jadłospisu uzupełnia Meal prep i nie dubluje zadania", async()=>{
+  const owner="prepare_planned_meal";
+  const {week:current}=await tool("get_week",{},owner);
+  const target=isoAdd(current,7);
+  const menu=await tool("update_meals",{week:target,expected_revision:0,
+    changes:[{date:target,meal:"drugie_sniadanie",name:"Batoniki owsiane"}]},owner);
+  const args={action:"prepare_planned_meal",week:target,date:target,slot:1,expected_revision:0,week_revision:menu.revision};
+  const post=payload=>request("/api/workflow","POST",payload,owner);
+  assert.equal((await post({...args,week_revision:0})).status,409);
+  const first=await post(args);
+  assert.equal(first.status,200,JSON.stringify(first.data));
+  const retry=await post(args);
+  assert.equal(retry.data.id,first.data.id);
+  const {records}=await tool("get_registry",{collection:"prep"},owner);
+  assert.equal(records.length,1);
+  assert.equal(records[0].name,"Batoniki owsiane");
+  assert.equal(records[0].useOn,target);
+  assert.equal(records[0].status,"ready");
+  assert.equal(records[0].portions,1);
+  assert.equal((await tool("get_week",{week:target},owner)).revision,menu.revision);
+});
+
+test("pominięcie kolacji zwalnia rezerwacje, zachowuje danie i pozwala je przywrócić", async()=>{
+  const owner="skip_meal_workflow";
+  const {week:current}=await tool("get_week",{},owner);
+  const target=isoAdd(current,7);
+  const meal={date:target,meal:"kolacja",name:"Ryż na kolację",ingredients:[{name:"Ryż",quantity:200,unit:"g"}]};
+  const plan=await tool("update_meals",{week:target,expected_revision:0,changes:[meal]},owner);
+  const product=await tool("write_registry",{collection:"products",operation:"upsert",expected_revision:0,
+    record:{name:"Ryż",unit:"g",kind:"durable"}},owner);
+  const stock=await tool("write_registry",{collection:"stocks",operation:"upsert",expected_revision:product.revision,
+    record:{productId:product.record.id,location:"pantry",quantity:500,availableOn:current}},owner);
+  const post=payload=>request("/api/workflow","POST",payload,owner);
+  const data={action:"set_meal_skipped",week:target,week_revision:plan.revision,expected_revision:stock.revision,
+    date:target,slot:4,skipped:true};
+  const overview=async()=>tool("get_overview",{week:target,view:"shopping"},owner);
+  assert.equal((await overview()).ingredientBalance.find(row=>row.name==="Ryż").stockUsed,200);
+  const skipped=await post(data);
+  assert.equal(skipped.status,200,JSON.stringify(skipped.data));
+  const result=await tool("get_week",{week:target},owner);
+  assert.equal(result.menu[0].skipped,true);
+  assert.equal(result.menu[0].name,meal.name);
+  assert.deepEqual(result.ingredients_needed,[]);
+  assert.equal((await overview()).ingredientBalance.some(row=>row.name==="Ryż"),false);
+  assert.equal((await tool("get_registry",{collection:"stocks"},owner)).records[0].quantity,500);
+  assert.equal((await post(data)).data.week_revision,skipped.data.week_revision);
+  const restored=await post({...data,week_revision:skipped.data.week_revision,skipped:false});
+  assert.equal(restored.status,200);
+  assert.equal((await overview()).ingredientBalance.find(row=>row.name==="Ryż").stockUsed,200);
+});
 
 test("przekroczenie budżetu przez całe opakowanie blokuje zatwierdzenie planu", async () => {
   const owner = "over_budget_fixture";

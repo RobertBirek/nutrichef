@@ -1,11 +1,16 @@
+import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
-import { nav, slots, statuses, h, qty, pln, dayLabel, action, renderPage } from "./views.js";
+import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
 const view = $("view");
 const modal = $("modal");
+for (const button of document.querySelectorAll("button[data-compact-label]")) {
+  button.outerHTML = action(button.dataset.compactLabel, button.dataset.action, {}, button.className);
+}
+installActionTooltips();
 const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw", dateStyle: "short" }).format(new Date());
 const dayOfWeek = (new Date(today + "T12:00:00Z").getUTCDay() + 6) % 7;
 const activeWeek = isoAdd(today, -dayOfWeek);
@@ -40,7 +45,7 @@ function setStatus(message) { $("status").textContent = message; }
 function showDialog(title, body) {
   if (!modal.open) opener = document.activeElement;
   modal.innerHTML = `<header class="dialog-head"><h2 id="modal-title">${h(title)}</h2>
-    <button class="ghost icon-button" data-action="close" type="button" aria-label="Zamknij">×</button></header>${body}
+    ${action("Zamknij", "close-icon")}</header>${body}
     <p class="form-error" id="form-error" role="alert" hidden></p>`;
   if (!modal.open) modal.showModal();
 }
@@ -92,7 +97,7 @@ function context() {
 
 function navLink([key, label, icon], page, mobile = false) {
   return `<a href="#${key}" ${key === page ? 'aria-current="page"' : ""}>
-    <span class="nav-icon" aria-hidden="true">${icon}</span><span>${mobile && key === "plan" ? "Plan" : label}</span></a>`;
+    <span class="nav-icon">${renderIcon(icon)}</span><span>${mobile && key === "plan" ? "Plan" : label}</span></a>`;
 }
 
 function render() {
@@ -100,7 +105,7 @@ function render() {
   $("side-nav").innerHTML = nav.map(item => navLink(item, page)).join("");
   $("bottom-nav").innerHTML = nav.slice(0, 4).map(item => navLink(item, page, true)).join("") +
     `<button type="button" data-action="more" class="${nav.slice(4).some(([key]) => key === page) ? "selected" : ""}">
-      <span class="nav-icon" aria-hidden="true">⋯</span><span>Więcej</span></button>`;
+      <span class="nav-icon">${renderIcon("ellipsis")}</span><span>Więcej</span></button>`;
   view.innerHTML = active() ? renderPage(page, context()) : '<p class="card">Pobieram dane planera…</p>';
 }
 
@@ -132,7 +137,8 @@ async function load(silent = false) {
 
 let keepDialog = false;
 let pendingRestore=null;
-modal.addEventListener("close",()=>{pendingRestore=null;});
+let pendingReceipt=null;
+modal.addEventListener("close",()=>{pendingRestore=null;pendingReceipt=null;});
 async function perform(operation) {
   keepDialog = false;
   if (saving) return;
@@ -233,14 +239,40 @@ function ingredientRow(item = {}) {
 }
 
 function receiptRow(line = {}) {
-  return `<fieldset class="field-group" data-row="receipt"><legend>Pozycja paragonu</legend>
+  const product=registry.data.products.find(item=>item.id===line.productId) ?? shoppingProduct(line.name || "");
+  const selected=line.purchase ? purchaseOption(line.purchase) : line.unit ?? product?.unit ?? "g";
+  const options=purchaseOptions(product);
+  addPurchaseOption(options,line.purchase);
+  if (!options.some(([unit])=>unit===selected)) options.push([selected,selected]);
+  return `<fieldset class="field-group" data-row="receipt" data-receipt-name="${h(line.receiptName)}"><legend>Pozycja paragonu</legend>
     <div class="toolbar">${action("Usuń pozycję", "remove-row")}</div>
     ${select("Powiąż z katalogiem", "receiptProduct", line.productId, [["", "Wpis ręczny"], ...productOptions()])}
     ${text("Produkt", "receiptName", line.name, 80, true)}
-    ${columns(quantityInput("Łączna ilość", "receiptQuantity", line.quantity, true), select("Jednostka", "receiptUnit", line.unit || "g", units))}
-    ${columns(countInput("Liczba opakowań", "receiptPackages", line.packages, 10000, 1),
+    ${columns(quantityInput("Ilość", "receiptQuantity", line.purchase?.quantity ?? line.quantity, true), select("Jednostka", "receiptUnit", selected, options))}
+    ${line.historyHint ? "<p class='muted'>Sprawdź dopasowanie z poprzedniego paragonu tego sklepu.</p>" : ""}
+    <output class="muted" data-receipt-measure aria-live="polite"></output>
+    ${columns(countInput("Liczba opakowań (opcjonalnie)", "receiptPackages", line.packages, 10000, 1),
       moneyInput("Za całą pozycję (zł)", "receiptTotal", line.total, true))}
     </fieldset>`;
+}
+
+function updateReceiptMeasure(row, productChanged=false) {
+  const quantity=row.querySelector('[name="receiptQuantity"]');
+  const unit=row.querySelector('[name="receiptUnit"]');
+  if (productChanged) {
+    const id=row.querySelector('[name="receiptProduct"]').value;
+    const product=registry.data.products.find(item=>item.id===id) ?? shoppingProduct(row.querySelector('[name="receiptName"]').value);
+    const previous=unit.value;
+    const options=purchaseOptions(product);
+    unit.replaceChildren(...options.map(([value,label])=>new Option(label,value)));
+    unit.value=options.some(([value])=>value===previous) ? previous : product?.unit ?? "g";
+    if (previous && unit.value!==previous) quantity.value="";
+  }
+  const normalized=normalizePurchase(purchaseFields(quantity.valueAsNumber,unit.value));
+  row.querySelector("[data-receipt-measure]").textContent=normalized ? "Po przeliczeniu: "+qty(normalized.baseQuantity)+" "+normalized.baseUnit : "";
+  const packages=row.querySelector('[name="receiptPackages"]');
+  packages.disabled=unit.value.startsWith("opk.:");
+  unit.setCustomValidity(quantity.value && !normalized ? "Sprawdź ilość i jednostkę." : "");
 }
 
 function repeated(type, items, renderRow, label) {
@@ -292,7 +324,13 @@ function recordForm(collection, id = "", seed = null) {
     '<details><summary>Szacowane wartości odżywcze na porcję</summary>' +
     columns(...nutritionFields.map(([key, label, max]) => num(label, key, item.nutrition?.[key], max))) + "</details>" +
     select("Ocena", "rating", item.rating, [["", "Bez oceny"], ...[1, 2, 3, 4, 5].map(x => [x, x + " / 5"])]) +
-    area("Notatki", "notes", item.notes, 800);
+    area("Notatki", "notes", item.notes, 800) +
+    '<label>Zdjęcie potrawy<input name="recipePhoto" type="file" accept="image/*"></label>' +
+    (item.photo ? check("Usuń zapisane zdjęcie","clearPhoto",false) : "") +
+    countInput("Czas aktywny (min)","activeMinutes",item.activeMinutes,1000) +
+    countInput("Czas rano po wykonaniu etapu wieczornego (min)","morningMinutes",item.morningMinutes,1000) +
+    area("Co przygotować wieczorem i jak przechować","eveningInstructions",item.eveningInstructions,600) +
+    area("Wskazówki do kroków (jeden wiersz na krok)","stepTips",item.stepTips?.join("\n"),6019);
   if (collection === "prep") content = text("Potrawa lub zadanie", "name", item.name, 100, true) +
     select("Przepis", "recipeId", item.recipeId, [["", "Bez powiązania"], ...customOptions()]) +
     columns(date("Przygotowanie", "prepOn", item.prepOn || today, true), date("Planowane zużycie", "useOn", item.useOn || today, true)) +
@@ -300,13 +338,14 @@ function recordForm(collection, id = "", seed = null) {
     columns(countInput("Porcje", "portions", item.portions || 1, 150, 1, true), countInput("Czas pracy (min)", "minutes", item.minutes, 1000, 0, true)) +
     select("Status", "status", item.status || "planned", Object.entries(statuses)) +
     area("Notatki", "notes", item.notes, 600);
-  if (collection === "receipts") content = columns(date("Data zakupu", "date", seed ? item.date : item.date || today, true),
+  if (collection === "receipts") content = columns(date("Data zakupu", "date", seed?.text ? item.date : item.date || today, true),
     text("Sklep", "shop", item.shop, 100, true)) + text("Numer paragonu", "number", item.number, 80) +
     check("Ten wydatek jest już wprowadzony na liście zakupów", "alreadyCounted", item.alreadyCounted) +
     moneyInput("Kwota do zapłaty z paragonu (PLN)","declaredTotal",item.declaredTotal)+
     '<p role="status" id="receipt-balance"></p>'+
     check("Potwierdzam osobny zakup, jeśli planer wykryje podobny paragon","allowDuplicate",false)+
-    repeated("receipt", item.lines?.length ? item.lines : [{}], receiptRow, "Dodaj pozycję paragonu") + (seed ? "<details><summary>Odczyt ze zdjęcia · sprawdź rabaty i sumę</summary><pre style='white-space:pre-wrap'>"+h(seed.text)+"</pre></details>" : "");
+    repeated("receipt", item.lines?.length ? item.lines : [{}], receiptRow, "Dodaj pozycję paragonu") + (seed?.unmatchedDiscounts?.length ? "<p role='alert'>Nie przypisano rabatu: "+h(seed.unmatchedDiscounts.map(pln).join(", "))+". Popraw kwotę odpowiedniej pozycji.</p>" : "") +
+    (seed?.text ? "<details><summary>Odczyt ze zdjęcia · sprawdź rabaty i sumę</summary><pre style='white-space:pre-wrap'>"+h(seed.text)+"</pre></details>" : "");
   if (collection === "logs") content = date("Data", "date", item.date || today, true) +
     columns(num("Masa (kg)", "weight", item.weight, 700, 1, "0.01"), countInput("Kroki", "steps", item.steps, 200000)) +
     columns(text("Aktywność", "activity", item.activity, 100), countInput("Czas (min)", "minutes", item.minutes, 1440, 1)) +
@@ -320,11 +359,17 @@ function recordForm(collection, id = "", seed = null) {
     check("II śniadanie w dni robocze musi być stałe i na wynos", "portableWeekdays", item.portableWeekdays);
   form(collectionTitles[collection], "record", content, {
     data: { collection, id, revision: registry.revision },
+    ...(collection==="receipts" && !id ? {submit:"Podgląd rozliczenia"} : {}),
     remove: id && collection !== "profile" ? action("Usuń", "delete-record", { collection, id }, "danger") : ""
   });
   if(collection==="receipts") {
-    modal.querySelector("form").addEventListener("input",updateReceiptBalance);
+    const node=modal.querySelector("form");
+    node.receiptScan=seed?.text ? {text:seed.text,unmatchedDiscounts:seed.unmatchedDiscounts} : null;
+    if (node.receiptScan?.unmatchedDiscounts?.length && seed?.declaredTotal==null) node.elements.declaredTotal.required=true;
+    if (seed?.allowDuplicate) node.elements.allowDuplicate.checked=true;
+    node.addEventListener("input",updateReceiptBalance);
     updateReceiptBalance();
+    for (const row of modal.querySelectorAll('[data-row="receipt"]')) updateReceiptMeasure(row);
   }
 
 }
@@ -339,10 +384,14 @@ function formValues(formNode) {
       const field = key => row.querySelector('[name="' + key + '"]');
       const s = key => field(key).value.trim();
       const n = key => field(key).value === "" ? null : field(key).valueAsNumber;
-      return type === "ingredient"
-        ? { name: s("ingredientName"), quantity: n("ingredientQuantity"), unit: s("ingredientUnit") }
-        : { name: s("receiptName"), productId: s("receiptProduct") || null, quantity: n("receiptQuantity"),
-            unit: s("receiptUnit"), packages: n("receiptPackages"), total: n("receiptTotal") };
+      if (type==="ingredient") return {name:s("ingredientName"),quantity:n("ingredientQuantity"),unit:s("ingredientUnit")};
+      const entered=purchaseFields(n("receiptQuantity"),s("receiptUnit"));
+      const measure=normalizePurchase(entered);
+      if (!measure) throw new Error("Sprawdź ilość i jednostkę na paragonie.");
+      return {name:s("receiptName"),productId:s("receiptProduct") || null,quantity:measure.baseQuantity,
+        unit:measure.baseUnit,packages:entered.unit==="opk." ? entered.quantity : n("receiptPackages"),total:n("receiptTotal"),
+        purchase:entered,...(row.dataset.receiptName ? {receiptName:row.dataset.receiptName} : {})};
+
     })
   };
 }
@@ -366,7 +415,9 @@ function collectRecord(collection, values) {
     availableOn: s("availableOn"), openedOn: s("openedOn") || null, expiresOn: s("expiresOn") || null,
     afterOpeningUntil: s("afterOpeningUntil") || null, label: s("label") };
   if (collection === "recipes") return {
-    name: s("name"), servings: n("servings"), minutes: n("minutes"), portable: b("portable"), addedAlcohol: b("addedAlcohol"),
+    name: s("name"), servings: n("servings"), minutes: n("minutes"),
+    activeMinutes:n("activeMinutes"), morningMinutes:n("morningMinutes"), eveningInstructions:s("eveningInstructions").trim() || null,
+    stepTips:s("stepTips").trim() ? s("stepTips").split("\n").map(line=>line.trim()) : null, portable: b("portable"), addedAlcohol: b("addedAlcohol"),
     ingredients: rows("ingredient"), steps: s("steps").split("\n").map(x => x.trim()).filter(Boolean),
     allergens: s("allergens"), notes: s("notes"), nutrition: getNutrition(values), rating: n("rating")
   };
@@ -431,15 +482,101 @@ function mealValues(values, prior) {
     portable: s("portable") ? s("portable") === "true" : null, nutrition: unchanged ? prior.meta.nutrition ?? null : null } };
 }
 
+function shoppingProduct(name) {
+  return purchaseProduct(registry.data.products,name) ?? purchaseProduct(
+    [...new Map(built.flatMap(recipe=>recipe.ingredients).map(([name,,unit])=>[name+"|"+unit,{name,unit}])).values()],name);
+}
+
+function purchaseOption(purchase) {
+  return purchase.unit==="opk." ? ["opk.",purchase.baseUnit,purchase.packageSize].join(":") : purchase.unit;
+}
+
+function purchaseFields(quantity, selection) {
+  const [unit,baseUnit,size]=selection.split(":");
+  return unit==="opk." ? {quantity,unit,baseUnit,packageSize:Number(size)} : {quantity,unit};
+}
+
+function addPurchaseOption(options,purchase) {
+  if (!purchase) return;
+  const key=purchaseOption(purchase);
+  if (!options.some(([value])=>value===key)) options.push([key,purchase.unit==="opk."
+    ? "opk. · "+qty(purchase.packageSize)+" "+purchase.baseUnit : purchase.unit]);
+}
+
+const shoppingHistory=new WeakMap();
+
 function shoppingForm(index, seed = null) {
   const item = Number.isInteger(index) ? active().state.items[index] : seed || {};
+  const purchase=readPurchase(item);
+  const product=shoppingProduct(item.name || "");
+  const options=purchaseOptions(product);
+  const selected=purchase ? purchaseOption(purchase) : product?.unit ?? "";
+  addPurchaseOption(options,purchase);
   form(item.name ? "Pozycja zakupów" : "Dodaj zakupy", "shopping",
-    text("Produkt", "name", item.name, 80, true) + columns(text("Ilość / opakowania", "amount", item.amount, 35),
-      moneyInput("Zapłacono za pozycję (zł)", "price", item.price)) + check("Kupione", "bought", item.bought),
+    `<label>Produkt<input name="name" list="shopping-products" value="${h(item.name)}" maxlength="80" required></label>
+    <datalist id="shopping-products">${[...new Set([...registry.data.products.map(row=>row.name),"Jajka","Orzechy włoskie"])].map(name=>`<option value="${h(name)}"></option>`).join("")}</datalist>`+
+    columns(`<label>Ilość<input name="purchaseQuantity" inputmode="decimal" value="${h(purchase?.quantity)}" maxlength="18"></label>`,
+      select("Jednostka miary", "purchaseUnit", selected, [["","Wybierz"],...options]))+
+    `<output class="muted" data-purchase-preview aria-live="polite"></output><p class="muted" data-last-purchase hidden></p>`+
+    (item.amount && !purchase ? `<p class="muted">Poprzednia ilość: ${h(item.amount)}</p>` : "")+
+    moneyInput("Kwota za całą pozycję (zł)", "price", item.price) + check("Kupione", "bought", item.bought),
     { data: { index: index ?? "", revision: active().revision, week: settings.week, "cycle-start": item.cycleStart || "", generated:item.generated?"yes":"" },
       remove: Number.isInteger(index) ? action("Usuń z listy", "delete-shopping", {
         index, revision: active().revision, week: settings.week
       }, "danger") : "" });
+  const formNode=modal.querySelector("form");
+  updateShoppingMeasure(formNode);
+  if (!Number.isInteger(index) && !seed) {
+    const state={history:[],dirty:new Set()};
+    shoppingHistory.set(formNode,state);
+    void request("/api/purchase-history").then(items=>{
+      if (!formNode.isConnected) return;
+      state.history=items;
+      updateShoppingMeasure(formNode,true);
+    }).catch(()=>{ if (formNode.isConnected) updateShoppingMeasure(formNode,true); });
+  }
+}
+
+function readPurchaseQuantity(value) {
+  const clean=value.trim();
+  if (!clean) return null;
+  return /^\d+(?:[.,]\d{1,3})?$/.test(clean) ? Number(clean.replace(",",".")) : NaN;
+}
+
+function updateShoppingMeasure(formNode, productChanged=false) {
+  const {name,purchaseQuantity,purchaseUnit}=formNode.elements;
+  if (productChanged) {
+    const product=shoppingProduct(name.value);
+    const previous=purchaseUnit.value;
+    const history=shoppingHistory.get(formNode);
+    const last=history && name.value.trim() ? lastProductPurchase(history.history,registry.data.receipts,name.value,product) : undefined;
+    const prior=last?.purchase;
+    const validPrior=prior && normalizePurchase(prior);
+    const options=purchaseOptions(product);
+    if (validPrior && (!product || product.unit===validPrior.baseUnit)) addPurchaseOption(options,prior);
+    purchaseUnit.replaceChildren(new Option("Wybierz",""), ...options.map(([value,label])=>new Option(label,value)));
+    const historicalUnit=prior && purchaseOption(prior);
+    const usePrior=options.some(([value])=>value===historicalUnit);
+    purchaseUnit.value=(history?.dirty.has("purchaseUnit") && options.some(([value])=>value===previous))
+      ? previous : usePrior ? historicalUnit : options.some(([value])=>value===previous) ? previous : product?.unit ?? "";
+    if (history) {
+      const sameUnit=usePrior && purchaseUnit.value===historicalUnit;
+      const sameQuantity=!history.dirty.has("purchaseQuantity") || readPurchaseQuantity(purchaseQuantity.value)===prior?.quantity;
+      const proposed={purchaseQuantity:sameUnit ? String(prior.quantity) : "",
+        price:last?.price!=null && (!prior || (sameUnit && sameQuantity)) ? String(last.price) : ""};
+      for (const [field,value] of Object.entries(proposed)) {
+        if (history.dirty.has(field)) continue;
+        formNode.elements[field].value=value;
+      }
+    }
+    const label=formNode.querySelector("[data-last-purchase]");
+    label.hidden=!last;
+    label.textContent=last ? "Ostatni zakup · "+dayLabel(last.date)+(last.shop ? " · "+last.shop : "")+
+      (last.price!=null ? " · "+pln(last.price) : "") : "";
+  }
+  const value=normalizePurchase(purchaseFields(readPurchaseQuantity(purchaseQuantity.value),purchaseUnit.value));
+  formNode.querySelector("[data-purchase-preview]").textContent=value ? "Po przeliczeniu: "+qty(value.baseQuantity)+" "+value.baseUnit : "";
+  purchaseUnit.setCustomValidity(purchaseQuantity.value && !value ? "Wybierz jednostkę i podaj prawidłową ilość." : "");
 }
 
 function recipeDetails(type, id) {
@@ -449,12 +586,13 @@ function recipeDetails(type, id) {
   const nutrition=report.total?"<p>Na porcję · "+h(Object.entries(report.total).map(([key,value])=>
     qty(value)+" "+nutritionFields.find(item=>item[0]===key)[1]).join(" · "))+"</p>":"<p>Brak danych odżywczych.</p>";
   const missing=report.missing.length?"<p>Brak danych dla: "+h(report.missing.map(item=>item.name+" ("+item.unit+")").join(", "))+"</p>":"";
-  showDialog(recipe.name, `<p class="muted">${recipe.minutes} min · ${recipe.servings || 1} porcji${recipe.rating ? " · ocena " + recipe.rating + "/5" : ""}</p>
+  showDialog(recipe.name, `<div class="recipe-art-detail">${recipeArt(recipe,type)}</div><p class="muted">${recipe.minutes} min · ${recipe.servings || 1} porcji${recipe.rating ? " · ocena " + recipe.rating + "/5" : ""}</p>
     <h3 class="section-title">Składniki</h3><ul>${ingredients.map(item => `<li>${h(item.name)} · ${h(qty(item.quantity))} ${h(item.unit)}</li>`).join("")}</ul>
     <h3 class="section-title">Przygotowanie</h3><ol>${recipe.steps.map(step => '<li>' + h(step) + '</li>').join("")}</ol>
     ${recipe.allergens ? `<p class="muted">Alergeny · ${h(recipe.allergens)}</p>` : ""}${recipe.notes ? `<p>${h(recipe.notes)}</p>` : ""}
     ${report.missing.length && report.total?"<strong>Suma częściowa</strong>":""}${nutrition}${missing}
-    <div class="dialog-actions">${action("Tryb gotowania","cooking-recipe",{source:type,id},"")}${type === "custom" ? action("Wersje","recipe-versions",{id})+action("Edytuj przepis", "edit", { collection: "recipes", id }) : ""}${closeAction()}</div>`);
+    <p class="muted">Preferencja: ${h(tasteLabels[recipePreference(registry.data.profile,recipe,type)] || "Brak")}</p>
+    <div class="dialog-actions">${action("Preferencja","recipe-taste",{source:type,id})}${action("Tryb gotowania","cooking-recipe",{source:type,id},"")}${type === "custom" ? action("Wersje","recipe-versions",{id})+action("Edytuj przepis", "edit", { collection: "recipes", id }) : ""}${closeAction()}</div>`);
 }
 
 function importDialog() {
@@ -713,14 +851,84 @@ document.addEventListener("submit", event => {
     }
     if (data.form === "plan-commit") {
       const saved = await callPlanning("commit_plan",{simulation_id:data.simulation,idempotency_key:data.key});
-      weeks.set(saved.week,await readWeek(saved.week));
+      const [plan,currentRegistry]=await Promise.all([readWeek(saved.week),request("/api/registry")]);
+      weeks.set(saved.week,plan);
+      registry=currentRegistry;
       return "Zapisano plan.";
     }
     if (data.form === "receive" || data.form === "cook" || data.form === "undo" || data.form==="sync") return submitWorkflow(formNode,values);
-    if (data.form === "record") return saveRegistry("write_registry", {
-      collection: data.collection, operation: "upsert", id: data.id || undefined,
-      expected_revision: Number(data.revision), ...(data.collection==="receipts"?{allow_duplicate:b("allowDuplicate")} : {}), record: collectRecord(data.collection, values)
-    });
+    if (data.form==="settle-receipt") {
+      const draft=pendingReceipt;
+      if (!draft) throw new Error("Otwórz ponownie podgląd rozliczenia.");
+      const lines=draft.receipt.lines.flatMap((_,i)=>{
+        const use=b("use"+i), link=s("shop"+i);
+        if (!use && !link) return [];
+        return [{index:i,...(use ? {intake:{quantity:n("q"+i),location:s("loc"+i),kind:s("kind"+i),expiresOn:s("exp"+i)||null}} : {}),
+          ...(link ? {shoppingIndex:Number(link)} : {})}];
+      });
+      const result=await workflowRequest("settle_receipt",{week:draft.week,week_revision:draft.weekRevision,
+        expected_revision:draft.registryRevision,receipt:draft.receipt,allow_duplicate:draft.allowDuplicate,lines});
+      pendingReceipt=null;
+      const [updated,plan]=await Promise.all([request("/api/registry"),readWeek(draft.week)]);
+      registry=updated;
+      weeks.set(draft.week,plan);
+      return result.receipt_id ? "Rozliczono paragon." : "Zapisano.";
+    }
+    if (data.form === "record") {
+      const record=collectRecord(data.collection,values);
+      if (data.collection==="receipts" && !data.id) {
+        keepDialog=true;
+        await openReceiptSettlement(record,Number(data.revision),b("allowDuplicate"),formNode.receiptScan);
+        return "Sprawdzono rozliczenie.";
+      }
+      if (data.collection==="recipes") {
+        const file=formNode.elements.recipePhoto.files[0];
+        if (file) record.photo=await encodeRecipePhoto(file);
+        else if (b("clearPhoto")) record.photo=null;
+      }
+      return saveRegistry("write_registry", {
+        collection:data.collection, operation:"upsert", id:data.id || undefined, expected_revision:Number(data.revision),
+        ...(data.collection==="receipts" ? {allow_duplicate:b("allowDuplicate")} : {}), record
+      });
+    }
+    if (data.form==="recipe-taste") {
+      const {id,...profile}=registry.data.profile;
+      const key=data.source+":"+data.id;
+      const preferences=(profile.recipePreferences ?? []).filter(row=>row.key!==key);
+      if (s("taste")) preferences.push({key,value:s("taste")});
+      await saveRegistry("write_registry",{collection:"profile",operation:"upsert",id,expected_revision:Number(data.revision),
+        record:{...profile,recipePreferences:preferences}});
+      return "Zapisano preferencję.";
+    }
+    if (data.form==="quick-plan") {
+      const day=s("date"), slot=n("slot"), week=isoAdd(day,-((new Date(day+"T12:00Z").getUTCDay()+6)%7));
+      const snapshot=await readWeek(week);
+      const meal=["sniadanie","drugie_sniadanie","obiad","podwieczorek","kolacja"][slot];
+      const recipe=(data.source==="built" ? built : registry.data.recipes).find(row=>row.id===data.id);
+      if (data.id && !recipe) throw new Error("Przepis jest niedostępny.");
+      const move=s("leftover")==="move";
+      const destination=isoAdd(day,1);
+      if (move && destination>isoAdd(week,6)) throw new Error("Przeniesienie przez granicę tygodnia wymaga edycji obu tygodni.");
+      const payload=move ? {source:day,destination,source_slot:slot,destination_slot:slot} : s("leftover") ? {leftover:{id:s("leftover"),date:day,slot}}
+        : data.source==="custom" ? {custom_recipe:{id:data.id,date:day,slot}}
+        : {changes:[{date:day,meal,...(data.source==="built" ? {recipe_id:data.id} : {remove:true})}]};
+      if (registry.data.cooks?.some(row=>row.id===day+"-"+slot) ||
+          registry.data.mealConsumption?.some(row=>row.id===day+"-"+slot)) throw new Error("Posiłek już ugotowano lub zjedzono.");
+      const index=(new Date(day+"T12:00Z").getUTCDay()+6)%7;
+      const previous=snapshot.state.days[index]?.[slot];
+      if (!data.id && !payload.leftover && !previous) throw new Error("Ten posiłek jest już pusty.");
+      const proposed=await callPlanning(move?"simulate_move_meal":"simulate_plan",{week,week_revision:snapshot.revision,expected_revision:Number(data.revision),...payload});
+      const replacement=proposed.plan.days[index]?.[slot];
+      const summary="<p>"+h(move
+        ? previous.name+" · "+dayLabel(day)+" → "+dayLabel(destination)
+        : dayLabel(day)+" · "+slots[slot]+": "+(previous?.name || "puste miejsce")+" → "+(replacement?.name || "posiłek poza domem"))+"</p>";
+      const messages=[...proposed.conflicts,...proposed.warnings.filter(row=>!row.day || row.day===day).map(row=>row.text)];
+      const body=summary+planChangesMarkup(proposed.changes)+(messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
+      keepDialog=true;
+      if (proposed.simulation_id && !proposed.warnings.some(row=>(row.day===day || (move && row.day===destination)) && ["morning","portable","unknown_time"].includes(row.code))) form("Podgląd zmiany","plan-commit",body,{data:{simulation:proposed.simulation_id,key:crypto.randomUUID()},submit:"Zatwierdź zmianę"});
+      else showDialog("Sprawdź zmianę planu",body);
+      return;
+    }
     if (data.form === "delete-record") return saveRegistry("write_registry", {
       collection: data.collection, operation: "delete", id: data.id, expected_revision: Number(data.revision)
     });
@@ -736,7 +944,12 @@ document.addEventListener("submit", event => {
       } else if (data.form === "delete-meal") {
         delete state.days[data.day][data.slot];
       } else if (data.form === "shopping") {
-        const item = { name: s("name"), amount: s("amount"), price: n("price"), bought: b("bought"),
+        const previous=state.items[Number(data.index)];
+        const quantity=readPurchaseQuantity(s("purchaseQuantity"));
+        const purchase=quantity==null ? null : purchaseFields(quantity,s("purchaseUnit"));
+        if (purchase && !normalizePurchase(purchase)) throw new Error("Sprawdź ilość i jednostkę.");
+        const item = { name: s("name"), amount:purchase ? purchaseLabel(purchase) : (readPurchase(previous ?? {}) ? "" : previous?.amount ?? ""),
+          ...(purchase ? {purchase} : {}), price: n("price"), bought: b("bought"),
           ...(data.cycleStart ? { cycleStart: data.cycleStart } : {}), ...(data.generated?{generated:true}:{}) };
         if (data.index === "") state.items.push(item);
         else state.items[Number(data.index)] = item;
@@ -749,8 +962,24 @@ document.addEventListener("submit", event => {
   });
 });
 
+document.addEventListener("input", event => {
+  const field=event.target;
+  if (field.form?.dataset.form==="shopping") {
+    const history=shoppingHistory.get(field.form);
+    if (history && ["purchaseQuantity","purchaseUnit","price"].includes(field.name)) history.dirty.add(field.name);
+    if (["name","purchaseQuantity","purchaseUnit"].includes(field.name)) updateShoppingMeasure(field.form,field.name==="name");
+  }
+  if (["receiptName","receiptQuantity","receiptUnit"].includes(field.name))
+    updateReceiptMeasure(field.closest('[data-row="receipt"]'),field.name==="receiptName");
+});
+
 document.addEventListener("change", event => {
   const field = event.target;
+  if (field.form?.dataset.form==="settle-receipt" && field.name.startsWith("use")) {
+    const fields=field.closest("[data-settlement-line]").querySelector("[data-intake-fields]");
+    fields.hidden=!field.checked;
+    for (const control of fields.querySelectorAll("input,select")) control.disabled=!field.checked;
+  }
   if (cooking && field.name==="cookingPortions" && field.validity.valid && field.valueAsNumber>=1) {
     cooking.portions=field.valueAsNumber;
     renderCookingIngredients();
@@ -781,13 +1010,11 @@ document.addEventListener("change", event => {
     for (const input of manual.querySelectorAll("input, select, button")) input.disabled = manual.hidden;
     manual.querySelector('[name="name"]').required = !manual.hidden;
   }
-  if (field.name === "receiptProduct" && field.value) {
+  if (field.name === "receiptProduct") {
     const product = registry.data.products.find(item => item.id === field.value);
     const row = field.closest("[data-row]");
-    row.querySelector('[name="receiptName"]').value = product.name;
-    const unit = row.querySelector('[name="receiptUnit"]');
-    if(unit.value!==product.unit) row.querySelector('[name="receiptQuantity"]').value="";
-    unit.value=product.unit;
+    if (product) row.querySelector('[name="receiptName"]').value = product.name;
+    updateReceiptMeasure(row,true);
   }
 });
 
@@ -796,6 +1023,22 @@ document.addEventListener("click", event => {
   if (!target || saving) return;
   const data = target.dataset;
   const selected = data.action;
+  if (selected==="cook-from-stock") { showStockSuggestions(); return; }
+  if (selected==="plan-stock-recipe" || selected==="plans-changed") { openQuickPlan(data); return; }
+  if (selected==="tomorrow-workflow") { void showTomorrowWorkflow().catch(error=>showDialog("Plan gotowania na jutro","<p>"+h(error.message)+"</p>")); return; }
+  if (selected==="recipe-taste") {
+    const recipe=(data.source==="built" ? built : registry.data.recipes).find(row=>row.id===data.id);
+    if (!recipe) return;
+    form(recipe.name,"recipe-taste",select("Preferencja","taste",recipePreference(registry.data.profile,recipe,data.source),
+      [["","Brak preferencji"],...Object.entries(tasteLabels)]),{data:{id:data.id,source:data.source,revision:registry.revision}});
+    return;
+  }
+  if (selected==="edit-settlement" && pendingReceipt) {
+    const draft=pendingReceipt;
+    pendingReceipt=null;
+    recordForm("receipts","",{...draft.receipt,...draft.scan,allowDuplicate:draft.allowDuplicate});
+    return;
+  }
   if (selected === "theme") {
     const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
@@ -883,11 +1126,9 @@ document.addEventListener("click", event => {
   if (selected === "dashboard-layout") {
     const rows=dashboardLayout(registry.data.profile).map(({key,visible})=>
       '<div class="list-row" data-widget="'+h(key)+'">'+check(dashboardWidgets[key],"widget-"+key,visible)+
-      '<div class="actions">'+action("↑","widget-up",{label:dashboardWidgets[key]})+
-      action("↓","widget-down",{label:dashboardWidgets[key]})+"</div></div>").join("");
+      '<div class="actions">'+action("Przesuń wyżej · "+dashboardWidgets[key],"widget-up")+
+      action("Przesuń niżej · "+dashboardWidgets[key],"widget-down")+"</div></div>").join("");
     form("Dostosuj pulpit","dashboard-layout",rows,{data:{revision:registry.revision}});
-    modal.querySelectorAll("[data-label]").forEach(button=>button.setAttribute("aria-label",
-      (button.dataset.action==="widget-up"?"Przesuń wyżej · ":"Przesuń niżej · ")+button.dataset.label));
   }
   if (selected==="widget-up" || selected==="widget-down") {
     const row=target.closest("[data-widget]");
@@ -985,6 +1226,33 @@ document.addEventListener("click", event => {
     form(title,"meal-lock","<p>"+h(entry.name)+" · "+h(dayLabel(day))+"</p>",
       {data:{week:settings.week,date:day,slot,"week-revision":active().revision,revision:registry.revision,lock:locked?"":"yes"},submit:title});
   }
+  if (selected==="skip-meal" || selected==="restore-meal") {
+    const week=settings.week;
+    const skipped=selected==="skip-meal";
+    const before=active();
+    const day=isoAdd(week,settings.day);
+    void perform(async ()=>{
+      await workflowRequest("set_meal_skipped",{week,date:day,slot:Number(data.slot),skipped,
+        week_revision:before.revision,expected_revision:registry.revision});
+      const [plan,calendar]=await Promise.all([readWeek(week),request("/api/reservations")]);
+      weeks.set(week,plan);
+      reservationCalendar=calendar;
+      return skipped?"Pominięto danie. Zwolniono jego rezerwacje składników.":"Przywrócono danie do planu.";
+    });
+    return;
+  }
+  if (selected==="prepare-planned-meal") {
+    const week=settings.week;
+    const plan=active();
+    const day=isoAdd(week,settings.day);
+    void perform(async ()=>{
+      await workflowRequest("prepare_planned_meal",{week,date:day,slot:Number(data.slot),
+        week_revision:plan.revision,expected_revision:registry.revision});
+      registry=await request("/api/registry");
+      return "Oznaczono jako przygotowane w Meal prep.";
+    });
+    return;
+  }
   if (selected==="meal-consumption") {
     const slot=Number(data.slot), day=isoAdd(settings.week,settings.day);
     const entry=active().state.days[settings.day]?.[slot];
@@ -1052,7 +1320,7 @@ document.addEventListener("click", event => {
   if (selected === "cycle-add") {
     const cycle = context().analysis.shopping[Number(data.cycle)];
     const line = cycle.lines[Number(data.line)];
-    shoppingForm(undefined, { name: line.name, amount: qty(line.purchaseQuantity) + " " + line.unit, cycleStart: cycle.start,generated:true });
+    shoppingForm(undefined, { name: line.name, purchase:{quantity:line.purchaseQuantity,unit:line.unit}, cycleStart: cycle.start,generated:true });
   }
   if (selected === "bought") void perform(() => changeWeek(state => {
     const item = state.items[Number(data.index)];
@@ -1077,6 +1345,7 @@ document.addEventListener("click", event => {
   if (selected === "add-row") {
     const container = modal.querySelector('[data-rows="' + data.type + '"]');
     container.insertAdjacentHTML("beforeend", data.type === "ingredient" ? ingredientRow() : receiptRow());
+    if (data.type==="receipt") updateReceiptMeasure(container.lastElementChild);
     container.lastElementChild.querySelector("input")?.focus();
   }
   if (selected === "remove-row") { target.closest("[data-row]").remove(); updateReceiptBalance(); }
@@ -1095,14 +1364,20 @@ void load();
 
 const workflowRequest=(action,args={})=>request("/api/workflow","POST",{action,...args});
 function shoppingDiff(ctx) {
-  const planned=ctx.analysis.shopping.flatMap(c=>c.lines.map(l=>({name:l.name,amount:qty(l.purchaseQuantity)+" "+l.unit,cycleStart:c.start,generated:true,bought:false,price:null})));
+  const planned=ctx.analysis.shopping.flatMap(c=>c.lines.map(l=>({name:l.name,amount:qty(l.purchaseQuantity)+" "+l.unit,
+    purchase:{quantity:l.purchaseQuantity,unit:l.unit},cycleStart:c.start,generated:true,bought:false,price:null})));
   const matches=(a,b)=>a.name===b.name && a.cycleStart===b.cycleStart;
   const items=ctx.plan.items;
   const changes=[];
   for(const item of planned) {
     const index=items.findIndex(i=>matches(i,item));
     if(index<0) changes.push({label:"Dodaj",item});
-    else if(items[index].generated && !items[index].bought && items[index].amount!==item.amount) changes.push({label:"Zmień",index,item:{...items[index],amount:item.amount}});
+    else if(items[index].generated && !items[index].bought) {
+      const current=normalizePurchase(readPurchase(items[index]) ?? {});
+      const target=normalizePurchase(item.purchase);
+      if (!current || !target || current.baseUnit!==target.baseUnit || current.baseQuantity!==target.baseQuantity)
+        changes.push({label:"Zmień",index,item:{...items[index],amount:item.amount,purchase:item.purchase}});
+    }
   }
   items.forEach((item,index)=>{
     if(item.generated && item.cycleStart && !item.bought && !planned.some(p=>matches(item,p))) changes.push({label:"Usuń",index,item});
@@ -1173,13 +1448,64 @@ document.addEventListener("change",async e=>{
     const {beginReceiptScan}=await import("./receipt-scan.mjs");
     const result=await beginReceiptScan(file);
     if(attempt!==scanAttempt || !modal.open) return;
-    const lines=result.lines.map(l=>{
-      const unit=({kg:"g",l:"ml",szt:"szt."})[l.unit]||l.unit;
-      return {...l,unit,quantity:amount(l.quantity*(["kg","l"].includes(l.unit)?1000:1)),productId:matchProduct(registry.data.products,l.name,unit)?.id};
+    const lines=result.lines.map(line=>{
+      const hint=scannedPurchaseHint(registry.data.receipts,result.shop,line,result.date);
+      const entered=hint?.purchase ?? {quantity:line.quantity,unit:line.unit==="szt" ? "szt." : line.unit};
+      const normalized=normalizePurchase(entered);
+      const unit=normalized?.baseUnit ?? entered.unit;
+      const name=hint?.name ?? line.name;
+      const product=registry.data.products.find(item=>item.id===hint?.productId && item.unit===unit) ??
+        matchProduct(registry.data.products,name,unit);
+      return {...line,name,unit,receiptName:line.name.slice(0,80),quantity:normalized?.baseQuantity ?? line.quantity,
+        purchase:normalized ? entered : undefined,productId:product?.id,historyHint:Boolean(hint)};
     });
     recordForm("receipts","",{...result,lines});
   } catch(error) {if(attempt===scanAttempt && modal.open) {await openWorkflow("scan",{});dialogError(error.message);}}
 });
+
+async function openReceiptSettlement(receipt,registryRevision,allowDuplicate,scan) {
+  const total=receiptLineCents(receipt.lines);
+  if (receipt.declaredTotal!=null && Math.round(receipt.declaredTotal*100)!==total)
+    throw new Error("Popraw kwoty pozycji. Ich suma różni się od kwoty na paragonie.");
+  if (receipt.date>today) throw new Error("Data paragonu nie może być późniejsza niż dzisiejsza.");
+  const week=isoAdd(receipt.date,-((new Date(receipt.date+"T12:00Z").getUTCDay()+6)%7));
+  const plan=await readWeek(week);
+  const links=new Set();
+  const options=[["","Bez odhaczania"],...plan.state.items.flatMap((item,index)=>
+    item.bought ? [] : [[index,item.name+(item.amount ? " · "+item.amount : "")]])];
+  const rows=receipt.lines.map((line,i)=>{
+    const product=registry.data.products.find(item=>item.id===line.productId) ||
+      matchProduct(registry.data.products,line.name,line.unit);
+    const names=new Set([line.name,product?.name,...(product?.aliases ?? [])].filter(Boolean).map(nameKey));
+    const matches=plan.state.items.flatMap((item,index)=>{
+      if (item.bought || !names.has(nameKey(item.name))) return [];
+      const planned=normalizePurchase(readPurchase(item) ?? {});
+      return !planned || (planned.baseUnit===line.unit && planned.baseQuantity<=line.quantity) ? [index] : [];
+    });
+    const link=matches.length===1 && !links.has(matches[0]) ? matches[0] : "";
+    if(link!=="") links.add(link);
+    const measured=line.unit!=="szt." || line.purchase?.unit==="opk.";
+    return `<fieldset class="field-group" data-settlement-line><legend>${h(line.name)} · ${h(qty(line.quantity))} ${h(line.unit)} · ${h(pln(line.total))}</legend>
+      ${select("Odhacz na liście","shop"+i,link,options)}
+      ${check("Przyjmij do zapasów","use"+i,measured)}
+      <div class="fields" data-intake-fields${measured?"":" hidden"}>
+        ${columns(quantityInput("Przyjmowana ilość ("+line.unit+")","q"+i,line.quantity),
+          select("Przechowywanie","loc"+i,product?.kind==="durable"?"pantry":"fridge",places))}
+        ${columns(select("Rodzaj produktu","kind"+i,product?.kind || "fresh",[["fresh","Świeży"],["durable","Trwały"]]),
+          date("Termin z etykiety","exp"+i,""))}
+      </div>
+    </fieldset>`;
+  }).join("");
+  const budget=receipt.alreadyCounted
+    ? "Wydatek już rozliczony · budżet +0,00 zł"
+    : "Do budżetu tygodnia "+dayLabel(week)+" · +"+pln(total/100);
+  pendingReceipt={receipt,week,weekRevision:plan.revision,registryRevision,allowDuplicate,scan};
+  form("Rozliczenie paragonu","settle-receipt",
+    "<p>"+h(receipt.shop+" · "+dayLabel(receipt.date))+"</p><p><strong>"+h(budget)+"</strong></p>"+rows,
+    {submit:"Zapisz i rozlicz",remove:action("Popraw paragon","edit-settlement")});
+  for (const control of modal.querySelectorAll("[data-intake-fields][hidden] input,[data-intake-fields][hidden] select"))
+    control.disabled=true;
+}
 
 async function openWorkflow(name,data) {
   const ctx=context();
@@ -1360,6 +1686,7 @@ function renderCookingStep(focus=false) {
   const node=$("cooking-step");
   node.innerHTML=`<h3 tabindex="-1">Krok ${step+1} z ${recipe.steps.length}</h3>
     <p class="cooking-instruction">${h(recipe.steps[step])}</p>
+    ${cookingTip(recipe,step) ? `<details><summary>Wskazówka kucharska</summary><p>${h(cookingTip(recipe,step))}</p></details>` : ""}
     <div class="toolbar">
       ${step>0?action("Wstecz","cooking-prev"):""}
       ${step+1<recipe.steps.length?action("Dalej","cooking-next",{},""):""}
@@ -1585,11 +1912,184 @@ async function openMonthCalendar(month) {
   const weekdays=["Pon","Wt","Śr","Czw","Pt","Sob","Nd"].map(day=>"<span>"+day+"</span>").join("");
   const offset='<span aria-hidden="true"></span>'.repeat(report.days[0].day);
   const cells=report.days.map(row=>{
-    const names=row.meals.map(meal=>slots[meal.slot]+" "+meal.name+(meal.locked?" (zablokowane)":"")).join(", ");
+    const names=row.meals.map(meal=>slots[meal.slot]+" "+meal.name+(meal.skipped?" (pominięte)":"")+(meal.locked?" (zablokowane)":"")).join(", ");
     const label=row.date+(names?" · "+names:" · Brak posiłków");
     return `<button class="day" type="button" data-action="open-month-day" data-week="${h(row.week)}"
       data-day="${row.day}" aria-label="${h(label)}"${row.date===today?' aria-current="date"':""}>
       <b>${Number(row.date.slice(-2))}</b><small>${row.meals.length || "–"}</small></button>`;
   }).join("");
   showDialog(title,navigation+'<div class="month-calendar">'+weekdays+offset+cells+"</div>");
+}
+
+
+function installActionTooltips() {
+  const bubble = document.createElement("span");
+  bubble.className = "action-tooltip";
+  bubble.setAttribute("aria-hidden", "true");
+  let anchor;
+  let hold;
+  let held;
+  let gesture;
+  const control = event => event.target.closest("[data-tooltip]");
+
+  function hide() {
+    anchor = null;
+    bubble.remove();
+  }
+
+  function show(button) {
+    if (!button.isConnected || button.disabled) return;
+    anchor = button;
+    bubble.textContent = button.dataset.tooltip;
+    (button.closest("dialog[open]") || document.body).append(bubble);
+    const rect = button.getBoundingClientRect();
+    const width = bubble.offsetWidth;
+    const height = bubble.offsetHeight;
+    bubble.style.left = Math.max(8, Math.min(rect.left + (rect.width - width) / 2, innerWidth - width - 8)) + "px";
+    const top = rect.top >= height + 12 ? rect.top - height - 8 : rect.bottom + 8;
+    bubble.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + "px";
+  }
+
+  function cancelHold() {
+    clearTimeout(hold);
+    gesture = null;
+  }
+
+  document.addEventListener("pointerover", event => {
+    const button = control(event);
+    if (event.pointerType === "mouse" && button && !button.contains(event.relatedTarget)) show(button);
+  });
+  document.addEventListener("pointerout", event => {
+    if (event.pointerType === "mouse" && anchor && !anchor.contains(event.relatedTarget)) hide();
+  });
+  document.addEventListener("focusin", event => {
+    const button = control(event);
+    if (button?.matches(":focus-visible")) show(button);
+  });
+  document.addEventListener("focusout", event => { if (control(event) === anchor) hide(); });
+  document.addEventListener("pointerdown", event => {
+    if (event.pointerType === "mouse") return;
+    held = null;
+    hide();
+    const button = control(event);
+    if (!button || button.disabled) return;
+    gesture = {x:event.clientX, y:event.clientY};
+    hold = setTimeout(() => {
+      held = button;
+      show(button);
+    }, 500);
+  });
+  document.addEventListener("pointermove", event => {
+    if (gesture && Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 10) cancelHold();
+  });
+  document.addEventListener("pointerup", cancelHold);
+  document.addEventListener("pointercancel", cancelHold);
+  document.addEventListener("contextmenu", event => {
+    if (gesture && control(event)) event.preventDefault();
+  });
+  document.addEventListener("click", event => {
+    if (held && control(event) === held && event.detail > 0) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      held = null;
+      return;
+    }
+    hide();
+  }, true);
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && bubble.isConnected) {
+      hide();
+      event.preventDefault();
+    }
+  });
+  window.addEventListener("scroll", hide, {capture:true, passive:true});
+  window.addEventListener("resize", hide);
+}
+
+const tasteLabels={repeat:"Chcę powtórzyć",too_much_work:"Za dużo pracy",exclude:"Nie proponuj ponownie"};
+
+async function encodeRecipePhoto(file) {
+  if (file.size>25*1024*1024) throw new Error("Wybierz zdjęcie do 25 MB.");
+  const url=URL.createObjectURL(file);
+  const img=new Image();
+  try {
+    img.src=url;
+    try { await img.decode(); } catch { throw new Error("Nie udało się odczytać zdjęcia. Spróbuj pliku JPEG lub PNG."); }
+    const canvas=document.createElement("canvas");
+    for (const limit of [600,480,360,240]) {
+      const scale=Math.min(1,limit/Math.max(img.naturalWidth,img.naturalHeight));
+      canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));
+      canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+      canvas.getContext("2d").drawImage(img,0,0,canvas.width,canvas.height);
+      const photo=canvas.toDataURL("image/webp",0.76);
+      if (photo.startsWith("data:image/webp;") && photo.length<=60000) return photo;
+    }
+    throw new Error("Nie udało się przygotować zdjęcia. Użyj mniejszego pliku w aktualnej przeglądarce.");
+  } finally { URL.revokeObjectURL(url); }
+}
+
+function showStockSuggestions() {
+  const options=cookFromStock(registry.data,built,today,context().analysis.reservations);
+  showDialog("Co ugotuję z tego, co mam?",options.map(({label,pick})=>{
+    if (!pick) return "<section class='card stacked'><h3>"+h(label)+"</h3><p>Brak dopasowania w zapisanych zapasach.</p></section>";
+    const {recipe,source,missing}=pick;
+    const time=recipe.activeMinutes==null ? recipe.minutes+" min łącznie" : recipe.activeMinutes+" min aktywnie";
+    return "<section class='card stacked'><h3>"+h(label+" · "+recipe.name)+"</h3><p>"+h(time)+"</p>"+
+      "<p>"+h(missing.length ? "Brakuje: "+missing.map(item=>item.name+" "+qty(item.quantity)+" "+item.unit).join(", ") : "Składniki pokrywają niezarezerwowane zapasy.")+"</p>"+
+      action("Zaplanuj","plan-stock-recipe",{id:recipe.id,source})+"</section>";
+  }).join(""));
+}
+
+function openQuickPlan(data) {
+  const suggested=Boolean(data.id);
+  const tomorrow=isoAdd(today,1);
+  const leftovers=registry.data.prep.filter(task=>availableLeftover(task,today) || availableLeftover(task,tomorrow));
+  const options=[["","Posiłek poza domem"],["move","Przenieś posiłek na następny dzień"],...leftovers.map(task=>[task.id,task.name+" · "+dayLabel(task.useOn)+" · "+task.portions+" porcji"])];
+  form(suggested?"Zaplanuj danie":"Zmieniły się plany","quick-plan",
+    select("Dzień","date",suggested?today:tomorrow,[[today,"Dzisiaj"],[tomorrow,"Jutro"]],true) +
+    select("Posiłek","slot",built.find(recipe=>data.source==="built" && recipe.id===data.id)?.slot ?? 2,slots.map((label,index)=>[index,label]),true) +
+    (suggested?"":select("Zmiana","leftover","",options)+
+      "<p class='muted'>Gotowe porcje pojawiają się po podaniu terminu w Meal prep.</p>"),
+    {data:{id:data.id || "",source:data.source || "",revision:registry.revision},submit:"Przelicz plan"});
+}
+
+async function showTomorrowWorkflow() {
+  const tomorrow=isoAdd(today,1);
+  const day=(new Date(tomorrow+"T12:00Z").getUTCDay()+6)%7;
+  const snapshot=await readWeek(isoAdd(tomorrow,-day));
+  const evening=[], morning=[], later=[];
+  let minutes=0, unknown=0;
+  for (const [slot,entry] of Object.entries(snapshot.state.days[day] ?? {})) {
+    if (entry.skipped) continue;
+    const recipe=recipeForMeal(entry,built,registry.data.recipes);
+    const task=recipe?.eveningInstructions;
+    const time=task && recipe.morningMinutes!=null ? recipe.morningMinutes : entry.meta?.minutes ?? recipe?.minutes;
+    if (task) evening.push(entry.name+" · "+task);
+    const line=slots[slot]+" · "+entry.name+(time==null?" · czas nieustalony":" · "+time+" min");
+    if (Number(slot)<2) {
+      morning.push(line);
+      if (time==null) unknown++;
+      else minutes+=time;
+    } else later.push(line);
+  }
+  for (const task of registry.data.prep.filter(row=>row.prepOn===today && row.useOn===tomorrow && row.status==="planned")) {
+    evening.push(task.name+" · "+task.minutes+" min"+(task.notes ? " · "+task.notes : ""));
+  }
+  const section=(title,rows)=>"<section class='card stacked'><h3>"+h(title)+"</h3>"+
+    (rows.length?"<ol>"+rows.map(row=>"<li>"+h(row)+"</li>").join("")+"</ol>":"<p>Brak zaplanowanych czynności.</p>")+"</section>";
+  const limit=registry.data.profile.morningMinutes;
+  showDialog("Plan gotowania · "+dayLabel(tomorrow),section("Dziś wieczorem",evening)+
+    section("Jutro rano · "+minutes+" / "+limit+" min"+(unknown?" · brak części czasów":""),morning)+
+    (minutes>limit?"<p role='alert'>Poranne czynności przekraczają limit.</p>":"")+section("Później",later));
+}
+
+function cookingTip(recipe,step) {
+  if (recipe.stepTips?.[step]) return recipe.stepTips[step];
+  const instruction=recipe.steps[step];
+  if (/^Chlebki twarogowo-owsiane bez mąki$/i.test(recipe.name) && step===2)
+    return "Jeśli brzegi są zarumienione, sprawdź też środek. Surowe, lepkie ciasto na patyczku oznacza, że chlebki potrzebują jeszcze chwili.";
+  if (/cukini/i.test(instruction) && /smaż|patelni/i.test(instruction))
+    return "Osusz cukinię przed smażeniem i nie przepełniaj patelni. Dzięki temu plasterki się zrumienią.";
+  if (/odsącz/i.test(instruction)) return "Wstrząśnij sitkiem i daj składnikom chwilę na odcieknięcie przed dodaniem do reszty.";
+  return "";
 }

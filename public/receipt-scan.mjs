@@ -14,9 +14,13 @@ function receiptDate(text) {
 export function parseReceiptText(text) {
   const rows = text.split(/\r?\n/).map(row => row.trim().replace(/\s+/g,' ')).filter(Boolean);
   const marker = rows.findIndex(row => /PARAGON\s+FISKALNY/i.test(row));
-  const brand = text.match(/\b(Biedronka|Kaufland|Lidl|Auchan|Carrefour|Aldi|Dino|Netto|[ŻZ]abka)\b/i);
+  const brand = text.match(/\b(Biedronka|Kaufland|Lidl|Auchan|Carrefour|Aldi|Dino|Netto|Delikatesy\s+Centrum|[ŻZ]abka)\b/i);
   const shop = brand?.[0] || rows.slice(0,marker >= 0 ? marker : 3).find(row => !metadata.test(row) && /[A-Za-z]{3}/.test(row) && !itemPrice.test(row)) || '';
   const lines = [];
+  const discounts = [];
+  const discountRow=/^(?:rabat|opust|obni[żz]ka|zni[żz]ka)\b\s*/i;
+  const labelKey=value=>value.toLocaleLowerCase("pl").normalize("NFD").replace(/\p{M}/gu,"").replace(/ł/g,"l")
+    .replace(/[^a-z0-9 ]/g,"").trim().replace(/\s+/g," ");
   let previous = '';
   for (const row of rows.slice(marker + 1)) {
     if (end.test(row)) break;
@@ -28,14 +32,34 @@ export function parseReceiptText(text) {
     if (detail) prefix = prefix.slice(0,detail.index).trim();
     const name = prefix || previous;
     previous = '';
-    if (!/[\p{L}]{2}/u.test(name) || /^(?:rabat|opust|obni[żz]ka|zni[żz]ka)\b/i.test(name) || number(price[1]) <= 0) continue;
+    if (discountRow.test(name)) {
+      const label=labelKey(name.replace(discountRow,""));
+      if (number(price[1])<0 && label && label!=="lacznie") discounts.push({label,cents:Math.round(-number(price[1])*100)});
+      continue;
+    }
+    if (!/[\p{L}]{2}/u.test(name) || number(price[1]) <= 0) continue;
     const quantity = detail ? number(detail[1]) : 1;
-    const unit = detail?.[2]?.toLowerCase().replace(/\.$/,'') || 'szt';
+    const unit = detail?.[2]?.toLowerCase().replace(/\.$/,'') || (/\bkg\b/i.test(name) ? 'kg' : 'szt');
     if (quantity > 0) lines.push({ name, quantity, unit, total: number(price[1]) });
+  }
+  const unmatchedDiscounts=[];
+  for (const discount of discounts) {
+    const matches=lines.filter(line=>{
+      const key=labelKey(line.name);
+      return key===discount.label || (discount.label.length>=8 && key.startsWith(discount.label) &&
+        (key[discount.label.length]===" " || key.length-discount.label.length<=2));
+    });
+    if (matches.length!==1 || Math.round(matches[0].total*100)<discount.cents) {
+      unmatchedDiscounts.push(discount.cents/100);
+      continue;
+    }
+    const line=matches[0];
+    line.total=(Math.round(line.total*100)-discount.cents)/100;
   }
   const totalLine=rows.find(row=>/^(?:SUMA\s+PLN|DO ZAP[ŁL]ATY|RAZEM\s+PLN)\b/i.test(row) && itemPrice.test(row));
   const declaredTotal=totalLine?number(itemPrice.exec(totalLine)[1]):null;
-  return {shop,date:receiptDate(text),lines,text,declaredTotal};
+  const receiptNumber=rows.slice(0,Math.max(marker,0)+1).join("\n").match(/\bnr\s*:\s*([0-9]+)\b/i)?.[1] ?? "";
+  return {shop,date:receiptDate(text),number:receiptNumber,lines,text,declaredTotal,unmatchedDiscounts};
 }
 const base = new URL('./ocr/', import.meta.url);
 let library;

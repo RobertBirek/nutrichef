@@ -152,7 +152,7 @@ export function analyze(week, state, registry, builtIns, today) {
   for (let index = 0; index < 7; index++) {
     const day = isoAdd(week, index);
     const slots = state.days[index] || {};
-    const entries = Object.entries(slots);
+    const entries = Object.entries(slots).filter(([,entry])=>!entry.skipped);
     const cycle = cycles.find(item => item.start <= day && day <= item.end);
     const nutrition = { kcal: 0, protein: 0, fat: 0, carbs: 0, fiber: 0 };
     let nutritionCount = 0;
@@ -592,3 +592,161 @@ export function menuWeightScores(candidates,weights) {
 export const defaultMenuWeights={cost:40,time:20,stock:20,variety:10,leftovers:10};
 export const menuWeightLabels={cost:"Koszt zakupów",time:"Czas przygotowania",stock:"Wykorzystanie zapasów",
   variety:"Różnorodność dań",leftovers:"Mniej resztek świeżych produktów"};
+
+export function ingredientAllowed(data, { name }) {
+  const alcoholName = /(?:^|[^\p{L}])(?:wino|wina|winem|winie|piwo|piwa|piwem|wódk[ąaię]|rum(?:u|em)?|likier(?:u|em)?|whisk(?:y|ey)|koniak(?:u|iem)?|brandy|tequil[aiąę]|cydr(?:u|em)?|prosecco|sherry|marsala|sake|mirin|spirytus(?:u|em)?|szampan(?:a|em)?|gin(?:u|em)?)(?=$|[^\p{L}])/iu;
+  if (alcoholName.test(name)) return false;
+  return !data.products.some(item => item.addedAlcohol &&
+    [item.name, ...item.aliases].some(alias => nameKey(alias) === nameKey(name)));
+}
+
+export function recipePreference(profile, recipe, source) {
+  return profile.recipePreferences?.find(row=>row.key===source+":"+recipe.id)?.value;
+}
+
+export function availableLeftover(task, day) {
+  return Boolean(task && task.status==="ready" && task.location==="fridge" && task.portions>0 &&
+    task.useOn===day && task.prepOn<=day && task.deadline && task.deadline>=day);
+}
+
+export function cookFromStock(registry, built, day, reservations) {
+  const allocations = new Map(reservations.map(row=>[row.id,row]));
+  const recipes = [...built.map(recipe=>({recipe,source:"built"})),
+    ...registry.recipes.map(recipe=>({recipe,source:"custom"}))];
+  const candidates = recipes.flatMap(({recipe,source})=>{
+    if (recipe.addedAlcohol || recipePreference(registry.profile,recipe,source)==="exclude") return [];
+    const needs = new Map();
+    for (const raw of recipe.ingredients) {
+      const [name, quantity, unit] = Array.isArray(raw) ? raw : [raw.name,raw.quantity,raw.unit];
+      const key = nameKey(name)+"|"+unit;
+      const product = matchProduct(registry.products,name,unit);
+      if (!ingredientAllowed(registry,{name})) return [];
+      const need = needs.get(product?.id ?? key) ?? {name,unit,product,quantity:0};
+      need.quantity += quantity/(recipe.servings || 1);
+      needs.set(product?.id ?? key,need);
+    }
+    const missing = [];
+    let urgent = 0;
+    for (const {name,unit,product,quantity} of needs.values()) {
+      let remaining = amount(quantity);
+      const lots = registry.stocks.flatMap(lot=>{
+        if (!product || lot.productId!==product.id || lot.location==="freezer" || lot.availableOn>day) return [];
+        const deadline = stockDeadline(lot, product, registry.profile);
+        return deadline && deadline<day ? [] : [{lot,deadline}];
+      }).sort((a,b)=>(a.deadline || "9999").localeCompare(b.deadline || "9999"));
+      for (const {lot,deadline} of lots) {
+        const used=Math.min(remaining,Math.max(0,allocations.get(lot.id)?.free ?? lot.quantity));
+        if (used && deadline && deadline<=isoAdd(day,1)) urgent++;
+        remaining=amount(remaining-used);
+        if (!remaining) break;
+      }
+      if (remaining) missing.push({name,unit,quantity:remaining});
+    }
+    return [{recipe,source,missing,urgent}];
+  });
+  const byTime = (a,b)=>(a.recipe.activeMinutes ?? a.recipe.minutes)-(b.recipe.activeMinutes ?? b.recipe.minutes);
+  return [
+    {label:"Najszybsze", pick:[...candidates].sort((a,b)=>byTime(a,b) || a.missing.length-b.missing.length)[0]},
+    {label:"Bez zakupów", pick:candidates.filter(row=>!row.missing.length).sort(byTime)[0]},
+    {label:"Zużyj najpierw", pick:candidates.filter(row=>row.urgent).sort((a,b)=>b.urgent-a.urgent || a.missing.length-b.missing.length || byTime(a,b))[0]}
+  ];
+}
+
+export const purchaseUnits = ["g", "kg", "ml", "l", "szt.", "opk."];
+const unitsPerThousand = {kg:"g", l:"ml"};
+
+export function purchaseProduct(products, name) {
+  const key=nameKey(name);
+  const exact=products.filter(product=>[product.name,...(product.aliases ?? [])].some(alias=>nameKey(alias)===key));
+  if (exact.length===1) {
+    const product=exact[0];
+    const eggs=[product.name,...(product.aliases ?? [])].some(alias=>/^(jaja|jajka|jajko)( |$)/u.test(nameKey(alias)));
+    return eggs && product.unit==="szt." && product.packSize==null && !product.packageVariants?.length
+      ? {...product,packSize:10} : product;
+  }
+  if (exact.length) return undefined;
+  if (/^(jaja|jajka|jajko)( |$)/u.test(key)) return {unit:"szt.",packSize:10};
+  if (/^(orzechy|orzech)( |$)/u.test(key)) return {unit:"g"};
+}
+
+export function purchaseOptions(product) {
+  const list = product ? purchaseUnits.filter(unit=>unit===product.unit || unitsPerThousand[unit]===product.unit) :
+    purchaseUnits.filter(unit=>unit!=="opk.");
+  const sizes=[product?.packSize,...(product?.packageVariants ?? []).map(row=>row.size)]
+    .filter(size=>Number.isFinite(size) && size>0);
+  return [...list.map(unit=>[unit,unit]),...[...new Set(sizes)].sort((a,b)=>a-b)
+    .map(size=>["opk.:"+product.unit+":"+size,"opk. · "+size+" "+product.unit])];
+}
+
+export function normalizePurchase({quantity,unit,packageSize,baseUnit}) {
+  if (!Number.isFinite(quantity) || quantity<=0 || !purchaseUnits.includes(unit)) return null;
+  if (unit==="opk.") {
+    if (!Number.isSafeInteger(quantity) || !unitNames.includes(baseUnit) || !Number.isFinite(packageSize) || packageSize<=0) return null;
+  } else {
+    if (packageSize!=null || baseUnit!=null) return null;
+    baseUnit=unitsPerThousand[unit] || unit;
+  }
+  const baseQuantity=amount(quantity*(packageSize ?? (Object.hasOwn(unitsPerThousand,unit)?1000:1)));
+  if (!Number.isFinite(baseQuantity) || baseQuantity<0.001 || baseQuantity>10000000 ||
+      (baseUnit==="szt." && !Number.isSafeInteger(baseQuantity))) return null;
+  return {baseUnit,baseQuantity};
+}
+
+export function readPurchase(item) {
+  if (item.purchase) return item.purchase;
+  const match=/^\s*(\d+(?:[.,]\d+)?)\s*(kg|g|ml|l|szt\.?)\s*$/i.exec(item.amount ?? "");
+  if (!match) return null;
+  const purchase={quantity:Number(match[1].replace(",",".")),unit:match[2].toLowerCase().replace(/^szt$/,"szt.")};
+  return normalizePurchase(purchase) ? purchase : null;
+}
+
+export function purchaseLabel(purchase) {
+  const format=value=>String(value).replace(".",",");
+  const {quantity,unit,packageSize,baseUnit}=purchase;
+  return format(quantity)+" "+unit+(unit==="opk." ? " × "+format(packageSize)+" "+baseUnit : "");
+}
+
+export function purchaseNameKey(name) {
+  return nameKey(name ?? "").normalize("NFD").replace(/\p{M}/gu,"").replace(/ł/g,"l");
+}
+
+export function receiptPurchase(line) {
+  if (line.purchase) return line.purchase;
+  if (line.packages) {
+    const purchase={quantity:line.packages,unit:"opk.",baseUnit:line.unit,packageSize:amount(line.quantity/line.packages)};
+    if (normalizePurchase(purchase)?.baseQuantity===line.quantity) return purchase;
+  }
+  return {quantity:line.quantity,unit:line.unit};
+}
+
+export function lastProductPurchase(history, receipts, name, product) {
+  const keys=new Set([name,product?.name,...(product?.aliases ?? [])].filter(Boolean).map(purchaseNameKey));
+  const sources=history.filter(item=>keys.has(purchaseNameKey(item.name))).map(item=>({...item,purchase:readPurchase(item)}));
+  for (const receipt of [...receipts].reverse()) {
+    for (const line of [...receipt.lines].reverse()) {
+      if (!(product?.id && product.id===line.productId) && ![line.name,line.receiptName].some(label=>keys.has(purchaseNameKey(label)))) continue;
+      sources.push({name:line.name,date:receipt.date,order:receipt.date,shop:receipt.shop,purchase:receiptPurchase(line),price:line.total});
+    }
+  }
+  // With the same date and no reliable time, prefer the receipt over legacy weekly entries.
+  return sources.sort((a,b)=>b.date.localeCompare(a.date) || b.order.localeCompare(a.order) || Number(Boolean(b.shop))-Number(Boolean(a.shop))).at(0);
+}
+
+export function scannedPurchaseHint(receipts, shop, line, scanDate) {
+  if (!shop) return null;
+  const key=purchaseNameKey(line.name);
+  const known=[...receipts].reverse().filter(row=>purchaseNameKey(row.shop)===purchaseNameKey(shop) &&
+    (!scanDate || row.date<=scanDate)).sort((a,b)=>b.date.localeCompare(a.date))
+    .flatMap(row=>[...row.lines].reverse()).find(row=>[row.receiptName,row.name].some(name=>purchaseNameKey(name)===key));
+  if (!known) return null;
+  const purchase=receiptPurchase(known);
+  const mapped=line.unit==="szt" && purchase.unit==="opk." && Number.isSafeInteger(line.quantity)
+    ? {...purchase,quantity:line.quantity} : null;
+  return {name:known.name,productId:known.productId, purchase:mapped};
+}
+
+export function preparedMealTask(registry, meal, date, slot) {
+  const matching=registry.prep.filter(task=>task.useOn===date && nameKey(task.name)===nameKey(meal.name));
+  return matching.find(task=>task.plannedMeal===date+"-"+slot) ??
+    matching.find(task=>!task.plannedMeal && task.status!=="used");
+}

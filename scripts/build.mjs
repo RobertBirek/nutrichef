@@ -10,6 +10,8 @@ const types = {
   "app.js": "text/javascript; charset=utf-8",
   "domain.js": "text/javascript; charset=utf-8",
   "receipt-scan.mjs": "text/javascript; charset=utf-8",
+  "icons.js": "text/javascript; charset=utf-8",
+  "icons.LICENSE.txt": "text/plain; charset=utf-8",
   "views.js": "text/javascript; charset=utf-8",
   "recipes.js": "text/javascript; charset=utf-8"
 };
@@ -18,8 +20,8 @@ const assets = Object.fromEntries(await Promise.all(
     "/" + file, { type, body: await readFile("public/" + file, "utf8") }
   ])
 ));
-for(const file of ["app-icon.png","app-icon-192.png"]) {
-  assets["/"+file]={binary:true,type:"image/png",body:(await readFile("public/"+file)).toString("base64")};
+for(const [file,type] of [["app-icon.png","image/png"],["app-icon-192.png","image/png"],["recipe-illustrations.webp","image/webp"],["chlebki-twarogowe.webp","image/webp"]]) {
+  assets["/"+file]={binary:true,type,body:(await readFile("public/"+file)).toString("base64")};
 }
 for (const file of await (await import("node:fs/promises")).readdir("public/ocr")) {
   const binary = /\.(wasm|gz)$/.test(file);

@@ -1,7 +1,9 @@
 const planningInput = schema({
   ...motion,
-  changes: tools.find(tool => tool.name === "update_meals").inputSchema.properties.changes
-});
+  changes: tools.find(tool => tool.name === "update_meals").inputSchema.properties.changes,
+  leftover: schema({id:idValue,date:dateValue,slot:integer(0,4)}),
+  custom_recipe: schema({id:idValue,date:dateValue,slot:integer(0,4)})
+},Object.keys(motion));
 const wasteInput = schema({lot_id:idValue,quantity:measure,date:dateValue,cost:optional(moneyValue),
   reason:choice(Object.keys(wasteReasons)),preventable:optional(bool),notes:string(600),expected_revision:revisionField},
   ["lot_id","quantity","date","reason","expected_revision"]);
@@ -99,7 +101,7 @@ async function planningData(db,user,name,args) {
       const week=reservationStart(date);
       const day=(new Date(date+"T12:00Z").getUTCDay()+6)%7;
       const meals=Object.entries(plans.get(week)?.days[day] || {}).map(([slot,meal])=>({
-        slot:Number(slot),name:meal.name,locked:mealLocked(registry.data,date,slot)
+        slot:Number(slot),name:meal.name,...(meal.skipped ? {skipped:true} : {}),locked:mealLocked(registry.data,date,slot)
       }));
       return {date,week,day,meals};
     });
@@ -197,7 +199,7 @@ async function planningData(db,user,name,args) {
       const target=proposed.days[day] ??= {};
       for(const [slot,meal] of Object.entries(entries)) {
         const id=date+"-"+slot;
-        if(target[slot] || mealLocked(registry.data,date,slot) ||
+        if(meal.skipped || target[slot] || mealLocked(registry.data,date,slot) ||
           registry.data.cooks?.some(row=>row.id===id) || registry.data.mealConsumption?.some(row=>row.id===id)) continue;
         target[slot]=structuredClone(meal);
         copied.push({date,slot:Number(slot),name:meal.name});
@@ -218,7 +220,31 @@ async function planningData(db,user,name,args) {
       ? (copyPlanDay(proposed,week,args.source,args.destination),[])
       : name==="simulate_move_meal"
         ? (movePlanMeal(proposed,registry.data,args),[])
-        : source?[]:(applyMeals(proposed,week,args.changes),[]);
+        : source || !args.changes?[]:(applyMeals(proposed,week,args.changes),[]);
+  let leftover;
+  if (["simulate_plan","validate_plan"].includes(name))
+    check([args.changes,args.leftover,args.custom_recipe].filter(Boolean).length===1,"Wybierz jedną zmianę planu.");
+  const linked=args.leftover || args.custom_recipe;
+  if (linked) {
+    const {id,date,slot}=linked;
+    const day=(utcDay(date)-weekDate(week))/86400000;
+    check(day>=0 && day<7 && date>=today,"Wybierz bieżący lub przyszły dzień w tym tygodniu.");
+    check(!registry.data.cooks?.some(row=>row.id===date+"-"+slot) &&
+      !registry.data.mealConsumption?.some(row=>row.id===date+"-"+slot),"Posiłek już ugotowano lub zjedzono.");
+    const entries=proposed.days[day] ??= {};
+    if (args.leftover) {
+      const task=registry.data.prep.find(item=>item.id===id);
+      check(availableLeftover(task,date),"Porcja meal prep jest niedostępna w tym dniu.");
+      check(slot>=2,"Porcję meal prep zaplanuj od obiadu do kolacji.");
+      entries[slot]={name:task.name,recipe:"",ingredients:[],meta:{portions:1}};
+      leftover={id,date,slot,name:task.name,remaining:task.portions-1};
+    } else {
+      const recipe=registry.data.recipes.find(item=>item.id===id);
+      check(recipe && !recipe.addedAlcohol,"Przepis jest niedostępny.");
+      entries[slot]={name:recipe.name,recipe:"",ingredients:recipe.ingredients.map(item=>[item.name,amount(item.quantity/recipe.servings),item.unit]),
+        meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable,nutrition:completeRecipeNutrition(recipe,registry.data.products,1)}};
+    }
+  }
   const state=cleanWeek(proposed);
   const analysis=analyzeAcrossWeeks(week,state,registry.data,recipes,today,calendar);
   const previous=analyzeAcrossWeeks(week,old.state,registry.data,recipes,today,calendar);
@@ -234,14 +260,14 @@ async function planningData(db,user,name,args) {
   if(analysis.budget.unknownCosts || analysis.budget.missingManualPrices) warnings.push({code:"unknown_prices",text:"Część zakupów nie ma znanej ceny."});
   if(unfilled.length) warnings.push({code:"unfilled",text:"Brak pasujących przepisów dla "+unfilled.length+" pozycji."});
   const coverage=name==="generate_menu"?menuCoverage(week,args.start,args.days,old.state,registry.data.profile.mealsPerDay,recommendations,unfilled):null;
-  const result={...(name==="generate_menu"?{priority,recommendations,coverage,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
+  const result={...(name==="generate_menu"?{priority,recommendations,coverage,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,...(leftover ? {leftover} : {}),valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
     balance:analysis.ingredientBalance,shopping:analysis.shopping,budget:analysis.budget,daily:analysis.daily,inventory:analysis.inventory};
   if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid) {
     result.simulation_id=crypto.randomUUID();
     await db.batch([
       db.prepare("DELETE FROM nutrichef_plan_runs WHERE user_id=? AND expires_at <= unixepoch()").bind(user),
       db.prepare("INSERT INTO nutrichef_plan_runs (user_id,id,week,week_revision,registry_revision,state,expires_at) VALUES (?,?,?,?,?,?,unixepoch()+3600)")
-        .bind(user,result.simulation_id,week,old.revision,registry.revision,JSON.stringify({plan:state,today,source,calendarRevision:calendar.reduce((sum,row)=>sum+row.revision,0)}))
+        .bind(user,result.simulation_id,week,old.revision,registry.revision,JSON.stringify({plan:state,today,source,leftover,calendarRevision:calendar.reduce((sum,row)=>sum+row.revision,0)}))
     ]);
   }
   return result;
@@ -263,7 +289,16 @@ async function commitSimulation(db,user,args) {
     const proposal=JSON.parse(run.state);
     const today=todayInPoland().toISOString().slice(0,10);
     if(proposal.today!==today) throw new RequestError("Wykonaj ponowną symulację dla bieżącej daty.",409);
-    await commitChanges(db,user,run.week,"Zapis symulacji planu",{old,state:proposal.plan},null,null,[
+    let reg = null;
+    if (proposal.leftover) {
+      const data=structuredClone(registry.data);
+      const task=data.prep.find(item=>item.id===proposal.leftover.id);
+      check(availableLeftover(task,proposal.leftover.date),"Porcja meal prep jest niedostępna.");
+      if (task.portions===1) task.status="used";
+      else task.portions--;
+      reg={old:registry,data};
+    }
+    await commitChanges(db,user,run.week,"Zapis symulacji planu",{old,state:proposal.plan},reg,null,[
       guardReservationCalendar(db,user,today,[{revision:proposal.calendarRevision}]),
       ...(proposal.source?[db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_weeks WHERE user_id=? AND week=?),0)=? THEN 1 ELSE json('stale revision') END")
         .bind(user,proposal.source.week,proposal.source.revision)]:[]),
@@ -290,14 +325,14 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
     ...registry.recipes.filter(recipe=>!recipe.addedAlcohol).slice(0,40).map(recipe=>({...recipe,
       entry:{name:recipe.name,ingredients:recipe.ingredients.map(i=>[i.name,amount(i.quantity/recipe.servings),i.unit]),
         meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable,nutrition:completeRecipeNutrition(recipe,registry.products,1)}}}))
-  ].filter(recipe=> (recipe.ingredients||[]).every(value=>ingredientAllowed(registry,Array.isArray(value)?{name:value[0]}:value)));
+  ].filter(recipe=> recipePreference(registry.profile,recipe,recipesById.get(recipe.id)?.name===recipe.name ? "built" : "custom")!=="exclude" && (recipe.ingredients||[]).every(value=>ingredientAllowed(registry,Array.isArray(value)?{name:value[0]}:value)));
   const profile=registry.profile;
   const stockProducts=new Map(registry.stocks.map(lot=>[lot.id,lot.productId]));
   const earlierWeeks=calendar.filter(row=>row.week<week);
   const repeated=new Map();
   const freshProducts=new Set(registry.products.filter(product=>product.kind==="fresh").map(product=>product.id));
   const countRecipe=name=>repeated.set(nameKey(name),(repeated.get(nameKey(name))||0)+1);
-  for(const entries of Object.values(plan.days)) for(const meal of Object.values(entries)) countRecipe(meal.name);
+  for(const entries of Object.values(plan.days)) for(const meal of Object.values(entries)) if (!meal.skipped) countRecipe(meal.name);
   const unfilled=[];
   for(let day=offset;day<offset+days;day++) {
     const slots=plan.days[day] ??= {};
@@ -327,7 +362,8 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
           .filter(line=>freshProducts.has(line.productId) && line.purchaseQuantity>0)
           .reduce((sum,line)=>sum+line.remainingPackagesQuantity/line.purchaseQuantity,0) : 0;
         budgetOptions.push({recipe,stockProductsUsed,unknownCosts,estimatedPurchases,repeats,freshRemainder,
-          score:[...preferences,unknownCosts,estimatedPurchases,gaps,Number(repeats>0),Number(recipe.slot!==undefined && recipe.slot!==slot),recipe.minutes]});
+          score:[...preferences,unknownCosts,estimatedPurchases,gaps,Number(repeats>0),Number(recipe.slot!==undefined && recipe.slot!==slot),
+            ({repeat:-1,too_much_work:1})[recipePreference(profile,recipe,recipe.slot!==undefined ? "built" : "custom")] ?? 0,recipe.minutes]});
       }
       delete slots[slot];
       if(weights && budgetOptions.length) {
@@ -411,7 +447,7 @@ async function mealConsumptionAction(db,user,name,args) {
   requireRevision(plan,args.week_revision);
   const day=Math.round((utcDay(args.date)-monday)/86400000);
   const entry=plan.state.days[day]?.[args.slot];
-  check(entry && args.date<=todayInPoland().toISOString().slice(0,10),"Wybierz zapisany posiłek z dzisiejszą lub wcześniejszą datą.");
+  check(entry && !entry.skipped && args.date<=todayInPoland().toISOString().slice(0,10),"Wybierz zapisany posiłek z dzisiejszą lub wcześniejszą datą.");
   const data=structuredClone(snapshot.data);
   const id=args.date+"-"+args.slot;
   data.mealConsumption=(data.mealConsumption||[]).filter(row=>row.id!==id);
@@ -466,7 +502,7 @@ function copyPlanDay(plan,week,source,destination) {
   check(from>=0 && from<7 && to>=0 && to<7 && from!==to,"Wskaż dwa różne dni tego tygodnia.");
   const sourceMeals=plan.days[from] || {};
   const targetMeals=plan.days[to] ??= {};
-  const copied=Object.entries(sourceMeals).filter(([slot])=>!targetMeals[slot]);
+  const copied=Object.entries(sourceMeals).filter(([slot,entry])=>!entry.skipped && !targetMeals[slot]);
   check(copied.length,"Brak posiłków do skopiowania na wolne miejsca.");
   for(const [slot,entry] of copied) targetMeals[slot]=structuredClone(entry);
 }
@@ -478,7 +514,7 @@ function movePlanMeal(plan,registry,args) {
   check(from>=0 && from<7 && to>=0 && to<7,"Wskaż dni tego samego tygodnia.");
   const source=plan.days[from];
   const meal=source?.[args.source_slot];
-  check(meal,"Posiłek źródłowy nie istnieje.");
+  check(meal && !meal.skipped,"Wybierz aktywny posiłek źródłowy.");
   const target=plan.days[to] ??= {};
   check(!target[args.destination_slot],"Miejsce docelowe jest zajęte.");
   for(const [date,slot] of [[args.source,args.source_slot],[args.destination,args.destination_slot]]) {

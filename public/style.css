@@ -151,3 +151,68 @@ details ol,details ul {padding-inline-start:1.6rem}
 .month-calendar > span { font-size:.75rem; }
 .month-calendar .day { min-width:0; padding:4px 0; min-height:44px; }
 .month-calendar .day[aria-current="date"] { outline:2px solid var(--accent); outline-offset:-2px; }
+
+[data-tooltip].icon-button {
+  position: relative;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px;
+  white-space: nowrap;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.lucide-icon { display: block; width: 21px; height: 21px; flex: none }
+.nav-icon .lucide-icon { margin-inline: auto }
+.icon-count {
+  position: absolute;
+  inset: -4px -4px auto auto;
+  min-width: 17px;
+  padding: 2px 3px;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: .68rem;
+  line-height: 1;
+}
+.action-tooltip {
+  position: fixed;
+  z-index: 20;
+  pointer-events: none;
+  width: max-content;
+  max-width: min(250px, calc(100vw - 16px));
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--ink);
+  color: var(--paper);
+  font-size: .85rem;
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.recipe-art {
+  display: block;
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  background: var(--tint) url("./recipe-illustrations.webp") var(--recipe-position) / 300% 200% no-repeat;
+  border-radius: 10px;
+}
+.recipe-art-photo { object-fit: cover; background-image: none; height: auto }
+.illustrated-recipe {
+  display: grid;
+  grid-template-columns: minmax(70px, 26%) minmax(0, 1fr) auto;
+  align-items: center;
+}
+.illustrated-recipe .actions { justify-content: flex-end }
+.illustrated-recipe strong { overflow-wrap: anywhere }
+.recipe-art-detail {
+  width: min(100%, 430px);
+  margin: 0 auto 14px;
+}
+@media (max-width: 520px) {
+  .illustrated-recipe { grid-template-columns: minmax(70px, 28%) minmax(0, 1fr) }
+  .illustrated-recipe .actions { grid-column: 2; justify-content: flex-start }
+}
+
+.kitchen-shortcuts { margin: 0 0 14px }

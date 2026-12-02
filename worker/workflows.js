@@ -110,6 +110,110 @@ async function undoChange(db,user,id) {
   await commitChanges(db,user,event.week,"Cofnięcie",plan && {old:plan,state:cleanWeek(state)},reg && {old:reg,data},id);
   return {undone:id};
 }
+function receiveReceiptLine(data,receipt,line,row) {
+  check(row.quantity<=line.quantity,"Ilość przyjęcia przekracza ilość zakupioną.");
+  const product=(line.productId && productFor(data,line.productId)) || matchProduct(data.products,line.name,line.unit) ||
+    editRegistry(data,"products","upsert",undefined,{name:line.name,unit:line.unit,kind:row.kind});
+  const lot=editRegistry(data,"stocks","upsert",undefined,{productId:product.id,location:row.location,
+    quantity:row.quantity,availableOn:receipt.date,expiresOn:row.expiresOn||null,label:receipt.shop});
+  (data.intakes ??= []).push({id:crypto.randomUUID(),receiptId:receipt.id,index:row.index,lotId:lot.id});
+}
+
+const settlementLine = schema({
+  index:integer(0,79),
+  intake:schema({quantity:measure,location:choice(Object.keys(locations)),expiresOn:optional(dateValue),
+    kind:choice(["fresh","durable"])},["quantity","location","kind"]),
+  shoppingIndex:integer(0,299)
+},["index"]);
+const settlementInput = schema({...motion,receipt:formSchemas.receipts,lines:array(settlementLine,80),allow_duplicate:bool},
+  [...Object.keys(motion),"receipt","lines"]);
+
+async function settleReceipt(db,user,args) {
+  validateShape(args,settlementInput,"settle_receipt");
+  weekDate(args.week);
+  check(args.receipt.date>=args.week && args.receipt.date<=isoAdd(args.week,6) &&
+    args.receipt.date<=todayInPoland().toISOString().slice(0,10),"Sprawdź datę paragonu i tydzień zakupów.");
+  const [reg,plan]=await Promise.all([readRegistry(db,user),readWeek(db,user,args.week)]);
+  requireRevision(reg,args.expected_revision);
+  requireRevision(plan,args.week_revision);
+  const data=structuredClone(reg.data),state=structuredClone(plan.state);
+  const receipt=editRegistry(data,"receipts","upsert",undefined,args.receipt,args.allow_duplicate);
+  const seen=new Set(), links=new Set();
+  for (const selection of args.lines) {
+    const {index,intake,shoppingIndex}=selection;
+    const line=receipt.lines[index];
+    check(line && !seen.has(index),"Pozycja paragonu została wybrana więcej niż raz lub nie istnieje.");
+    seen.add(index);
+    if (intake) receiveReceiptLine(data,receipt,line,{index,...intake});
+    if (shoppingIndex!==undefined) {
+      const item=state.items[shoppingIndex];
+      check(item && !item.bought && !links.has(shoppingIndex),"Wybierz różne, nieodhaczone pozycje listy zakupów.");
+      links.add(shoppingIndex);
+      item.bought=true;
+      item.price=null;
+    }
+  }
+  if (seen.size) receipt.settled=true;
+  await commitChanges(db,user,args.week,"Rozliczenie paragonu · "+receipt.shop,
+    {old:plan,state:cleanWeek(state)},{old:reg,data});
+  return {receipt_id:receipt.id,week_revision:plan.revision+1,revision:reg.revision+1};
+}
+
+async function setMealSkipped(db,user,args) {
+  validateShape(args,schema({...motion,date:dateValue,slot:integer(0,4),skipped:bool}),"set_meal_skipped");
+  const day=(utcDay(args.date)-weekDate(args.week))/86400000;
+  check(day>=0 && day<7,"Wybierz dzień wskazanego tygodnia.");
+  const [reg,plan]=await Promise.all([readRegistry(db,user),readWeek(db,user,args.week)]);
+  const entry=plan.state.days[day]?.[args.slot];
+  check(entry,"Posiłek nie jest zaplanowany.");
+  if (Boolean(entry.skipped)===args.skipped) return {week_revision:plan.revision};
+  requireRevision(plan,args.week_revision);
+  requireRevision(reg,args.expected_revision);
+  const key=args.date+"-"+args.slot;
+  check(!mealLocked(reg.data,args.date,args.slot),"Odblokuj posiłek przed zmianą.");
+  check(!reg.data.cooks?.some(row=>row.id===key) && !mealConsumption(reg.data,args.date,args.slot,entry),
+    "Posiłek został już ugotowany lub zjedzony.");
+  const state=structuredClone(plan.state);
+  if (args.skipped) state.days[day][args.slot].skipped=true;
+  else {
+    delete state.days[day][args.slot].skipped;
+    const ingredients=recipesById.get(entry.recipe)?.ingredients ?? entry.ingredients ?? [];
+    check(ingredients.every(([name])=>ingredientAllowed(reg.data,{name})),"Posiłek zawiera produkt z dodanym alkoholem.");
+  }
+  const guard=db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_registry WHERE user_id=?),0)=? THEN 1 ELSE json('stale revision') END")
+    .bind(user,reg.revision);
+  await commitChanges(db,user,args.week,(args.skipped?"Pominięto · ":"Przywrócono · ")+entry.name,
+    {old:plan,state:cleanWeek(state)},null,null,[guard]);
+  return {week_revision:plan.revision+1};
+}
+
+async function preparePlannedMeal(db,user,args) {
+  validateShape(args,schema({...motion,date:dateValue,slot:integer(0,4)}),"prepare_planned_meal");
+  const index=(utcDay(args.date)-weekDate(args.week))/86400000;
+  const today=todayInPoland().toISOString().slice(0,10);
+  check(index>=0 && index<7 && args.date>=today,"Wybierz posiłek na dziś lub później.");
+  const [reg,plan]=await Promise.all([readRegistry(db,user),readWeek(db,user,args.week)]);
+  const meal=plan.state.days[index]?.[args.slot];
+  check(meal && !meal.skipped,"Wybierz aktywny posiłek.");
+  const key=args.date+"-"+args.slot;
+  const existing=preparedMealTask(reg.data,meal,args.date,args.slot);
+  if (existing?.status==="ready") return {id:existing.id,revision:reg.revision};
+  check(existing?.status!=="used" && !mealConsumption(reg.data,args.date,args.slot,meal),"Posiłek jest już wykorzystany.");
+  requireRevision(reg,args.expected_revision);
+  requireRevision(plan,args.week_revision);
+  const data=structuredClone(reg.data);
+  const {id, ...previous}=existing ?? {};
+  const task=editRegistry(data,"prep","upsert",id,{
+    portions:meal.meta?.portions ?? 1,minutes:meal.meta?.minutes ?? recipesById.get(meal.recipe)?.minutes ?? 0,
+    location:"fridge",...previous,name:meal.name,prepOn:today,useOn:args.date,status:"ready",plannedMeal:key,
+    ...(previous.deadline && previous.deadline<today ? {deadline:null} : {})
+  });
+  const guard=db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_weeks WHERE user_id=? AND week=?),0)=? THEN 1 ELSE json('stale revision') END")
+    .bind(user,args.week,plan.revision);
+  await commitChanges(db,user,"","Przygotowano · "+meal.name,null,{old:reg,data},null,[guard]);
+  return {id:task.id,revision:reg.revision+1};
+}
+
 async function workflow(db,user,name,args) {
   const tool=workflowTools.find(t=>t.name===name);
   check(tool,"Nieznana operacja.");
@@ -137,9 +241,7 @@ async function workflow(db,user,name,args) {
       const line=receipt.lines[row.index];
       check(line && row.quantity<=line.quantity,"Sprawdź pozycję i ilość.");
       check(!data.intakes.some(i=>i.receiptId===receipt.id && i.index===row.index),"Pozycja została już przyjęta.");
-      const product=(line.productId && productFor(data,line.productId)) || matchProduct(data.products,line.name,line.unit) || editRegistry(data,"products","upsert",undefined,{name:line.name,unit:line.unit,kind:row.kind});
-      const lot=editRegistry(data,"stocks","upsert",undefined,{productId:product.id,location:row.location,quantity:row.quantity,availableOn:receipt.date,expiresOn:row.expiresOn||null,label:receipt.shop});
-      data.intakes.push({id:crypto.randomUUID(),receiptId:receipt.id,index:row.index,lotId:lot.id});
+      receiveReceiptLine(data,receipt,line,row);
       if(row.shoppingIndex!=null) {
         const item=state.items[row.shoppingIndex];
         check(item && !linked.has(row.shoppingIndex),"Pozycja listy została powiązana więcej niż raz.");
@@ -151,7 +253,7 @@ async function workflow(db,user,name,args) {
   } else {
     const meal=state.days[args.day]?.[args.slot];
     const day=isoAdd(args.week,args.day);
-    check(meal && day<=today && args.leftovers<args.portions,"Sprawdź datę i liczbę porcji.");
+    check(meal && !meal.skipped && day<=today && args.leftovers<args.portions,"Sprawdź datę i liczbę porcji.");
     const key=day+"-"+args.slot;
     data.cooks ??= [];
     check(!data.cooks.some(c=>c.id===key),"Ten posiłek został już rozliczony.");
