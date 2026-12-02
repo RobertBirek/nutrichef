@@ -171,3 +171,7 @@ simulate_copy_week przyjmuje week i week_revision tygodnia docelowego, source_we
 ### NutriChef 2.32
 
 Produkty przyjmują opcjonalne nutrition: kcal, protein, fat, carbs i fiber na 100 g, 100 ml lub 1 sztukę zgodnie z jednostką produktu. estimate_recipe_nutrition zwraca szacunek dla wskazanej liczby porcji, źródło i listę braków. Ręczne wartości w przepisie mają pierwszeństwo. Podczas planowania zapisywany jest wyłącznie kompletny szacunek.
+
+### NutriChef 2.33
+
+generate_menu obsługuje priority=weighted oraz weights z polami cost, time i stock od 0 do 100. Co najmniej jedna waga musi być dodatnia. Suma wag jest dowolna. Kryteria są skalowane względem kandydatów danego posiłku. Dotychczasowe tryby zachowują kolejność i ograniczenia.

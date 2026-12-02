@@ -51,7 +51,7 @@ const planningTools = [
   ["get_schema_info", "Wersja schematu i schematy rejestrów", schema({})],
   ["validate_plan", "Oceń proponowane zmiany tygodnia i oblicz bilans", planningInput],
   ["simulate_plan", "Przelicz proponowane zmiany bez zapisu jadłospisu", planningInput],
-  ["generate_menu", "Zaproponuj jadłospis na 2–7 dni w obrębie tygodnia, zachowując istniejące posiłki", schema({...motion,start:dateValue,days:integer(2,7),priority:choice(Object.keys(menuPriorities))},[...Object.keys(motion),"start","days"])],
+  ["generate_menu", "Zaproponuj jadłospis na 2–7 dni w obrębie tygodnia, zachowując istniejące posiłki", schema({...motion,start:dateValue,days:integer(2,7),priority:choice(Object.keys(menuPriorities)),weights:schema({cost:integer(0,100),time:integer(0,100),stock:integer(0,100)})},[...Object.keys(motion),"start","days"])],
   ["commit_plan", "Zapisz zaakceptowaną symulację z kontrolą rewizji", schema({
     simulation_id:idValue, idempotency_key:idValue
   })]
@@ -166,7 +166,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.32.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.33.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -207,8 +207,13 @@ async function planningData(db,user,name,args) {
   }
   const recommendations=[];
   const priority=args.priority ?? "cost";
+  const weights=args.weights;
+  if(name==="generate_menu") {
+    check(priority!=="weighted" || (weights && Object.values(weights).some(weight=>weight>0)),"Podaj wagi i ustaw przynajmniej jedną powyżej zera.");
+    check(!weights || priority==="weighted","Wagi wymagają trybu Własne wagi.");
+  }
   const unfilled=name==="generate_menu"
-    ? fillMenu(week,proposed,registry.data,today,calendar,args.start,args.days,priority,recommendations)
+    ? fillMenu(week,proposed,registry.data,today,calendar,args.start,args.days,priority,recommendations,weights)
     : name==="simulate_copy_day"
       ? (copyPlanDay(proposed,week,args.source,args.destination),[])
       : name==="simulate_move_meal"
@@ -228,7 +233,7 @@ async function planningData(db,user,name,args) {
   const warnings=[...analysis.warnings];
   if(analysis.budget.unknownCosts || analysis.budget.missingManualPrices) warnings.push({code:"unknown_prices",text:"Część zakupów nie ma znanej ceny."});
   if(unfilled.length) warnings.push({code:"unfilled",text:"Brak pasujących przepisów dla "+unfilled.length+" pozycji."});
-  const result={...(name==="generate_menu"?{priority,recommendations}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
+  const result={...(name==="generate_menu"?{priority,recommendations,...(weights?{weights}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
     balance:analysis.ingredientBalance,shopping:analysis.shopping,budget:analysis.budget,daily:analysis.daily,inventory:analysis.inventory};
   if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid) {
     result.simulation_id=crypto.randomUUID();
@@ -275,7 +280,7 @@ async function commitSimulation(db,user,args) {
   return {week:run.week,revision:old.revision+1,simulation_id:run.id};
 }
 
-function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommendations) {
+function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommendations,weights) {
   const offset=Math.round((utcDay(start)-weekDate(week))/86400000);
   check(start>=today && offset>=0 && offset+days<=7,"Wybierz przyszłe dni w obrębie tygodnia, włącznie z dzisiejszym.");
   const candidates=[
@@ -313,10 +318,14 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
         const stockProductsUsed=new Set(result.reservations.filter(lot=>
           lot.allocations.some(row=>row.day===date && row.slot===slot)).map(lot=>stockProducts.get(lot.id))).size;
         const preferences=priority==="time"?[recipe.minutes]:priority==="stock"?[-stockProductsUsed]:[];
-        budgetOptions.push({recipe,stockProductsUsed,score:[...preferences,unknownCosts,estimatedPurchases,gaps,
+        budgetOptions.push({recipe,stockProductsUsed,unknownCosts,estimatedPurchases,score:[...preferences,unknownCosts,estimatedPurchases,gaps,
           Number(repeated.has(recipe.name)),Number(recipe.slot!==undefined && recipe.slot!==slot),recipe.minutes]});
       }
       delete slots[slot];
+      if(weights && budgetOptions.length) {
+        const scores=menuWeightScores(budgetOptions,weights);
+        budgetOptions.forEach((row,index)=>row.score.unshift(scores[index]));
+      }
       budgetOptions.sort((a,b)=>{
         for(let i=0;i<a.score.length;i++) if(a.score[i]!==b.score[i]) return a.score[i]-b.score[i];
         return a.recipe.name.localeCompare(b.recipe.name,"pl");

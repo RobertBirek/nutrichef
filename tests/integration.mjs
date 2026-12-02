@@ -551,6 +551,14 @@ test("generator menu respektuje priorytet czasu lub zapasów",async()=>{
     assert.equal(result.data.recommendations.find(row=>row.date===target && row.slot===2).stock_products,count);
   }
   assert.equal((await tool("generate_menu",args,who)).data.priority,"cost");
+  const time={cost:0,time:100,stock:0}, stock={cost:0,time:0,stock:100};
+  for(const [weights,expected] of [[time,"Szybkie danie"],[stock,"Danie z zapasu"]]) {
+    const weighted=await tool("generate_menu",{...args,priority:"weighted",weights},who);
+    assert.deepEqual(weighted.data.weights,weights);
+    assert.equal(weighted.data.plan.days[0][2].name,expected);
+  }
+  assert.equal((await tool("generate_menu",{...args,priority:"weighted",weights:{cost:0,time:0,stock:0}},who)).error.code,"VALIDATION_ERROR");
+
 });
 
 test("podgląd pokazuje przeniesienie rezerwacji i zmianę zamówienia bez zapisu",async()=>{

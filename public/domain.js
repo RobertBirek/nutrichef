@@ -448,7 +448,7 @@ export function similarReceipt(receipts,receipt) {
 }
 
 export const menuPriorities={
-  cost:"Koszt zakupów", time:"Czas przygotowania", stock:"Wykorzystanie zapasów"
+  cost:"Koszt zakupów", time:"Czas przygotowania", stock:"Wykorzystanie zapasów", weighted:"Własne wagi"
 };
 
 export function comparePlanAnalysis(before,after,registry) {
@@ -567,4 +567,22 @@ export function estimateRecipeNutrition(recipe,products,portions=recipe.servings
 export function completeRecipeNutrition(recipe,products,portions) {
   const report=estimateRecipeNutrition(recipe,products,portions);
   return report.missing.length || !report.total || Object.values(report.total).some(value=>value>200000)?null:report.total;
+}
+
+export function menuWeightScores(candidates,weights) {
+  const criteria={
+    cost:row=>row.estimatedPurchases,
+    time:row=>row.recipe.minutes,
+    stock:row=>-row.stockProductsUsed
+  };
+  const costs=Math.min(...candidates.map(row=>row.unknownCosts));
+  const bounds=Object.fromEntries(Object.entries(criteria).map(([key,get])=>{
+    const values=candidates.filter(row=>key!=="cost" || row.unknownCosts===costs).map(get);
+    return [key,[Math.min(...values),Math.max(...values)]];
+  }));
+  return candidates.map(row=>Object.entries(criteria).reduce((sum,[key,get])=>{
+    if(key==="cost" && row.unknownCosts>costs) return sum+weights.cost;
+    const [min,max]=bounds[key];
+    return sum+weights[key]*(max>min?(get(row)-min)/(max-min):0);
+  },0));
 }
