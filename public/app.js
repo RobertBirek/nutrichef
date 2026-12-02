@@ -2,7 +2,7 @@ import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
 import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
-import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, renderPage } from "./views.js";
+import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
 const view = $("view");
@@ -100,12 +100,94 @@ function navLink([key, label, icon], page, mobile = false) {
     <span class="nav-icon">${renderIcon(icon)}</span><span>${mobile && key === "plan" ? "Plan" : label}</span></a>`;
 }
 
+const recipePageSize = 6;
+let recipeQuery = "";
+let recipeVisibleLimit = recipePageSize;
+let recipeMatches = [];
+let recipeObserver = null;
+let recipeScrolled = false;
+
+function matchesRecipe(terms, recipe) {
+  return matchesSearch(terms, recipe.name,
+    recipe.ingredients.map(item => Array.isArray(item) ? item[0] : item.name).join(" "));
+}
+
+function updateRecipeBook() {
+  const terms = searchTerms(recipeQuery);
+  const own = registry.data.recipes.map(recipe => ({ recipe, source: "custom" }));
+  const builtIn = built.map(recipe => ({ recipe, source: "built" }));
+  recipeMatches = [...own, ...builtIn].filter(({ recipe }) => !terms.length || matchesRecipe(terms, recipe));
+  const empty = $("recipe-empty");
+  empty.hidden = recipeMatches.length > 0;
+  empty.textContent = terms.length ? "Brak przepisów pasujących do wyszukiwania." : "Brak przepisów.";
+  $("recipe-results").replaceChildren();
+  appendRecipeRows(0);
+}
+
+function appendRecipeRows(start) {
+  const list = $("recipe-results");
+  const more = $("recipe-more");
+  const end = Math.min(recipeVisibleLimit, recipeMatches.length);
+  const rows = recipeMatches.slice(start, end).map(({ recipe, source }) => recipeBookRow(recipe, source));
+  list.insertAdjacentHTML("beforeend", rows.join(""));
+  more.hidden = end === recipeMatches.length;
+  $("recipe-count").textContent = end ? `Wyświetlono ${end} z ${recipeMatches.length}` : "";
+  recipeObserver?.disconnect();
+  if (!more.hidden && recipeScrolled) recipeObserver?.observe(more);
+}
+
+function loadMoreRecipes(manual = false) {
+  const list = $("recipe-results");
+  const start = list?.childElementCount ?? 0;
+  if (!list || start >= recipeMatches.length) return;
+  recipeVisibleLimit = start + recipePageSize;
+  appendRecipeRows(start);
+  if (manual) list.children[start]?.querySelector("button")?.focus({ preventScroll: true });
+}
+
+function mountRecipeBook() {
+  const query = $("recipe-query");
+  query.value = recipeQuery;
+  query.addEventListener("input", () => {
+    recipeQuery = query.value;
+    recipeVisibleLimit = recipePageSize;
+    recipeScrolled = false;
+    updateRecipeBook();
+  });
+  if ("IntersectionObserver" in window) {
+    recipeObserver = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) loadMoreRecipes();
+    }, { rootMargin: "0px 0px 80px 0px" });
+  }
+}
+
+window.addEventListener("scroll", () => {
+  const more = $("recipe-more");
+  if (!recipeScrolled && window.scrollY > 0 && more && !more.hidden) {
+    recipeScrolled = true;
+    recipeObserver?.observe(more);
+  }
+}, { passive: true });
+
 function render() {
   const page = currentPage();
   $("side-nav").innerHTML = nav.map(item => navLink(item, page)).join("");
   $("bottom-nav").innerHTML = nav.slice(0, 4).map(item => navLink(item, page, true)).join("") +
     `<button type="button" data-action="more" class="${nav.slice(4).some(([key]) => key === page) ? "selected" : ""}">
       <span class="nav-icon">${renderIcon("ellipsis")}</span><span>Więcej</span></button>`;
+  if (page === "przepisy" && active()) {
+    if (!$("recipe-query")) {
+      view.innerHTML = renderPage(page);
+      mountRecipeBook();
+    }
+    updateRecipeBook();
+    return;
+  }
+  recipeObserver?.disconnect();
+  recipeObserver = null;
+  recipeMatches = [];
+  recipeScrolled = false;
+  recipeVisibleLimit = recipePageSize;
   view.innerHTML = active() ? renderPage(page, context()) : '<p class="card">Pobieram dane planera…</p>';
 }
 
@@ -1023,6 +1105,7 @@ document.addEventListener("click", event => {
   if (!target || saving) return;
   const data = target.dataset;
   const selected = data.action;
+  if (selected==="recipe-more") { loadMoreRecipes(true); return; }
   if (selected==="cook-from-stock") { showStockSuggestions(); return; }
   if (selected==="plan-stock-recipe" || selected==="plans-changed") { openQuickPlan(data); return; }
   if (selected==="tomorrow-workflow") { void showTomorrowWorkflow().catch(error=>showDialog("Plan gotowania na jutro","<p>"+h(error.message)+"</p>")); return; }
@@ -1847,8 +1930,7 @@ function renderGlobalResults(value) {
   const query=value.trim();
   if(query.length<2) {count.textContent="Wpisz co najmniej 2 znaki.";return;}
   const terms=searchTerms(query),data=registry.data;
-  const recipeRows=(items,source)=>items.filter(recipe=>matchesSearch(terms,recipe.name,
-    recipe.ingredients.map(item=>Array.isArray(item)?item[0]:item.name).join(" ")))
+  const recipeRows=(items,source)=>items.filter(recipe=>matchesRecipe(terms,recipe))
     .map(recipe=>action(recipe.name,"recipe",{id:recipe.id,source}));
   const products=new Map(data.products.map(item=>[item.id,item]));
   const results=[

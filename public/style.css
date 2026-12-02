@@ -191,6 +191,15 @@ details ol,details ul {padding-inline-start:1.6rem}
   overflow-wrap: anywhere;
 }
 
+.recipe-book > label { display: block; margin-bottom: 6px }
+.recipe-book > input { width: min(100%, 30rem) }
+.recipe-book #recipe-count { min-height: 1.5em }
+#recipe-more { margin-top: 16px; text-align: center }
+@media (min-width: 1000px) {
+  .recipe-book .list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px }
+  .recipe-book .list-row:nth-child(2) { border-top: 0 }
+}
+
 .recipe-art {
   display: block;
   width: 100%;

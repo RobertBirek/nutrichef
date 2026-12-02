@@ -300,27 +300,34 @@ export function recipeArt(recipe, source) {
     return `<img class="recipe-art recipe-art-photo" src="${h(recipe.photo)}" alt="" decoding="async" loading="lazy">`;
   }
   if (source === "custom" && casedName(recipe.name) === "chlebki twarogowo-owsiane bez mąki") {
-    return '<img class="recipe-art recipe-art-photo" src="/chlebki-twarogowe.webp" width="720" height="480" alt="" decoding="async">';
+    return '<img class="recipe-art recipe-art-photo" src="/chlebki-twarogowe.webp" width="720" height="480" alt="" decoding="async" loading="lazy">';
   }
   const position = (source === "built" && recipeArtPositions.get(recipe.id)) || "100% 100%";
   return `<span class="recipe-art" style="--recipe-position:${position}" aria-hidden="true"></span>`;
 }
 
-function illustratedRecipe(recipe, source, subtitle) {
+export function recipeBookRow(recipe, source) {
+  const subtitle = source === "custom"
+    ? [recipe.servings + " porcji", recipe.minutes + " min", recipe.portable ? "Na wynos" : "",
+      recipe.rating ? "Ocena " + recipe.rating + "/5" : ""].filter(Boolean).join(" · ")
+    : recipe.minutes + " min · Wbudowany";
   return `<li class="list-row illustrated-recipe">
     ${recipeArt(recipe, source)}<div><strong>${h(recipe.name)}</strong><small>${h(subtitle)}</small></div>
     <div class="actions">${action("Otwórz", "recipe", { id: recipe.id, source })}
     ${source === "custom" ? edit("recipes", recipe.id) : ""}</div></li>`;
 }
 
-function recipes(ctx) {
+function recipes() {
   return head("Książka kucharska", action("Dodaj przepis", "edit", { collection: "recipes" }, "")) +
-    `<div class="grid two">` +
-    card("Moje przepisy", list(ctx.registry.recipes.map(recipe => illustratedRecipe(recipe, "custom",
-      [recipe.servings + " porcji", recipe.minutes + " min", recipe.portable ? "Na wynos" : "", recipe.rating ? "Ocena " + recipe.rating + "/5" : ""].filter(Boolean).join(" · "))),
-      "Brak własnych przepisów.")) +
-    card("Przepisy wbudowane", list(ctx.built.map(recipe => illustratedRecipe(recipe, "built", recipe.minutes + " min · 1 porcja")),
-      "Brak przepisów.")) + "</div>";
+    `<section class="card recipe-book">
+      <label for="recipe-query">Szukaj przepisów</label>
+      <input type="search" id="recipe-query" placeholder="Nazwa lub składnik" maxlength="80"
+        autocomplete="off" aria-controls="recipe-results">
+      <p class="muted" id="recipe-count" role="status"></p>
+      <p class="empty" id="recipe-empty" hidden></p>
+      <ul class="list" id="recipe-results"></ul>
+      <div id="recipe-more" hidden>${action("Pokaż więcej", "recipe-more")}</div>
+    </section>`;
 }
 
 function prep(ctx) {
