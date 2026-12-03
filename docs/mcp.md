@@ -349,3 +349,54 @@ zachowując kontrolę rewizji, izolację i atomowość.
   ilość i jednostkę używaną w bilansie, a dodatkowo `piece_count` oraz
   `weight_estimated`. Zapisana masa jest migawką dla posiłku. Gramatura z
   paragonu obejmuje produkt w formie zakupu i nie jest masą części jadalnej.
+
+## NC-004A · Nawodnienie (2.42.0)
+
+Lista zawiera 56 narzędzi, w tym 46 dotychczasowych. `get_capabilities` zwraca
+`hydration: true`, a `get_schema_info.hydration` udostępnia schematy napoju,
+wpisu i ustawień w wersji 1. Główna wersja formatu kopii pozostaje 5.
+
+| Narzędzie | Argumenty operacji | Odpowiedź |
+|---|---|---|
+| `list_beverages` | Brak | `revision`, katalog z domyślną objętością, kolejnością i ulubionymi |
+| `write_beverage` | Opcjonalne `id`, `beverage`, rewizja i klucz | Zapisana definicja, rewizja i ID zdarzenia |
+| `record_beverage_intake` | 1–20 `entries`, rewizja i klucz | Wpisy z identyfikatorami, obliczeniami, migawkami i datami |
+| `get_beverage_intake` | `start`, `end`, `category`, `status`, `limit`, `offset` (opcjonalne) | 0–100 rekordów, `next_offset`, `revision` |
+| `update_beverage_intake` | `id`, `changes`, opcjonalne `replace`, rewizja i klucz | Wpis z korektą; `planned` → `drunk` zachowuje ID |
+| `delete_beverage_intake` | `id`, rewizja i klucz | Rewizja i ID zdarzenia do cofnięcia |
+| `undo_hydration_change` | `event_id`, rewizja i klucz | Odwrócone zmiany, o ile wpisy i partie nie były później edytowane |
+| `get_hydration_report` | Opcjonalne `start` i `end`, maks. 366 dni | Dni, objętości, kategorie, pokrycie danych, cele i średnia z dni z danymi |
+| `get_hydration_settings` | Brak | Datowane ustawienia i rewizja |
+| `update_hydration_settings` | `settings`, rewizja i klucz | Wersja celu od określonej daty, rewizja i ID zdarzenia |
+
+Pola zapisu to `expected_revision` z odczytu i `idempotency_key` tworzony raz
+dla danej operacji. Po dwuznacznym wyniku sieci ponów identyczne żądanie z tym
+samym kluczem. Wpisy przyjmują `at` ze strefą UTC lub przesunięciem,
+`volume_ml` jako całkowite ml i `status` `planned`, `drunk` lub `zero`.
+`zero` potwierdza dzień bez napojów. Daty raportu są w strefie Europe/Warsaw.
+
+Przykład zapisu dwóch kaw i wody, 900 ml łącznie. Jeżeli rodzaj kawy jest nieznany,
+użyj nazwy „Kawa” bez podawania kofeiny lub domniemanych dodatków.
+
+```json
+{"expected_revision":0,"idempotency_key":"napoje-20261203-01","entries":[
+  {"name":"Kawa","category":"coffee","volume_ml":200,"at":"2026-12-03T08:00:00+01:00","status":"drunk"},
+  {"name":"Kawa","category":"coffee","volume_ml":200,"at":"2026-12-03T10:00:00+01:00","status":"drunk"},
+  {"beverage_id":"still","volume_ml":500,"at":"2026-12-03T11:00:00+01:00","status":"drunk"}
+]}
+```
+
+Zwracany zapis zawiera `revision`, `event_id`, `records` i `replayed`.
+`caffeine: null` oznacza brak danych, a `mg: 0` z jakością `known` oznacza
+potwierdzone zero. Dodatki w ml mieszczą się w podanej objętości. Jawne
+`meal.nutrition_in_meal` pomija powtórne dodanie wartości odżywczych do sumy,
+jeśli powiązany zapis spożycia odpowiada migawce posiłku. `stock: true` wymaga
+osobnego potwierdzenia, stosuje FEFO i chroni rezerwacje. `shopping: true`
+pokazuje zapotrzebowanie produktu w raporcie planowanych napojów. Nie wpisuje
+automatycznie wydatku ani pozycji na listę zakupów.
+
+Historię przechowują trzy addytywne tabele D1. Kopia zawiera wpisy, migawki
+i historię wyłącznie przy zaznaczeniu uwzględnienia danych monitoringu.
+Przy odtwarzaniu należy przekazać `hydration_revision` z podglądu. Import
+odrzuca różny dziennik na zajętym koncie. Samo odtworzenie nie realizuje rozchodu.
+Systemowe powiadomienia zależą od zgody przeglądarki i od otwartej aplikacji.

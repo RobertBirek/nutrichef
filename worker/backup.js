@@ -9,7 +9,8 @@ async function exportBackup(db, user, includeHealth) {
   const data = saved ? JSON.parse(saved.state) : blankRegistry();
   if (!includeHealth) delete data.logs;
   return {
-    format:"nutrichef-backup", schema_version:5, exported_at:new Date().toISOString(), includes_health:includeHealth,
+    format:"nutrichef-backup", schema_version:5,
+    ...(includeHealth ? {hydration:await exportHydration(db,user)} : {}), exported_at:new Date().toISOString(), includes_health:includeHealth,
     weeks:weeks.results.map(row=>({...row,state:JSON.parse(row.state)})),
     registry:{revision:saved?.revision || 0,data},
     recipe_versions:versions.results.map(({state,...row})=>({...row,recipe:JSON.parse(state)})),
@@ -165,11 +166,13 @@ async function restoreBackup(db,user,body) {
   }
   if(newVersions.length) additions.recipe_versions=newVersions.length;
   const revision=weekRows.results.reduce((sum,row)=>sum+row.revision,0);
-  const preview={conflicts:conflicts.slice(0,100),additions,weeks:newWeeks.map(row=>row.week),profile:!same(snapshot.profile,current.data.profile),
+  const hydration=body.include_health===true ? await hydrationRestore(db,user,backup.hydration,body.apply===true,body.hydration_revision,conflicts,additions) : null;
+  const preview={...(hydration?{hydration_revision:hydration.revision}:{}),conflicts:conflicts.slice(0,100),additions,weeks:newWeeks.map(row=>row.week),profile:!same(snapshot.profile,current.data.profile),
     registry_revision:current.revision,calendar_revision:revision};
   if(body.apply!==true) return preview;
   check(!conflicts.length,"Kopia zawiera konflikty. Odtwarzanie zostało przerwane.");
   const guards=[
+    ...(hydration?.operations ?? []),
     db.prepare("SELECT CASE WHEN COALESCE((SELECT sum(revision) FROM nutrichef_weeks WHERE user_id=?),0)=? THEN 1 ELSE json('stale revision') END").bind(user,revision),
     ...newVersions.map(row=>db.prepare("INSERT INTO nutrichef_recipe_versions(user_id,recipe_id,revision,state,archived_at) VALUES(?,?,?,?,?)")
       .bind(user,row.recipe_id,row.revision,JSON.stringify(row.recipe),row.archived_at)),

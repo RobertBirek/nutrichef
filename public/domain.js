@@ -394,7 +394,7 @@ export const dashboardWidgets = {
   budget:"Budżet tygodnia",
   nutrition:"Wartości odżywcze",
   restock:"Produkty poniżej MIN",
-  reserved:"Rezerwacje składników"
+  reserved:"Rezerwacje składników", hydration:"Nawodnienie"
 };
 
 export function dashboardLayout(profile) {
@@ -642,7 +642,7 @@ export function remainingTimerSeconds(end, now=Date.now()) {
 
 export const noticeKinds = {
   deadlines:"Terminy zapasów", shopping:"Zakupy", prep:"Meal prep",
-  budget:"Budżet", restock:"Zapasy poniżej MIN", plan:"Konflikty planu"
+  budget:"Budżet", restock:"Zapasy poniżej MIN", plan:"Konflikty planu", hydration:"Nawodnienie"
 };
 
 export function plannerNotices(analysis,registry,today) {

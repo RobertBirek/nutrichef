@@ -10,6 +10,7 @@ export function testDatabase(beforeUpgrade = () => {}, sqlite = new DatabaseSync
   sqlite.exec(readFileSync(new URL("../drizzle/0002_nutrichef_history.sql", import.meta.url), "utf8"));
   sqlite.exec(readFileSync(new URL("../drizzle/0003_nutrichef_plan_runs.sql", import.meta.url), "utf8"));
   sqlite.exec(readFileSync(new URL("../drizzle/0004_nutrichef_recipe_versions.sql", import.meta.url), "utf8"));
+  sqlite.exec(readFileSync(new URL("../drizzle/0005_nutrichef_hydration.sql", import.meta.url), "utf8"));
   return { DB: { async batch(statements) {
     sqlite.exec("BEGIN");
     try { const results = statements.map(s => s.execute()); sqlite.exec("COMMIT"); return results; }

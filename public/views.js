@@ -5,7 +5,7 @@ export const nav = [
   ["pulpit", "Pulpit", "layout-dashboard"], ["plan", "Jadłospis", "calendar-days"], ["zakupy", "Zakupy", "shopping-basket"],
   ["zapasy", "Zapasy", "warehouse"], ["przepisy", "Przepisy", "book-open"], ["prep", "Meal prep", "timer"],
   ["paragony", "Paragony", "receipt-text"], ["budzet", "Budżet", "wallet"], ["monitoring", "Monitoring", "activity"],
-  ["profil", "Profil", "circle-user-round"]
+  ["nawodnienie", "Nawodnienie", "droplet"], ["profil", "Profil", "circle-user-round"]
 ];
 export const slots = ["Śniadanie", "II śniadanie", "Obiad", "Podwieczorek", "Kolacja"];
 const slotObjects = ["śniadanie", "II śniadanie", "obiad", "podwieczorek", "kolację"];
@@ -194,6 +194,7 @@ function dashboard(ctx) {
       validationNutrition(validation.days.find(row=>row.date===day.day)),link("Jadłospis","plan")),
     restock:()=>card("Produkty poniżej MIN",list(a.inventory.filter(item=>item.status==="low").map(item=>
       row(item.name,qty(item.onHand)+" / "+qty(item.min)+" "+item.unit)),"Brak produktów poniżej MIN."),link("Zapasy","zapasy")),
+    hydration:()=>card("Nawodnienie",'<div id="hydration-widget">Pobieram bilans…</div>',link("Dziennik","nawodnienie")),
     reserved:()=>card("Rezerwacje składników",list(a.deadlines.filter(lot=>lot.plannedUsed>0).map(lot=>
       row(lot.name,qty(lot.plannedUsed)+" "+lot.unit+" · "+lot.useDates.map(dayLabel).join(", "))),"Brak rezerwacji w tym tygodniu."),link("Zapasy","zapasy"))
   };
@@ -499,7 +500,7 @@ function profile(ctx) {
 }
 
 const views = { pulpit: dashboard, plan: calendar, zakupy: shopping, zapasy: stock, przepisy: recipes, prep, paragony: receipts,
-  budzet: budget, monitoring, profil: profile };
+  budzet: budget, monitoring, nawodnienie:()=>head("Nawodnienie")+'<div id="hydration-screen" aria-live="polite">Pobieram dziennik…</div>', profil: profile };
 
 export function renderPage(page, ctx) {
   return (views[page] || dashboard)(ctx);

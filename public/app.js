@@ -4,6 +4,8 @@ import { recipes as built } from "./recipes.js";
 import { gramsPerPiece, weighMealIngredients, mealIngredientLabel, lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, packageLabel, plannedPurchase, scannedCatalogPackage, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, mealIngredientsAfterPrep, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage, validationPanel } from "./views.js";
 
+import { mountHydration } from "./hydration.js";
+
 const $ = id => document.getElementById(id);
 const view = $("view");
 const modal = $("modal");
@@ -75,6 +77,23 @@ async function request(path, method = "GET", data = null) {
   return result;
 }
 
+const hydration=mountHydration({request,showDialog,modal,dialogError,setStatus,registry:()=>registry?.data});
+function hydrateView() {
+  const page=currentPage();
+  if (page==="nawodnienie") void hydration.loadDashboard().then(()=>hydration.refreshHistory())
+    .catch(error=>{ const node=$("hydration-screen"); if(node) node.textContent=error.message; });
+  if (page==="pulpit") {
+    hydration.updateWidget();
+    if (!hydration.dashboard()) void hydration.loadDashboard().catch(error=>{
+      const node=$("hydration-widget"); if(node) node.textContent=error.message;
+    });
+  }
+}
+setInterval(()=>{
+  if(!document.hidden && registry && !registry.data.profile.noticeMuted?.includes("hydration"))
+    void hydration.loadDashboard().catch(()=>{});
+},30000);
+
 function readWeek(week) { return request("/api/weeks/" + week); }
 
 function active() {
@@ -89,6 +108,8 @@ let reservationCalendar=[];
 function context() {
   const analysis=analyzeAcrossWeeks(settings.week,active().state,registry.data,built,today,reservationCalendar);
   const notices=plannerNotices(analysis,registry.data,today);
+  if (!registry.data.profile.noticeMuted?.includes("hydration")) for(const reminder of hydration.dashboard()?.reminders ?? [])
+    notices.push({id:reminder.id,kind:"hydration",title:reminder.message,detail:"Dziennik napojów",route:"nawodnienie"});
   const visibleNotices=notices.filter(item=>!noticeStates[item.id]?.until || noticeStates[item.id].until<=Date.now());
   return {...settings,today,plan:active().state,registry:registry.data,built,analysis,
     notices:visibleNotices,unreadNotices:visibleNotices.filter(item=>!noticeStates[item.id]?.read).length};
@@ -189,6 +210,7 @@ function render() {
   recipeScrolled = false;
   recipeVisibleLimit = recipePageSize;
   view.innerHTML = active() ? renderPage(page, context()) : '<p class="card">Pobieram dane planera…</p>';
+  if(active()) hydrateView();
 }
 
 async function load(silent = false) {
@@ -883,7 +905,7 @@ document.addEventListener("submit", event => {
         (preview.profile?"<p>Odtworzę ustawienia profilu.</p>":"")+
         preview.conflicts.map(c=>"<p>Konflikt · "+h(c)+"</p>").join("");
       if(preview.conflicts.length) { showDialog("Kopia zawiera konflikty",body); return "Sprawdzono kopię."; }
-      pendingRestore={...payload,apply:true,registry_revision:preview.registry_revision,calendar_revision:preview.calendar_revision};
+      pendingRestore={...payload,apply:true,registry_revision:preview.registry_revision,calendar_revision:preview.calendar_revision,hydration_revision:preview.hydration_revision};
       form("Odtwórz kopię","restore-apply",body,{submit:"Odtwórz brakujące dane"});
       return "Sprawdzono kopię.";
     }

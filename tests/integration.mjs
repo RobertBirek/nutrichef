@@ -43,7 +43,8 @@ test("migracja zachowuje dotychczasowe dane i cztery narzędzia MCP", async () =
   const result = await rpc("tools/list");
   assert.deepEqual(result.tools.slice(0, 4).map(entry => entry.name),
     ["get_week", "list_recipes", "update_meals", "update_shopping"]);
-  assert.equal(result.tools.length, 46);
+  assert.equal(result.tools.slice(0,46).length, 46);
+  assert.equal(result.tools.length, 56);
   assert.deepEqual((await rpc("server/discover")).supportedVersions, ["2026-07-28"]);
   assert.equal((await tool("get_week", { week })).revision, 4);
   assert.ok((await tool("list_recipes", {})).recipes.length > 0);
@@ -2058,4 +2059,218 @@ test("zakupy na wagę uczą wagi sztuki, zachowują koszt i zapisują stabilny p
     {name:"Banan",quantity:200,unit:"g",piece_count:1,weight_estimated:true}]);
   const invalid=await save("receipts",{...receipt,shop:"Inny sklep",lines:[{...line,unit:"ml",productId:null,purchase:undefined}]},4);
   assert.equal(invalid.isError,true);
+});
+
+const hydrationPast="2026-10-25", hydrationAt=hydrationPast+"T10:00:00+01:00";
+function hydrationFixture(who) {
+  const call=(name,args={})=>tool(name,args,who);
+  const input=(beverage_id,volume_ml,fields={})=>({beverage_id,volume_ml,at:hydrationAt,status:"drunk",...fields});
+  const mutate=(name,expected_revision,idempotency_key,args)=>call(name,{expected_revision,idempotency_key,...args});
+  return {call,input,mutate,record:(revision,key,entries)=>mutate("record_beverage_intake",revision,key,{entries}),
+    report:(start=hydrationPast,end=start)=>call("get_hydration_report",{start,end})};
+}
+
+test("NC-004A dziennik: objętość, grupa, ponowienie, korekta, cofnięcie, plan, zakresy, strefa",async()=>{
+  const f=hydrationFixture("hydration_core");
+  const water=await f.record(0,"water",[f.input("still",250)]);
+  assert.equal(water.revision,1,JSON.stringify(water));
+  assert.equal((await f.report()).total_ml,250);
+  const group=[f.input("coffee",200,{at:hydrationPast+"T02:30:00+02:00"}),
+    f.input("coffee",200,{at:hydrationPast+"T02:30:00+01:00"}),f.input("still",500)];
+  const saved=await f.record(1,"group",group);
+  assert.equal(saved.records.reduce((sum,row)=>sum+row.volume_ml,0),900);
+  assert.equal(saved.records[0].day,saved.records[1].day);
+  assert.notEqual(saved.records[0].at,saved.records[1].at);
+  const repeat=await f.record(1,"group",group);
+  assert.equal(repeat.replayed,true);
+  assert.deepEqual(repeat.records,saved.records);
+  assert.equal((await f.record(1,"group",[f.input("coffee",300)])).isError,true);
+  let report=await f.report();
+  assert.equal(report.total_ml,1150);
+  assert.equal(report.days[0].other_ml,400);
+  assert.equal(report.days[0].target_ml,null);
+  assert.equal(report.days[0].progress,null);
+  assert.equal(report.days[0].caffeine.unknown_count,2);
+  assert.equal(report.days[0].nutrition.kcal.combined_complete,false);
+  const updated=await f.mutate("update_beverage_intake",2,"edit",{id:water.records[0].id,changes:{volume_ml:300}});
+  assert.equal(updated.records[0].volume_ml,300);
+  assert.equal((await f.report()).total_ml,1200);
+  await f.mutate("delete_beverage_intake",3,"delete",{id:water.records[0].id});
+  assert.equal((await f.report()).total_ml,900);
+  await f.mutate("undo_hydration_change",4,"undo",{event_id:"delete"});
+  assert.equal((await f.report()).total_ml,1200);
+  for (const volume of [0,-5,1.2,Infinity]) assert.equal((await f.record(5,"invalid",[f.input("still",volume)])).isError,true);
+  const planned=await f.record(5,"plan",[f.input("still",200,{status:"planned"})]);
+  report=await f.report();
+  assert.equal(report.total_ml,1200);
+  assert.equal(report.days[0].planned_ml,200);
+  const confirmed=await f.mutate("update_beverage_intake",6,"confirm",{id:planned.records[0].id,changes:{status:"drunk"}});
+  assert.equal(confirmed.records[0].id,planned.records[0].id);
+  assert.equal((await f.report()).total_ml,1400);
+  assert.equal((await f.report()).days[0].planned_ml,0);
+  const zero=await f.record(7,"zero",[{at:"2026-10-26T14:00:00Z",status:"zero"}]);
+  assert.equal(zero.revision,8);
+  const daily=await f.report(), weekly=await f.report("2026-10-23","2026-10-29"), monthly=await f.report("2026-10-01","2026-10-31");
+  assert.deepEqual([daily.total_ml,weekly.total_ml,monthly.total_ml],[1400,1400,1400]);
+  assert.equal(weekly.days.find(row=>row.date==="2026-10-26").confirmed_zero,true);
+  assert.equal(weekly.days.find(row=>row.date==="2026-10-27").recorded,false);
+  assert.deepEqual([weekly.recorded_days,weekly.missing_days,weekly.average_ml],[2,5,700]);
+  const page=await f.call("get_beverage_intake",{start:hydrationPast,limit:2,status:"drunk",category:"coffee"});
+  assert.equal(page.entries.length,2);
+  if(process.env.NC42_EXAMPLES) console.log("NC42_EXAMPLE "+JSON.stringify({batch:saved,report:daily}));
+});
+
+test("NC-004A snapshot katalogu, dodatki, kofeina szacunkowa i koszt magazynowy FEFO",async()=>{
+  const who="hydration_stock",f=hydrationFixture(who);
+  const save=(collection, record, expected_revision)=>f.call("write_registry",
+    {collection,record,expected_revision,operation:"upsert"});
+  const milk=await save("products",{name:"Mleko",unit:"ml",kind:"durable",nutrition:{kcal:60,protein:3,
+    fat:3,carbs:4,fiber:0}},0);
+  assert.equal(milk.revision,1,JSON.stringify(milk));
+  const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Warsaw",dateStyle:"short"}).format(new Date());
+  const lot=(quantity,expiresOn)=>({productId:milk.record.id,location:"fridge",quantity,availableOn:today,expiresOn});
+  const first=await save("stocks",lot(20,isoAdd(today,2)),1);
+  const second=await save("stocks",lot(70,isoAdd(today,5)),2);
+  const receipt=await save("receipts",{date:today,shop:"Test",lines:[{name:"Mleko",unit:"ml",quantity:90,total:4}],alreadyCounted:false},3);
+  assert.equal(receipt.revision,4);
+  const recipe=await f.mutate("write_beverage",0,"define",{beverage:{name:"Kawa testowa",category:"coffee",default_ml:200,
+    nutrition_per_100_ml:{kcal:0,protein:0,fat:0,carbs:0,fiber:0},alcohol_status:"none"}});
+  const coffee=recipe.records[0].id;
+  const drink=f.input(coffee,200,{at:new Date().toISOString(),additions:[{product_id:milk.record.id,quantity:30,unit:"ml"}],
+    caffeine:{mg:67,quality:"estimated",source:"dane testowe"}});
+  const saved=await f.record(1,"coffee",[drink]);
+  assert.deepEqual([saved.records[0].volume_ml,saved.records[0].base_ml,saved.records[0].nutrition.kcal],[200,170,18]);
+  let stocks=(await f.call("get_registry",{collection:"stocks"})).records;
+  assert.equal(stocks.reduce((sum,row)=>sum+row.quantity,0),90);
+  assert.equal((await f.report(today)).days[0].caffeine.estimated_mg,67);
+  const redefined=await f.mutate("write_beverage",2,"rename",{id:coffee,beverage:{name:"Inna kawa",category:"coffee",default_ml:250}});
+  assert.equal(redefined.revision,3);
+  assert.equal((await f.report(today)).days[0].last_entry.name,"Kawa testowa");
+  const stock=await f.record(3,"settle",[{...drink,stock:true}]);
+  assert.equal(stock.revision,4,JSON.stringify(stock));
+  stocks=(await f.call("get_registry",{collection:"stocks"})).records;
+  assert.equal(stocks.find(row=>row.id===first.record.id),undefined);
+  assert.equal(stocks.find(row=>row.id===second.record.id).quantity,60);
+  const {week:current}=await f.call("get_week");
+  assert.equal((await f.call("get_overview",{week:current,view:"budget"})).budget.actual,4);
+  const undone=await f.mutate("undo_hydration_change",4,"undo-stock",{event_id:"settle"});
+  assert.equal(undone.revision,5);
+  assert.equal((await f.call("get_registry",{collection:"stocks"})).records.reduce((sum,row)=>sum+row.quantity,0),90);
+});
+
+test("NC-004A cele datowane, aktywność, prywatność kopii, izolacja, rewizja i awaria transakcji",async()=>{
+  const who="hydration_goals",f=hydrationFixture(who), outsider=hydrationFixture("hydration_other");
+  const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Warsaw",dateStyle:"short"}).format(new Date());
+  const tomorrow=isoAdd(today,1);
+  const goal=await f.mutate("update_hydration_settings",0,"goal",{settings:{effective_on:today,
+    target_ml:250,max_ml:250,source:"clinician",reminders_enabled:true,interval_minutes:15}});
+  assert.equal(goal.revision,1);
+  const scheduled=await f.mutate("update_hydration_settings",1,"tomorrow",{settings:{effective_on:tomorrow,
+    target_ml:500,source:"user",reminders_enabled:false}});
+  assert.equal(scheduled.revision,2);
+  const activity=await f.call("write_registry",{collection:"logs",operation:"upsert",expected_revision:0,
+    record:{date:today,activity:"Spacer",minutes:30}});
+  assert.equal(activity.revision,1,JSON.stringify(activity));
+  const drink={...f.input("still",250,{activity_id:activity.record.id,activity_phase:"after"}),at:new Date().toISOString()};
+  const entry=await f.record(2,"after_walk",[drink]);
+  assert.equal(entry.revision,3,JSON.stringify(entry));
+  const period=await f.report(today,tomorrow);
+  assert.deepEqual(period.days.map(row=>row.target_ml),[250,500]);
+  assert.deepEqual(period.days[0].reminders,[]);
+  assert.equal(period.days[0].messages[0].code,"fluid_ceiling_reached");
+  assert.equal(period.days[1].progress,null);
+  assert.equal((await outsider.report(today)).total_ml,0);
+  assert.equal((await outsider.mutate("delete_beverage_intake",0,"other",{id:entry.records[0].id})).isError,true);
+  assert.equal((await f.record(2,"stale",[drink])).isError,true);
+  fixtureDatabase.exec("CREATE TRIGGER hydration_failure BEFORE INSERT ON nutrichef_hydration_events "+
+    "WHEN NEW.id='force_rollback' BEGIN SELECT RAISE(ABORT,'Test rollback'); END");
+  try { assert.equal((await f.record(3,"force_rollback",[drink,drink])).isError,true); }
+  finally { fixtureDatabase.exec("DROP TRIGGER hydration_failure"); }
+  assert.equal((await f.report(today)).total_ml,250);
+  const redacted=await request("/api/backup","POST",{include_health:false},who);
+  assert.equal(redacted.data.hydration,undefined);
+  const backup=(await request("/api/backup","POST",{include_health:true},who)).data;
+  assert.equal(backup.hydration.events.length,3);
+  const target="hydration_restored", payload={backup,include_health:true};
+  const preview=await request("/api/backup/restore","POST",payload,target);
+  assert.deepEqual(preview.data.conflicts,[]);
+  const applied=await request("/api/backup/restore","POST",{...payload,apply:true,
+    hydration_revision:preview.data.hydration_revision,registry_revision:preview.data.registry_revision,
+    calendar_revision:preview.data.calendar_revision},target);
+  assert.equal(applied.status,200,JSON.stringify(applied));
+  const restored=(await request("/api/backup","POST",{include_health:true},target)).data;
+  assert.deepEqual(restored.hydration,backup.hydration);
+});
+
+test("NC-004A nie dubluje spożycia powiązanego posiłku i korzysta z raportu w HTTP oraz MCP",async()=>{
+  const who="hydration_link",f=hydrationFixture(who), date="2026-10-26";
+  const meal={name:"Śniadanie z mlekiem",ingredients:[["Mleko",200,"ml"]],
+    meta:{portions:1,minutes:5,nutrition:{kcal:120,protein:6,fat:6,carbs:8,fiber:0}}};
+  assert.equal((await request("/api/weeks/"+date,"PUT",{revision:0,state:{budget:400,items:[],
+    days:{0:{0:meal}}}},who)).status,200);
+  const eaten=await f.call("record_meal_consumption",{week:date,week_revision:1,expected_revision:0,
+    date,slot:0,portions:1});
+  assert.equal(eaten.data?.revision,1,JSON.stringify(eaten));
+  const b=await f.mutate("write_beverage",0,"milk",{beverage:{name:"Mleko",category:"dairy",default_ml:200,
+    nutrition_per_100_ml:{kcal:60,protein:3,fat:3,carbs:4,fiber:0}}});
+  const linked=await f.record(1,"linked",[f.input(b.records[0].id,200,{at:date+"T09:30:00Z",
+    meal:{day:date,slot:0,nutrition_in_meal:true}})]);
+  assert.equal(linked.revision,2,JSON.stringify(linked));
+  const report=await f.report(date);
+  assert.equal(report.total_ml,200);
+  assert.deepEqual(report.days[0].nutrition.kcal,{beverages:120,known:1,planned_meals:120,
+    planned_meals_known:1,actual_meals:120,combined_subtotal:120,combined_complete:true});
+  const http=await request("/api/hydration","POST",{tool:"get_hydration_report",args:{start:date,end:date}},who);
+  assert.deepEqual(http.data,report);
+});
+
+test("NC-004A przypomnienia respektują limit, ciszę, pauzę i brak danych nie blokuje planu", async t=>{
+  const who="hydration_reminders", f=hydrationFixture(who);
+  const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Warsaw",dateStyle:"short"}).format(new Date());
+  const noon=today+"T12:00:00+01:00";
+  t.mock.method(Date,"now",()=>Date.parse(noon));
+  const setting={effective_on:today,source:"clinician",target_ml:250,max_ml:250,reminders_enabled:true,
+    active_from:"00:00",active_until:"23:59",reminder_times:[new Intl.DateTimeFormat("sv-SE",{
+      timeZone:"Europe/Warsaw",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(new Date(noon))]};
+  const set=(revision,fields)=>f.mutate("update_hydration_settings",revision,"s"+revision,{settings:{...setting,...fields}});
+  assert.equal((await set(0,{})).revision,1);
+  assert.equal((await f.report(today)).days[0].reminders.length,1);
+  assert.equal((await set(1,{quiet_from:"00:00",quiet_until:"23:59"})).revision,2);
+  assert.deepEqual((await f.report(today)).days[0].reminders,[]);
+  assert.equal((await set(2,{paused_until:today+"T23:59:00Z"})).revision,3);
+  assert.deepEqual((await f.report(today)).days[0].reminders,[]);
+  assert.equal((await set(3,{reminders_enabled:false})).revision,4);
+  assert.deepEqual((await f.report(today)).days[0].reminders,[]);
+  assert.equal((await set(4,{})).revision,5);
+  assert.equal((await f.record(5,"finish",[f.input("still",250,{at:noon})])).revision,6);
+  assert.deepEqual((await f.report(today)).days[0].reminders,[]);
+
+  const unrelated=hydrationFixture("hydration_no_data");
+  const {week:current}=await unrelated.call("get_week");
+  const date=isoAdd(current,7);
+  const proposal=await unrelated.call("simulate_plan",{week:date,week_revision:0,expected_revision:0,
+    changes:[{date,meal:"obiad",name:"Danie"}]});
+  assert.equal(proposal.data.validation.ready_to_commit,true);
+  assert.equal((await unrelated.call("commit_plan",{simulation_id:proposal.data.simulation_id,idempotency_key:"no_hydration"})).success,true);
+});
+
+test("NC-004A potwierdzony rozchód napoju chroni zarezerwowaną partię",async()=>{
+  const who="hydration_reservations", f=hydrationFixture(who);
+  const local=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Warsaw",dateStyle:"short"}).format(new Date());
+  const tomorrow=isoAdd(local,1), monday=isoAdd(tomorrow,-((new Date(tomorrow+"T12:00Z").getUTCDay()+6)%7));
+  const index=(Date.parse(tomorrow)-Date.parse(monday))/86400000;
+  const product=await f.call("write_registry",{collection:"products",operation:"upsert",expected_revision:0,
+    record:{name:"Sok testowy",unit:"ml",kind:"durable"}});
+  const lot=await f.call("write_registry",{collection:"stocks",operation:"upsert",expected_revision:1,
+    record:{productId:product.record.id,location:"pantry",quantity:100,availableOn:local}});
+  const path="/api/weeks/"+monday, meal={name:"Danie",ingredients:[["Sok testowy",80,"ml"]]};
+  assert.equal((await request(path,"PUT",{revision:0,state:{budget:400,items:[],days:{[index]:{2:meal}}}},who)).status,200);
+  const catalog=await f.mutate("write_beverage",0,"juice",{beverage:{name:"Sok testowy",category:"juice",
+    default_ml:100,product_id:product.record.id}});
+  const input=f.input(catalog.records[0].id,30,{at:new Date().toISOString(),stock:true});
+  assert.equal((await f.record(1,"overlap",[input])).isError,true);
+  assert.equal((await f.report(local)).total_ml,0);
+  assert.equal((await f.call("get_registry",{collection:"stocks"})).records.find(row=>row.id===lot.record.id).quantity,100);
+  assert.equal((await f.record(1,"available",[{...input,volume_ml:20}])).revision,2);
+  assert.equal((await f.call("get_registry",{collection:"stocks"})).records.find(row=>row.id===lot.record.id).quantity,80);
 });
