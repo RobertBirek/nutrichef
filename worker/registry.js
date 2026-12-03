@@ -85,6 +85,10 @@ const labels = {
   profile: "profil i reguły planowania. Profil ma stały identyfikator profile"
 };
 
+const validationScopeShape = schema({
+  mode:choice(["draft","partial","complete","prep_only"]),start:dateValue,end:dateValue,slot:integer(0,4)
+},[]);
+
 const registerTools = [
   {
     name: "get_registry", title: "Odczytaj rejestr NutriChef",
@@ -105,7 +109,7 @@ const registerTools = [
   {
     name: "get_overview", title: "Przelicz bilans tygodnia",
     description: "Zwraca jadłospis, analizę reguł, cykle zakupów, koszty, wykorzystanie partii FEFO i stany MIN/MAX. Opcjonalne view ogranicza rozmiar odpowiedzi. Historię cen odczytaj przez view=prices. Rejestr aktywności pozostaje w get_registry.",
-    inputSchema: schema({ week: weekField, view: choice(["dashboard", "shopping", "inventory", "budget", "prices"]) }, []),
+    inputSchema: schema({ week: weekField, validation_scope:validationScopeShape, view: choice(["dashboard", "shopping", "inventory", "budget", "prices"]) }, []),
     annotations: { readOnlyHint: true, openWorldHint: false }
   },
   {
@@ -466,7 +470,7 @@ async function callRegistryTool(db, user, name, args) {
     const view = args.view ?? "dashboard";
     check(Object.hasOwn(views, view), "Nieznany zakres analizy.");
     const mealPrep=view==="dashboard" ? previewMealPrep(week,plan.state,registry.data,recipes,today) : null;
-    const validation=mealPrep ? validateMenu({week,plan:plan.state,registry:registry.data,built:recipes,analysis:result,today,mealPrep}) : null;
+    const validation=mealPrep ? validateMenu({week,plan:plan.state,registry:registry.data,built:recipes,analysis:result,today,mealPrep,scope:readValidationScope(week,args.validation_scope)}) : null;
     return { week, week_revision: plan.revision, registry_revision: registry.revision,
       ...Object.fromEntries(views[view].map(key => [key, result[key]])),
       ...(view==="dashboard" ? {meal_prep:mealPrep,validation} : {}) };
@@ -499,8 +503,9 @@ function cleanMealMeta(meta) {
   return meta;
 }
 
-async function verifyMealProducts(db, user, week, state) {
-  const [{ data }, existing] = await Promise.all([readRegistry(db, user), readWeek(db, user, week)]);
+async function verifyMealProducts(db, user, week, state, data, existing) {
+  data ??= (await readRegistry(db,user)).data;
+  existing ??= await readWeek(db,user,week);
   const own = new Set(data.recipes.map(recipe => recipe.id));
   let savedMeals;
   for (const [index, slots] of Object.entries(state.days)) {
@@ -514,11 +519,8 @@ async function verifyMealProducts(db, user, week, state) {
       }
       if (entry.skipped) continue;
       const recipe=entry.recipe ? recipesById.get(entry.recipe) : data.recipes.find(row=>row.id===entry.customRecipeId);
-      check(!recipe || recipePreference(data.profile,recipe,entry.recipe?"built":"custom")!=="exclude",
-        "Przepis jest wykluczony w profilu.");
-      check(!recipe?.addedAlcohol,"Przepis zawiera dodany alkohol.");
-      const ingredients = entry.ingredients ?? recipesById.get(entry.recipe)?.ingredients ?? [];
-      check(ingredients.every(([name, , unit]) => ingredientAllowed(data, { name, unit })), "Posiłek zawiera produkt z dodanym alkoholem.");
+      const [issue]=mealSafetyIssues(data,entry,recipe);
+      check(!issue,issue?.message);
     }
   }
 }

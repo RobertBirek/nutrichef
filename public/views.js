@@ -142,8 +142,14 @@ export function validationPanel(report, week) {
 }
 
 function validationRow(issue,jump) {
+  const shortage=issue.code==="purchases_required" ? [
+    `Brakuje ${issue.missing_quantity} ${issue.unit}`,
+    issue.reserved_quantity>0 && `Przydzielone wcześniej: ${issue.reserved_quantity} ${issue.unit}`,
+    issue.expired_quantity>0 && `Po terminie: ${issue.expired_quantity} ${issue.unit}`,
+    issue.later_quantity>0 && `Dostępne w magazynie później: ${issue.later_quantity} ${issue.unit}`
+  ] : [];
   return row(issue.message,[issue.date?dayLabel(issue.date):"",issue.slot!=null?slots[issue.slot]:"",
-    issue.suggested_action].filter(Boolean).join(" · "),jump);
+    ...shortage,issue.suggested_action].filter(Boolean).join(" · "),jump);
 }
 
 function currentValidation(ctx, scope) {

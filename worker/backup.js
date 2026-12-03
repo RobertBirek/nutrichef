@@ -150,10 +150,16 @@ async function restoreBackup(db,user,body) {
     newVersions.push(row);
   }
   const availableRecipes = new Set([...snapshot.recipes.map(recipe=>recipe.id), ...[...versions.values()].map(row=>row.recipe_id)]);
-  for (const {state} of newWeeks) {
-    for (const day of Object.values(state.days)) {
+  const today=todayInPoland().toISOString().slice(0,10);
+  for (const {week,state} of newWeeks) {
+    for (const [index,day] of Object.entries(state.days)) {
       for (const meal of Object.values(day)) {
         check(!meal.customRecipeId || availableRecipes.has(meal.customRecipeId), "Kopia zawiera posiłek bez receptury lub jej historii.");
+        if (meal.skipped || isoAdd(week,Number(index))<today) continue;
+        const recipe=meal.recipe ? recipesById.get(meal.recipe) :
+          snapshot.recipes.find(row=>row.id===meal.customRecipeId);
+        for (const issue of mealSafetyIssues(snapshot,meal,recipe))
+          conflicts.push(week+" · "+meal.name+" · "+issue.message);
       }
     }
   }

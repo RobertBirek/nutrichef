@@ -69,9 +69,9 @@ export function settledPrepCoverage(task, ingredient, portions) {
   return amount(ingredient.full*portions/task.portions);
 }
 
-export function mealIngredientsAfterPrep(ingredients,meal,day,slot,registry) {
+export function mealIngredientsAfterPrep(ingredients,meal,day,slot,registry,onSettled) {
     const key=(name,unit)=>matchProduct(registry.products,name,unit)?.id ?? nameKey(name)+"|"+unit;
-    const credits=new Map();
+    const credits=new Map(), settled=new Map();
     for (const task of registry.prep ?? []) {
       const target=task.targets?.find(row=>row.meal===day+"-"+slot && row.snapshot===prepMealSnapshot(meal));
       if (!target) continue;
@@ -82,12 +82,25 @@ export function mealIngredientsAfterPrep(ingredients,meal,day,slot,registry) {
         // The settled batch records actual consumption. Its active targets determine current coverage.
         const coverage=task.stockSettlement ? settledPrepCoverage(task,row,target.portions) : row.covered*target.portions/assigned;
         credits.set(id,amount((credits.get(id) ?? 0)+amount(coverage)));
+        if (task.stockSettlement) {
+          const entries=settled.get(id) ?? [];
+          entries.push({prepId:task.id,quantity:amount(coverage)});
+          settled.set(id,entries);
+        }
       }
     }
     return ingredients.flatMap(value=>{
       const [name,quantity,unit]=mcpIngredient(value), id=key(name,unit);
       const deduction=Math.min(quantity,credits.get(id) ?? 0);
       credits.set(id,amount((credits.get(id) ?? 0)-deduction));
+      let covered=deduction;
+      for (const entry of settled.get(id) ?? []) {
+        const used=Math.min(covered,entry.quantity);
+        if (used>0) onSettled?.({day,slot:Number(slot),prepId:entry.prepId,name,unit,quantity:used,
+          productId:matchProduct(registry.products,name,unit)?.id ?? null});
+        covered=amount(covered-used);
+        entry.quantity=amount(entry.quantity-used);
+      }
       return quantity>deduction ? [[name,amount(quantity-deduction),unit]] : [];
     });
   }
@@ -108,6 +121,7 @@ export function analyze(week, state, registry, builtIns, today) {
   const useDates = new Map();
   const allocations = new Map();
   const balances = new Map();
+  const shortages=[], settledIngredients=[];
   const purchases = new Map();
   const budgetActual = state.items.reduce((sum, item) => sum + (item.bought && item.price != null ? cents(item.price) : 0), 0);
   const receipts = registry.receipts.filter(r => r.date >= week && r.date <= isoAdd(week, 6));
@@ -180,7 +194,10 @@ export function analyze(week, state, registry, builtIns, today) {
     task.prepOn>=today && task.targets?.length && task.batchIngredients?.length);
   function accountIngredient(value,day,slot,cycle,prepId) {
         const [name, quantity, unit] = mcpIngredient(value);
+        if (!Number.isFinite(quantity) || quantity<=0 || !unitNames.includes(unit)) return;
         const product = matchProduct(registry.products, name, unit);
+        const demand={day,slot:slot===null?null:Number(slot),prepId,name,unit,required:quantity,
+          productId:product?.id ?? null};
         const key = product?.id || nameKey(name) + "|" + unit;
         const balance = balances.get(key) || { name: product?.name || name, unit, required: 0, stockUsed: 0,
           packageRemainderUsed: 0, toBuyForMeals: 0, excluded: false };
@@ -191,6 +208,7 @@ export function analyze(week, state, registry, builtIns, today) {
           if (wrongUnit) warnings.push({ day, code: "unit", text: "Niezgodna jednostka katalogowa: " + name });
           addToCycle(cycle, name, unit, quantity, day, null);
           balance.toBuyForMeals = amount(balance.toBuyForMeals + quantity);
+          shortages.push({...demand,missing:quantity,stockUsed:0,packageReused:0});
           return;
         }
         if (product.addedAlcohol) {
@@ -199,14 +217,18 @@ export function analyze(week, state, registry, builtIns, today) {
           return;
         }
         let missing = useStock(stock, product.id, day, quantity, true, slot, prepId);
-        balance.stockUsed = amount(balance.stockUsed + quantity - missing);
+        const stockUsed=amount(quantity-missing);
+        balance.stockUsed = amount(balance.stockUsed + stockUsed);
         if (missing > 0) {
           const beforePackageReuse = missing;
           missing = useStock(purchases.get(product.id) || [], product.id, day, missing, false);
           balance.packageRemainderUsed = amount(balance.packageRemainderUsed + beforePackageReuse - missing);
         }
         balance.toBuyForMeals = amount(balance.toBuyForMeals + missing);
-        if (missing > 0) addToCycle(cycle, name, unit, missing, day, product);
+        if (missing > 0) {
+          addToCycle(cycle, name, unit, missing, day, product);
+          shortages.push({...demand,missing,stockUsed,packageReused:amount(quantity-stockUsed-missing)});
+        }
   }
 
   for (let index = 0; index < 7; index++) {
@@ -247,7 +269,7 @@ export function analyze(week, state, registry, builtIns, today) {
       if (!ingredients.length) missingIngredients++;
       if (registry.cooks?.some(c=>c.id===day+"-"+slot) || historical || day < firstActiveDate) continue;
       for (const value of mealIngredientsAfterPrep(ingredients,entry,day,slot,
-        {...registry,prep:[...bookedBatches,...(registry.prep ?? []).filter(task=>task.stockSettlement)]})) accountIngredient(value,day,slot,cycle);
+        {...registry,prep:[...bookedBatches,...(registry.prep ?? []).filter(task=>task.stockSettlement)]},row=>settledIngredients.push(row))) accountIngredient(value,day,slot,cycle);
     }
 
     if (!historical && day>=firstActiveDate) {
@@ -287,7 +309,7 @@ export function analyze(week, state, registry, builtIns, today) {
         : product.max != null && onHand > product.max ? "high" : "ok" };
   });
   const deadlines = stock.map(lot => ({
-    id: lot.id, name: lot.product.name, quantity: lot.quantity, unit: lot.product.unit, location: lot.location,
+    id: lot.id, productId:lot.product.id, name: lot.product.name, quantity: lot.quantity, unit: lot.product.unit, location: lot.location,
     allocations:allocations.get(lot.id)||[], useDates:useDates.get(lot.id)||[], deadline: lot.deadline, availableOn: lot.availableOn, plannedUsed: used.get(lot.id) || 0, remaining: lot.left,
     label: lot.label || "", expiresOn: lot.expiresOn || "", openedOn: lot.openedOn || "", afterOpeningUntil: lot.afterOpeningUntil || "",
     status: !lot.deadline ? "none" : lot.deadline < today ? "expired" : lot.deadline <= isoAdd(today, 2) ? "soon" : "later"
@@ -309,7 +331,7 @@ export function analyze(week, state, registry, builtIns, today) {
     quantity: line.quantity, total: line.total, perUnit: line.total / line.quantity * (line.unit === "szt." ? 1 : 1000)
   }))).sort((a, b) => b.date.localeCompare(a.date));
   const ingredientBalance = [...balances.values()].sort((a, b) => a.name.localeCompare(b.name, "pl"));
-  return { week, today, historical, firstActiveDate, daily, warnings, shopping, inventory, deadlines, priceHistory, ingredientBalance,
+  return { week, today, historical, firstActiveDate, daily, warnings, shopping, inventory, deadlines, priceHistory, ingredientBalance, shortages, settledIngredients,
     budget: { limit: state.budget, legacy: budgetActual / 100, receiptExpenses: receiptExpenses / 100, receiptGross: receiptGross / 100,
       actual: spend, estimatedPurchases, remaining: (cents(state.budget) - cents(spend)) / 100,
       missingManualPrices: state.items.filter(item => item.bought && item.price == null).length,
@@ -884,6 +906,17 @@ export function recipePreference(profile, recipe, source) {
   return profile.recipePreferences?.find(row=>row.key===source+":"+recipe.id)?.value;
 }
 
+export function mealSafetyIssues(data, meal, recipe) {
+  const issues=[];
+  const recipeId=meal.recipe || meal.customRecipeId;
+  if (recipeId && recipePreference(data.profile,{id:recipeId},meal.recipe?"built":"custom")==="exclude")
+    issues.push({code:"recipe_excluded",message:"Przepis jest wykluczony w profilu."});
+  const ingredients=meal.ingredients ?? recipe?.ingredients ?? [];
+  if (recipe?.addedAlcohol || ingredients.some(raw=>!ingredientAllowed(data,{name:mcpIngredient(raw)[0]})))
+    issues.push({code:"added_alcohol",message:"Posiłek zawiera składnik z dodanym alkoholem."});
+  return issues;
+}
+
 export function availableLeftover(task, day) {
   return Boolean(task && task.status==="ready" && task.location==="fridge" && prepPortionBalance(task).free>0 &&
     (task.origin==="generated" ? task.useOn<=day : task.useOn===day) && task.prepOn<=day && task.deadline && task.deadline>=day);
@@ -1060,7 +1093,7 @@ export function preparedMealTask(registry, meal, date, slot) {
     matching.find(task=>!task.plannedMeal && task.status!=="used");
 }
 
-export function validateMenu({week, plan, registry, built, analysis, today, scope = {}, mealPrep, conflicts = [], allowPrepared}) {
+export function validateMenu({week, plan, registry, built, analysis, today, scope = {}, mealPrep, conflicts = [], allowPrepared, morningDates = []}) {
   const endOfWeek=isoAdd(week,6), mode=scope.mode ?? "draft";
   const start=scope.start ?? (today>week && today<=endOfWeek ? today : week);
   const end=scope.end ?? (scope.start ? start : endOfWeek);
@@ -1076,8 +1109,26 @@ export function validateMenu({week, plan, registry, built, analysis, today, scop
     ingredients:0,nutrition:0};
   const strict=mode==="complete";
   const historical=end<today;
+  function morningForDay(day, report) {
+    const meals=day.morning_meals;
+    const total=key=>meals.every(row=>row[key]!=null) ? meals.reduce((sum,row)=>sum+row[key],0) : null;
+    const morning={planned_minutes:total("planned_morning_minutes"),effective_minutes:total("effective_morning_minutes"),
+      limit:registry.profile.morningMinutes,conditional:meals.some(row=>row.evening_prep_required && row.evening_prep_status!=="ready")};
+    if (!report) return morning;
+    const details={date:day.day,unit:"min",expected:morning.limit};
+    if (meals.some(row=>row.morning_time_unknown)) add("unknown_time","WARNING","time","Czas śniadań jest nieustalony.",details);
+    if (morning.conditional) add("conditional_morning","WARNING","prep","Czas poranny zależy od przygotowania.",
+      {...details,suggested_action:"Sprawdź termin i status przygotowania."});
+    const minutes=morning.conditional && day.day>today ? morning.planned_minutes : morning.effective_minutes;
+    if (minutes!=null && minutes>morning.limit) add("morning_limit","ERROR","time","Śniadania przekraczają limit poranny.",
+      {...details,actual:minutes,blocking:mode!=="prep_only" && day.day>=today});
+    return morning;
+  }
   for (const [index,day] of analysis.daily.entries()) {
-    if (day.day<start || day.day>end || (day.day<today && !scope.start)) continue;
+    if (day.day<start || day.day>end || (day.day<today && !scope.start)) {
+      if (morningDates.includes(day.day)) morningForDay(day,true);
+      continue;
+    }
     const entries=plan.days[index] ?? {};
     const expected=scope.slot===undefined ? Array.from({length:registry.profile.mealsPerDay},(_,slot)=>slot) : [scope.slot];
     const assessment={date:day.day,required:mode==="prep_only"?0:expected.length,active:0,nutrition:0,
@@ -1119,7 +1170,19 @@ export function validateMenu({week, plan, registry, built, analysis, today, scop
         const [,quantity,unit]=mcpIngredient(raw);
         return Number.isFinite(quantity) && quantity>0 && unitNames.includes(unit);
       });
-      if (measures && Number.isInteger(portions) && portions>0) counts.ingredients++;
+      const mismatches=ingredients.flatMap(raw=>{
+        const [name,quantity,unit]=mcpIngredient(raw);
+        if (!unitNames.includes(unit) || matchProduct(registry.products,name,unit)) return [];
+        const product=registry.products.find(item=>[item.name,...item.aliases].some(alias=>nameKey(alias)===nameKey(name)));
+        return product ? [{product,quantity,unit}] : [];
+      });
+      for (const {product,quantity,unit} of mismatches)
+        add("ingredient_unit_mismatch","ERROR","ingredients","Jednostka składnika jest niezgodna z katalogiem.",
+          {...details,product_id:product.id,actual:unit,expected:product.unit,quantity,blocking:strict && !confirmed,
+            suggested_action:"Wybierz jednostkę katalogową i przelicz ilość."});
+      if (measures && Number.isInteger(portions) && portions>0) {
+        if (!mismatches.length) counts.ingredients++;
+      }
       else add("ingredients_incomplete",ingredients.length?"ERROR":"WARNING","ingredients",
         ingredients.length?"Nieprawidłowa gramatura, jednostka lub liczba porcji.":"Brak kompletnych danych surowców.",
         {...details,blocking:strict && !confirmed,suggested_action:"Sprawdź składniki, jednostki i porcje."});
@@ -1133,10 +1196,8 @@ export function validateMenu({week, plan, registry, built, analysis, today, scop
       if (known.length===fields.length) { counts.nutrition++; assessment.nutrition++; }
       else add("nutrition_incomplete","WARNING","nutrition","Brak pełnego bilansu odżywczego.",
         {...details,expected:fields,actual:known,suggested_action:"Uzupełnij dane receptury lub katalogu."});
-      if (recipe && recipePreference(registry.profile,recipe,meal.recipe?"built":"custom")==="exclude")
-        add("recipe_excluded","BLOCKER","safety","Przepis jest wykluczony w profilu.",details);
-      if (recipe?.addedAlcohol || ingredients.some(raw=>!ingredientAllowed(registry,{name:mcpIngredient(raw)[0]})))
-        add("added_alcohol","BLOCKER","safety","Posiłek zawiera składnik z dodanym alkoholem.",details);
+      for (const issue of mealSafetyIssues(registry,meal,recipe))
+        add(issue.code,"BLOCKER","safety",issue.message,details);
       if (ingredients.some(raw=>{const [name,,unit]=mcpIngredient(raw);return !matchProduct(registry.products,name,unit);}))
         add("product_unverified","WARNING","safety","Nie potwierdzono identyfikacji lub jednostki produktu.",
           {...details,suggested_action:"Sprawdź produkt i jednostkę w katalogu."});
@@ -1145,17 +1206,7 @@ export function validateMenu({week, plan, registry, built, analysis, today, scop
           "Sprawdź możliwość zabrania drugiego śniadania.",
           {...details,expected:true,actual:meal.meta?.portable ?? null,blocking:strict && day.day>=today});
     }
-    const selected=day.morning_meals.filter(row=>expected.includes(row.slot));
-    const total=key=>selected.every(row=>row[key]!=null) ? selected.reduce((sum,row)=>sum+row[key],0) : null;
-    assessment.morning={planned_minutes:total("planned_morning_minutes"),effective_minutes:total("effective_morning_minutes"),
-      limit:registry.profile.morningMinutes,conditional:selected.some(row=>row.evening_prep_required && row.evening_prep_status!=="ready")};
-    const morning={date:day.day,unit:"min",expected:assessment.morning.limit};
-    if (selected.some(row=>row.morning_time_unknown)) add("unknown_time","WARNING","time","Czas śniadań jest nieustalony.",morning);
-    if (assessment.morning.conditional) add("conditional_morning","WARNING","prep","Czas poranny zależy od przygotowania.",
-      {...morning,suggested_action:"Sprawdź termin i status przygotowania."});
-    const minutes=assessment.morning.conditional && day.day>today ? assessment.morning.planned_minutes : assessment.morning.effective_minutes;
-    if (minutes!=null && minutes>assessment.morning.limit) add("morning_limit","ERROR","time","Śniadania przekraczają limit poranny.",
-      {...morning,actual:minutes,blocking:strict && day.day>=today});
+    assessment.morning=morningForDay(day, scope.slot===undefined || scope.slot<2 || morningDates.includes(day.day));
     for (const metric of Object.values(assessment.nutrition_fields)) {
       if (assessment.active && metric.known===assessment.active && assessment.active===assessment.required) metric.total=metric.subtotal;
     }
@@ -1176,9 +1227,35 @@ export function validateMenu({week, plan, registry, built, analysis, today, scop
     {actual:unknown,suggested_action:"Uzupełnij ceny zakupów i opakowań."});
   if (over) add("budget_limit","ERROR","budget","Znany koszt przekracza limit tygodnia.",
     {actual:amount(budget.actual+budget.estimatedPurchases),expected:budget.limit,unit:"PLN",blocking:mode!=="prep_only"});
-  if (analysis.ingredientBalance.some(row=>row.toBuyForMeals>0))
-    add("purchases_required","WARNING","stock","Część składników wymaga zakupu.",
-      {suggested_action:"Sprawdź listę zakupów i dostępność produktów."});
+  const stockScope=row=>row.day>=start && row.day<=end && (scope.slot===undefined || row.slot===scope.slot);
+  const reserves=new Map((analysis.reservations ?? []).map(row=>[row.id,row.allocations]));
+  for (const row of analysis.shortages.filter(stockScope)) {
+    const {day,slot,prepId,name,unit,required,missing,stockUsed,packageReused,productId}=row;
+    const reasons=[];
+    const lots=analysis.deadlines.filter(lot=>productId && lot.productId===productId);
+    let expired=0, later=0, reserved=0;
+    for (const lot of lots) {
+      const allocations=reserves.get(lot.id) ?? lot.allocations;
+      const usedElsewhere=allocations.filter(entry=>entry.day<day ||
+        (entry.day===day && entry.slot!==null && (slot===null || entry.slot<slot)))
+        .reduce((sum,entry)=>sum+entry.quantity,0);
+      if (lot.availableOn>day) later+=lot.quantity;
+      else if (lot.deadline && lot.deadline<day) expired+=Math.max(0,lot.quantity-usedElsewhere);
+      else reserved+=usedElsewhere;
+    }
+    if (expired) reasons.push("expired_lot");
+    if (later) reasons.push("stock_not_available_by_date");
+    if (reserved) reasons.push("reserved_for_other_meal");
+    if (missing) reasons.push("insufficient_free_stock");
+    add("purchases_required","WARNING","stock","Zakup wymagany: "+name+".",
+      {date:day,slot,prep_id:prepId,product_id:productId,unit,expected:required,actual:stockUsed+packageReused,
+        missing_quantity:missing,stock_used:stockUsed,package_reused:packageReused,
+        expired_quantity:amount(expired),later_quantity:amount(later),reserved_quantity:amount(reserved),
+        reasons,purchase_availability:"unknown",suggested_action:"Sprawdź, czy produkt można kupić przed terminem."});
+  }
+  for (const row of analysis.settledIngredients.filter(stockScope))
+    add("prep_ingredient_settled","INFO","stock","Surowiec rozliczono w partii: "+row.name+".",
+      {date:row.day,slot:row.slot,prep_id:row.prepId,product_id:row.productId,actual:row.quantity,unit:row.unit});
   if (analysis.ingredientBalance.some(row=>row.stockUsed>0))
     add("stock_reused","INFO","stock","Plan wykorzystuje istniejące zapasy.");
   const counter=severity=>issues.filter(row=>row.severity===severity).length;
@@ -1196,7 +1273,24 @@ export function validateMenu({week, plan, registry, built, analysis, today, scop
 
 export function validationChanges(before, after) {
   const key=row=>JSON.stringify([row.code,row.category,row.date,row.slot,row.recipe_id,row.product_id,row.prep_id,row.message]);
-  const beforeKeys=new Set(before.issues.map(key)), afterKeys=new Set(after.issues.map(key));
+  const prior=new Map(before.issues.map(row=>[key(row),row]));
+  const afterKeys=new Set(after.issues.map(key));
+  const remaining=after.issues.filter(row=>prior.has(key(row)));
+  const severity=["INFO","WARNING","ERROR","BLOCKER"];
+  const changed=remaining.flatMap(row=>{
+    const previous=prior.get(key(row));
+    if (row.severity===previous.severity && row.blocking===previous.blocking &&
+        JSON.stringify(row.actual)===JSON.stringify(previous.actual) &&
+        JSON.stringify(row.expected)===JSON.stringify(previous.expected)) return [];
+    const excess=value=>typeof value.actual==="number" && typeof value.expected==="number" ?
+      value.actual-value.expected : null;
+    const previousExcess=excess(previous), nextExcess=excess(row);
+    const worsened=(!previous.blocking && row.blocking) ||
+      severity.indexOf(row.severity)>severity.indexOf(previous.severity) ||
+      (previousExcess!==null && nextExcess!==null && nextExcess>previousExcess &&
+        ["morning_limit","budget_limit"].includes(row.code));
+    return [{before:previous,after:row,worsened}];
+  });
   return {existing:before.issues, resolved:before.issues.filter(row=>!afterKeys.has(key(row))),
-    introduced:after.issues.filter(row=>!beforeKeys.has(key(row))),remaining:after.issues.filter(row=>beforeKeys.has(key(row)))};
+    introduced:after.issues.filter(row=>!prior.has(key(row))),remaining,changed};
 }

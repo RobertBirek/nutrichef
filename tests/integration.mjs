@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker from "../dist/server/index.js";
 import { testDatabase } from "./database.mjs";
-import { validateMenu, prepPortionBalance, availableLeftover, prepMealSnapshot, plannedPurchase, scannedCatalogPackage, normalizePurchase, mealMorningTime, customRecipeMeal, plannerNotices, recipeForMeal, remainingTimerSeconds, comparePackages, analyze, isoAdd, profileDefaults, stockDeadline } from "../public/domain.js";
+import { validateMenu, validationChanges, prepPortionBalance, availableLeftover, prepMealSnapshot, plannedPurchase, scannedCatalogPackage, normalizePurchase, mealMorningTime, customRecipeMeal, plannerNotices, recipeForMeal, remainingTimerSeconds, comparePackages, analyze, isoAdd, profileDefaults, stockDeadline } from "../public/domain.js";
 
 const week = "2026-11-30";
 const apiWeek = "/api/weeks/" + week;
@@ -1825,4 +1825,201 @@ test("NC-004: alkohol i wykluczona receptura są blokowane w HTTP i MCP",async()
   assert.ok(excluded.data.validation.issues.some(row=>row.code==="recipe_excluded" && row.blocking));
   assert.equal((await tool("validate_plan",{...args,expected_revision:2,
     changes:[{date,meal:"obiad",name:"Błędna jednostka",ingredients:[{name:"Ryż",quantity:5,unit:"kg"}]}]},who)).success,false);
+});
+
+test("NC-004-R1 T18: zapis, kopie, ruch, przywrócenie, cofnięcie i import respektują wykluczenia",async()=>{
+  const who="nc004_r1_excluded";
+  const {week:current}=await tool("get_week",{},who);
+  const date=isoAdd(current,7), path="/api/weeks/"+date, other=isoAdd(date,1);
+  const edit=(collection,record,expected_revision)=>tool("write_registry",
+    {collection,operation:"upsert",record,expected_revision},who);
+  const recipe=await edit("recipes",{name:"Ryż testowy",servings:1,minutes:8,portable:true,addedAlcohol:false,ingredients:[ingredient],steps:["Ugotuj."]},0);
+  assert.equal(recipe.revision,1,JSON.stringify(recipe));
+  const schedule={week:date,expected_revision:0,date,meal:"obiad",recipe_id:recipe.record.id,servings:1};
+  assert.equal((await tool("schedule_recipe",schedule,who)).revision,1);
+  assert.equal((await tool("update_meals",{week:date,expected_revision:1,
+    changes:[{date,meal:"kolacja",recipe_id:"owsianka"}]},who)).revision,2);
+  const changeSkip=(skipped,week_revision,expected_revision)=>request("/api/workflow","POST",
+    {action:"set_meal_skipped",week:date,date,slot:2,skipped,week_revision,expected_revision},who);
+  assert.equal((await changeSkip(true,2,1)).status,200);
+  assert.equal((await changeSkip(false,3,1)).status,200);
+  assert.equal((await changeSkip(true,4,1)).status,200);
+  const skipId=(await tool("get_history",{},who)).events[0].id;
+  const {id,...profile}=(await tool("get_registry",{collection:"profile"},who)).records[0];
+  const simulation=await tool("simulate_plan",{week:date,week_revision:5,expected_revision:1,
+    changes:[{date:other,meal:"obiad",recipe_id:"owsianka"}]},who);
+  assert.ok(simulation.data.simulation_id);
+  const excluded=await edit("profile",{...profile,recipePreferences:[
+    {key:"custom:"+recipe.record.id,value:"exclude"},{key:"built:owsianka",value:"exclude"}]},1);
+  assert.equal(excluded.revision,2,JSON.stringify(excluded));
+  const snapshot=async()=>Promise.all([request(path,"GET",undefined,who),request("/api/registry","GET",undefined,who),
+    tool("get_history",{},who)]);
+  const before=await snapshot(), [saved]=before;
+  const rejected=await changeSkip(false,5,2);
+  assert.equal(rejected.status,400,JSON.stringify(rejected));
+  assert.match(JSON.stringify(rejected.data),/wykluczon/i);
+  assert.equal((await tool("undo_change",{id:skipId},who)).isError,true);
+  assert.equal((await tool("schedule_recipe",{...schedule,expected_revision:5,date:other},who)).isError,true);
+  const changes=[{date:other,meal:"obiad",recipe_id:"owsianka"}];
+  assert.equal((await tool("update_meals",{week:date,expected_revision:5,changes},who)).isError,true);
+  assert.equal((await request(path,"PUT",{revision:5,state:{...saved.data.state,days:{...saved.data.state.days,
+    1:{2:{recipe:"owsianka"}}}}},who)).status,400);
+  const args={week:date,week_revision:5,expected_revision:2};
+  for (const [name,extra] of [
+    ["simulate_plan",{changes}],["simulate_copy_day",{source:date,destination:other}],
+    ["simulate_move_meal",{source:date,destination:other,source_slot:4,destination_slot:4}],
+    ["simulate_copy_week",{week:isoAdd(date,7),week_revision:0,source_week:date,source_revision:5}]
+  ]) {
+    const result=await tool(name,{...args,...extra},who);
+    assert.ok(result.data.validation.issues.some(issue=>issue.code==="recipe_excluded" || /wykluczon/i.test(issue.message)),name);
+    assert.equal(result.data.simulation_id,undefined,name);
+  }
+  assert.equal((await tool("commit_plan",{simulation_id:simulation.data.simulation_id,idempotency_key:"excluded"},who)).success,false);
+  assert.deepEqual(await snapshot(),before);
+
+  const backup={format:"nutrichef-backup",schema_version:5,registry:{data:{}},recipe_versions:[],
+    weeks:[{week:isoAdd(date,7),state:{budget:400,items:[],days:{0:{4:{recipe:"owsianka"}}}}}]};
+  const restore=async options=>request("/api/backup/restore","POST",{backup,...options},who);
+  const preview=await restore({});
+  assert.match(preview.data.conflicts.join(" "),/wykluczon/i);
+  const approval={apply:true,registry_revision:preview.data.registry_revision,calendar_revision:preview.data.calendar_revision};
+  assert.equal((await restore(approval)).status,400);
+  assert.deepEqual(await snapshot(),before);
+  backup.weeks[0].week=isoAdd(current,-140);
+  assert.equal((await restore(approval)).status,200);
+  assert.equal((await tool("get_week",{week:backup.weeks[0].week},who)).menu[0].recipe_id,"owsianka");
+});
+
+test("NC-004-R1 T20: schemat odrzuca złą ilość lub jednostkę; domena identyfikuje niedopasowanie",async()=>{
+  const who="nc004_r1_units";
+  const {week:current}=await tool("get_week",{},who);
+  const date=isoAdd(current,7), path="/api/weeks/"+date;
+  const stored=await tool("write_registry",{collection:"products",operation:"upsert",expected_revision:0,
+    record:{name:"Ryż",kind:"durable",unit:"g"}},who);
+  assert.equal(stored.revision,1);
+  const state=(quantity,unit)=>({budget:400,items:[],days:{0:{2:{name:"Obiad",ingredients:[["Ryż",quantity,unit]]}}}});
+  for (const [quantity,unit] of [[0,"g"],[-1,"g"],[10,"kg"]]) {
+    const http=await request(path,"PUT",{revision:0,state:state(quantity,unit)},who);
+    assert.equal(http.status,400);
+    assert.match(JSON.stringify(http.data),quantity<=0?/dodatni/i:/jednostk/i);
+    const rejected=await tool("validate_plan",{week:date,week_revision:0,expected_revision:1,
+      changes:[{date,meal:"obiad",name:"Obiad",ingredients:[{name:"Ryż",quantity,unit}]}]},who);
+    assert.equal(rejected.success,false);
+    assert.equal(rejected.data?.validation,undefined);
+    const plan=state(quantity,unit);
+    const v=validateMenu({week:date,plan,registry:blank,built:[],today:date,
+      analysis:analyze(date,plan,blank,[],date)});
+    assert.ok(v.issues.some(row=>row.code==="ingredients_incomplete" && row.severity==="ERROR"));
+  }
+  const validation=await tool("validate_plan",{week:date,week_revision:0,expected_revision:1,
+    validation_scope:{mode:"complete",start:date,slot:2},
+    changes:[{date,meal:"obiad",name:"Obiad",ingredients:[{name:"Ryż",quantity:10,unit:"ml"}]}]},who);
+  const mismatch=validation.data.validation.issues.find(row=>row.code==="ingredient_unit_mismatch");
+  assert.deepEqual([mismatch.severity,mismatch.blocking,mismatch.expected,mismatch.actual,validation.data.validation.ingredients_complete],
+    ["ERROR",true,"g","ml",false]);
+  assert.equal((await request(path,"GET",undefined,who)).data.revision,0);
+});
+
+test("NC-004-R1 B02/T29: zależności poranne, pogorszenie i cztery kategorie zmian",async()=>{
+  const who="nc004_r1_morning";
+  const {week:current}=await tool("get_week",{},who);
+  const date=isoAdd(current,7), path="/api/weeks/"+date;
+  const recipe=minutes=>({name:"Śniadanie "+minutes,ingredients:[["Ryż",50,"g"]],
+    meta:{portions:1,minutes,portable:true}});
+  const seed=await request(path,"PUT",{revision:0,state:{budget:400,items:[],
+    days:{0:{0:recipe(10),1:recipe(8),2:{name:"Obiad"}}}}},who);
+  assert.equal(seed.status,200);
+  const second=await tool("validate_plan",{week:date,week_revision:1,expected_revision:0,
+    validation_scope:{mode:"partial",start:date,slot:1}},who);
+  const limit=second.data.validation.issues.find(row=>row.code==="morning_limit");
+  assert.deepEqual([second.data.validation.counts.required,limit.actual,limit.expected,limit.blocking],[1,18,15,true]);
+
+  const created=await tool("write_registry",{collection:"recipes",operation:"upsert",expected_revision:0,
+    record:{name:"Drugie śniadanie",ingredients:[ingredient],servings:1,addedAlcohol:false,minutes:45,activeMinutes:4,
+      morningMinutes:9,eveningInstructions:"Przygotuj wieczorem.",portable:true,steps:["Ugotuj."]}},who);
+  assert.equal(created.revision,1,JSON.stringify(created));
+  const worse=await tool("simulate_plan",{week:date,week_revision:1,expected_revision:1,
+    custom_recipe:{id:created.record.id,date,slot:1}},who);
+  assert.equal(worse.data.validation.days[0].morning.planned_minutes,19);
+  assert.equal(worse.data.validation.days[0].morning.conditional,true);
+  assert.ok(worse.data.validation.issues.some(row=>row.code==="conditional_morning"));
+  assert.equal(worse.data.validation.ready_to_commit,false);
+  assert.equal(worse.data.simulation_id,undefined);
+  const changed=worse.data.validation_changes.changed.find(row=>row.after.code==="morning_limit");
+  assert.deepEqual([changed.before.actual,changed.after.actual,changed.worsened],[18,19,true]);
+  const safe=await tool("simulate_plan",{week:date,week_revision:1,expected_revision:1,
+    validation_scope:{mode:"partial",start:date},
+    changes:[{date,meal:"podwieczorek",name:"Owoc"}]},who);
+  const delta=safe.data.validation_changes;
+  assert.ok(delta.existing.some(row=>row.code==="missing_meal" && row.slot===3));
+  assert.ok(delta.resolved.some(row=>row.code==="missing_meal" && row.slot===3));
+  assert.ok(delta.introduced.some(row=>row.code==="nutrition_incomplete" && row.slot===3));
+  assert.ok(delta.remaining.some(row=>row.code==="morning_limit"));
+  assert.equal(safe.data.validation.ready_to_commit,true);
+  assert.equal((await tool("commit_plan",{simulation_id:safe.data.simulation_id,idempotency_key:"safe"},who)).success,true);
+
+  const prior={code:"condition",category:"prep",message:"Warunek",severity:"WARNING",actual:1,blocking:false};
+  for (const modified of [{severity:"ERROR"},{blocking:true},{actual:2}]) {
+    const update=validationChanges({issues:[prior]},{issues:[{...prior,...modified}]});
+    assert.equal(update.remaining.length,1);
+    assert.equal(update.introduced.length,0);
+    assert.equal(update.changed.length,1);
+  }
+  assert.equal(second.data.validation.ready_to_commit,false);
+});
+
+test("NC-004-R1 T23: FEFO wyjaśnia niedobór, rezerwację, termin partii i zakup",()=>{
+  const date="2026-12-07";
+  const meal=quantity=>({name:"Ryż",ingredients:[["Ryż",quantity,"g"]]});
+  const lot=(id,quantity,availableOn,expiresOn)=>({id,productId:"rice",quantity,location:"pantry",availableOn,expiresOn});
+  const registry={...blank,products:[{...product,id:"rice",min:null,max:null}],
+    stocks:[lot("free",100,date,isoAdd(date,2)),lot("expired",80,isoAdd(date,-4),isoAdd(date,-1)),lot("late",30,isoAdd(date,2))]};
+  const plan={budget:400,items:[],days:{0:{2:meal(60),4:meal(70)},1:{4:meal(20)}}};
+  const report=validateMenu({week:date,plan,registry,built:[],today:date,
+    scope:{mode:"partial",start:date,slot:4},analysis:analyze(date,plan,registry,[],date)});
+  const line=report.issues.find(row=>row.code==="purchases_required");
+  assert.deepEqual([line.date,line.slot,line.product_id,line.expected,line.actual,line.unit],[date,4,"rice",70,40,"g"]);
+  assert.deepEqual([line.missing_quantity,line.reserved_quantity,line.expired_quantity,line.later_quantity],[30,60,80,30]);
+  assert.deepEqual(line.reasons,["expired_lot","stock_not_available_by_date","reserved_for_other_meal","insufficient_free_stock"]);
+  assert.deepEqual([line.severity,line.blocking,line.purchase_availability],["WARNING",false,"unknown"]);
+  assert.equal(report.ready_to_commit,true);
+});
+
+test("NC-004-R1 T28: generator, symulacja, walidacja i pulpit oceniają ten sam plan",async()=>{
+  const who="nc004_r1_equivalence";
+  const {week:current}=await tool("get_week",{},who);
+  const date=isoAdd(current,7), end=isoAdd(date,1);
+  const args={week:date,week_revision:0,expected_revision:0,validation_scope:{mode:"partial",start:date,end}};
+  const generated=await tool("generate_menu",{...args,start:date,days:2},who);
+  assert.ok(generated.data.simulation_id,JSON.stringify(generated.data.validation.issues));
+  assert.equal((await tool("commit_plan",{simulation_id:generated.data.simulation_id,idempotency_key:"equivalent"},who)).success,true);
+  const saved={...args,week_revision:1};
+  const simulated=await tool("simulate_plan",{...saved,meal_prep_only:true},who);
+  const checked=await tool("validate_plan",saved,who);
+  const overview=await tool("get_overview",{week:date,validation_scope:args.validation_scope},who);
+  assert.deepEqual(simulated.data.plan,generated.data.plan);
+  assert.ok(generated.data.validation.counts.active>0);
+  for (const report of [simulated.data.validation,checked.data.validation,overview.validation])
+    assert.deepEqual(report,generated.data.validation);
+});
+
+test("NC-004-R1: odrzucone przywrócenie chroni gotową partię, drugi przydział i stan zapasów",async()=>{
+  const f=await finalAuditFixture("nc004_r1_allocations",{shared:true});
+  assert.equal((await f.skip(true,1,3)).status,200);
+  const {id,...profile}=(await tool("get_registry",{collection:"profile"},f.owner)).records[0];
+  const excluded=await tool("write_registry",{collection:"profile",operation:"upsert",expected_revision:4,
+    record:{...profile,recipePreferences:[{key:"custom:"+f.recipe.id,value:"exclude"}]}},f.owner);
+  assert.equal(excluded.revision,5);
+  const scope={mode:"partial",start:f.target,slot:1};
+  const overview=await tool("get_overview",{week:f.target,validation_scope:scope},f.owner);
+  const covered=overview.validation.issues.find(row=>row.code==="prep_ingredient_settled");
+  assert.deepEqual([covered.severity,covered.actual,covered.unit,covered.prep_id],["INFO",100,"g",f.task.id]);
+  assert.equal(overview.validation.issues.some(row=>row.code==="purchases_required"),false);
+  const read=async()=>Promise.all([request(f.path,"GET",undefined,f.owner),f.getPrep(),
+    tool("get_registry",{collection:"stocks"},f.owner),tool("get_history",{},f.owner)]);
+  const before=await read();
+  assert.equal(before[1].records[0].targets.length,1);
+  assert.equal(before[2].records[0].quantity,75);
+  assert.equal((await f.skip(false,2,5)).status,400);
+  assert.deepEqual(await read(),before);
 });

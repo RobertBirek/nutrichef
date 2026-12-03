@@ -64,6 +64,7 @@ async function commitChanges(db,user,week,title,plan,reg,undoId,extraStatements=
   if (plan) {
     if(!same(plan.old.state.days,plan.state.days)) {
       const locks=plan.recipeBackfill ?? reg?.old ?? await readRegistry(db,user);
+      if (!plan.recipeBackfill) await verifyMealProducts(db,user,week,plan.state,reg?.data ?? locks.data,plan.old);
       const issues=plan.recipeBackfill ? [] : lockedMealChanges(week,plan.old.state,plan.state,locks.data);
       if(issues.length) throw Object.assign(new RequestError(issues[0],409),{code:"PLAN_CONFLICT"});
       guard("SELECT revision FROM nutrichef_registry WHERE user_id=?",[user],locks.revision);
@@ -145,7 +146,6 @@ async function undoChange(db,user,id) {
     for(const k of collectionNames.filter(k=>k!=="profile")) for(const {id,...v} of data[k]) cleanRegistryRecord(data,k,v,id);
     for(const intake of data.intakes || []) check(data.receipts.some(r=>r.id===intake.receiptId),"Paragon ma powiązane przyjęcie.");
   }
-  if(state) await verifyMealProducts(db,user,event.week,state);
   await commitChanges(db,user,event.week,"Cofnięcie",plan && {old:plan,state:cleanWeek(state)},reg && {old:reg,data},id);
   return {undone:id};
 }
@@ -214,11 +214,7 @@ async function setMealSkipped(db,user,args) {
     "Posiłek został już ugotowany lub zjedzony.");
   const state=structuredClone(plan.state);
   if (args.skipped) state.days[day][args.slot].skipped=true;
-  else {
-    delete state.days[day][args.slot].skipped;
-    const ingredients=entry.ingredients ?? recipesById.get(entry.recipe)?.ingredients ?? [];
-    check(ingredients.every(([name])=>ingredientAllowed(reg.data,{name})),"Posiłek zawiera produkt z dodanym alkoholem.");
-  }
+  else delete state.days[day][args.slot].skipped;
   const guard=db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_registry WHERE user_id=?),0)=? THEN 1 ELSE json('stale revision') END")
     .bind(user,reg.revision);
   await commitChanges(db,user,args.week,(args.skipped?"Pominięto · ":"Przywrócono · ")+entry.name,

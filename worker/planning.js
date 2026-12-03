@@ -1,7 +1,3 @@
-const validationScopeShape = schema({
-  mode:choice(["draft","partial","complete","prep_only"]),start:dateValue,end:dateValue,slot:integer(0,4)
-},[]);
-
 function readValidationScope(week, scope) {
   if (!scope) return {};
   const start=scope.start ?? week;
@@ -9,6 +5,17 @@ function readValidationScope(week, scope) {
   check(start>=week && end<=isoAdd(week,6) && start<=end,"Zakres walidacji musi mieścić się w tygodniu.");
   check(scope.slot===undefined || start===end,"Pojedynczy slot wymaga jednego dnia.");
   return {...scope,start,end};
+}
+
+function hasNewBlockingIssues(changes) {
+  return changes.introduced.some(issue=>issue.blocking) ||
+    changes.changed.some(change=>change.worsened && change.after.blocking);
+}
+
+function changedBreakfastDates(week, before, after) {
+  return Array.from({length:7},(_,index)=>index)
+    .filter(index=>[0,1].some(slot=>!same(before.days[index]?.[slot],after.days[index]?.[slot])))
+    .map(index=>isoAdd(week,index));
 }
 
 const planningInput = schema({
@@ -191,7 +198,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.41.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.41.1",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -315,14 +322,16 @@ async function planningData(db,user,name,args) {
   const scope=readValidationScope(week,args.validation_scope ? {...defaults,...args.validation_scope,
     slot:args.validation_scope.slot,start:args.validation_scope.start,end:args.validation_scope.end} : null);
   const assessmentScope=args.validation_scope ? scope : defaults;
-  const input={week,registry:registry.data,built:recipes,today,scope:assessmentScope};
+  const input={week,registry:registry.data,built:recipes,today,scope:assessmentScope,
+    morningDates:changedBreakfastDates(week,old.state,state)};
   const earlierValidation=validateMenu({...input,plan:old.state,analysis:previous,
     mealPrep:previewMealPrep(week,old.state,registry.data,recipes,today)});
   const validation=validateMenu({...input,plan:state,analysis,mealPrep,conflicts,allowPrepared:leftover?.id});
   const validation_changes=validationChanges(earlierValidation,validation);
   // Existing out-of-scope issues do not prevent a partial correction.
-  if (assessmentScope.mode!=="complete") validation.ready_to_commit=!conflicts.length &&
-    !validation_changes.introduced.some(issue=>issue.blocking);
+  const proposesChange=name!=="validate_plan" || Boolean(linked || args.changes || args.meal_prep_only);
+  if (proposesChange && assessmentScope.mode!=="complete") validation.ready_to_commit=!conflicts.length &&
+    !hasNewBlockingIssues(validation_changes);
   const result={...(name==="generate_menu"?{priority,recommendations,coverage,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,validation,validation_changes,meal_prep:mealPrep,...(leftover ? {leftover} : {}),valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
     balance:analysis.ingredientBalance,shopping:analysis.shopping,budget:analysis.budget,daily:analysis.daily,inventory:analysis.inventory};
   if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid && validation.ready_to_commit) {
@@ -405,12 +414,13 @@ async function commitSimulation(db,user,args) {
       const calendar=await readReservationCalendar(db,user,today);
       const next=analyzeAcrossWeeks(run.week,proposal.plan,data,recipes,today,calendar);
       const previous=analyzeAcrossWeeks(run.week,old.state,registry.data,recipes,today,calendar);
-      const evaluation={week:run.week,built:recipes,today,scope:proposal.scope};
+      const evaluation={week:run.week,built:recipes,today,scope:proposal.scope,
+        morningDates:changedBreakfastDates(run.week,old.state,proposal.plan)};
       const validation=validateMenu({...evaluation,plan:proposal.plan,registry:data,analysis:next,
         allowPrepared:proposal.leftover?.id,mealPrep:previewMealPrep(run.week,proposal.plan,data,recipes,today)});
       const baseline=validateMenu({...evaluation,plan:old.state,registry:registry.data,analysis:previous});
       check(proposal.scope.mode==="complete" ? validation.ready_to_commit :
-        !validationChanges(baseline,validation).introduced.some(issue=>issue.blocking),
+        !hasNewBlockingIssues(validationChanges(baseline,validation)),
         "Plan wymaga ponownej walidacji przed zapisem.");
     }
     check(!proposal.prepOnly || selections.length,"Wybierz przygotowania do zapisania.");

@@ -316,3 +316,23 @@ odżywczych podają liczbę znanych wartości, sumę częściową oraz pełną s
 lub `null`. Niepotwierdzony skład oznacza nieustalone bezpieczeństwo.
 Zatwierdzenie ponawia ocenę na aktualnych danych z wybranymi przygotowaniami,
 zachowując kontrolę rewizji, izolację i atomowość.
+
+### NC-004-R1 · Wykluczenia, czas zależny i dla jakiej ilości brakuje zapasów
+
+- Powtórne włączenie posiłku, cofnięcie i import przyszłych aktywnych posiłków
+  podlegają bieżącym wykluczeniom. Import dawnych posiłków zachowuje ich historię.
+- Zakres jednego slotu ogranicza kompletność. Dla śniadań raport ocenia łączny
+  czas obu śniadań, z zachowaniem rozróżnienia czasu planowanego i efektywnego.
+  Symulacja oraz zatwierdzenie oceniają także dni, których poranne posiłki
+  zmieniono poza zakresem kompletności. `get_overview` przyjmuje opcjonalny
+  `validation_scope` dla widoku pulpitu.
+- `purchases_required` wskazuje datę, slot lub partię, produkt, wymaganą ilość
+  i pozostały niedobór. `reasons` może wskazać wyczerpanie wolnego zapasu,
+  wcześniejsze rezerwacje, przeterminowaną partię lub zapas dostępny po dacie
+  posiłku. `purchase_availability: "unknown"` oznacza, że zakup nie jest
+  potwierdzony. `prep_ingredient_settled` dokumentuje pokrycie z rozliczonej
+  partii. `ingredient_unit_mismatch` odróżnia niezgodność z katalogiem od błędu
+  schematu wejściowego.
+- `validation_changes.changed` podaje `before`, `after` i `worsened` dla
+  problemów o zachowanej tożsamości. Pogłębienie przekroczenia obowiązującego
+  limitu lub nowy status blokujący wpływa na gotowość do zatwierdzenia.
