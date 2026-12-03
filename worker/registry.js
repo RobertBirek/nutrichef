@@ -426,7 +426,8 @@ async function callRegistryTool(db, user, name, args) {
 
 function cleanMealMeta(meta) {
   const shape = schema({
-    minutes: optional(integer(0, 1000)), portable: optional(bool), portions: integer(1, 20),
+    minutes: optional(integer(0, 1000)), activeMinutes:optional(integer(0,1000)),
+    morningMinutes:optional(integer(0,1000)), eveningInstructions:optional(string(600,1)), portable: optional(bool), portions: integer(1, 20),
     nutrition: optional(schema(Object.fromEntries(Object.keys(nutritionShape.properties).map(key => [key, number(0, 200000)]))))
   }, ["portions"]);
   validateShape(meta, shape, "meal.meta");

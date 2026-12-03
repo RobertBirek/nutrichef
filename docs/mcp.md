@@ -209,3 +209,16 @@ ma identyfikatora wersji, który można zapisać podczas planowania. Nowy posił
 zapisuje kopię składników, ilości, porcji, wartości odżywczych i instrukcji.
 Migracja starszych posiłków dodaje wyłącznie UUID, ponieważ historycznych
 instrukcji nie można odtworzyć z bieżącej receptury.
+
+### NC-002 · Czas poranny
+
+`morningMinutes` pozostaje sumą znanych efektywnych minut porannych.
+`effective_morning_minutes` wynosi `null`, gdy nie da się ustalić całej sumy.
+`planned_morning_minutes` przedstawia wariant po wykonaniu przygotowań.
+`morning_conditional` sygnalizuje brak potwierdzenia etapu wieczornego.
+Rozbicie `morning_meals` zawiera czas całkowity, aktywny, przewidywany i efektywny,
+status przygotowań oraz źródło parametrów. Przy nierozpoznanym przygotowaniu
+efektywny czas jest konserwatywnym oszacowaniem opartym na czasie całkowitym.
+Starsze posiłki z UUID i zgodnymi nazwą, gramaturami, porcjami oraz czasem
+całkowitym mogą odczytać bieżące parametry z oznaczeniem `legacy_recipe_estimate`.
+Odczyt tego oszacowania nie uzupełnia historycznych danych.

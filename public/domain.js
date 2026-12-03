@@ -158,6 +158,7 @@ export function analyze(week, state, registry, builtIns, today) {
     let nutritionCount = 0;
     let morning = 0;
     let morningUnknown = 0;
+    const morningMeals = [];
     let missingIngredients = 0;
 
     for (const [slot, entry] of entries) {
@@ -165,7 +166,12 @@ export function analyze(week, state, registry, builtIns, today) {
       const meta = entry.meta || {};
       const ingredients = entry.ingredients || base?.ingredients || [];
       if (Number(slot) < 2) {
-        const minutes = meta.minutes ?? base?.minutes;
+        const timing = mealMorningTime(entry,base,registry,day,slot,today,slots);
+        morningMeals.push({slot:Number(slot),...timing});
+        const minutes = timing.effective_morning_minutes;
+        if (timing.morning_time_unknown && minutes!=null) morningUnknown++;
+        if (timing.evening_prep_required && timing.evening_prep_status!=="ready")
+          warnings.push({day, code:"evening_prep",text:"Czas poranny zależy od przygotowania wieczorem: "+entry.name+"."});
         if (minutes == null) morningUnknown++;
         else morning += minutes;
       }
@@ -215,7 +221,11 @@ export function analyze(week, state, registry, builtIns, today) {
     if (morning > profile.morningMinutes) warnings.push({ day, code: "morning", text: "Śniadania: " + morning + " min przy limicie " + profile.morningMinutes + " min." });
     if (morningUnknown) warnings.push({ day, code: "unknown_time", text: "Brak czasu przygotowania dla " + morningUnknown + " śniadań." });
     if (missingIngredients) warnings.push({ day, code: "ingredients", text: "Posiłki bez gramatur: " + missingIngredients + "." });
-    daily.push({ day, meals: entries.length, target: profile.mealsPerDay, morningMinutes: morning, morningUnknown, nutritionCount, nutrition });
+    daily.push({ day, meals: entries.length, target: profile.mealsPerDay, morningMinutes: morning, morningUnknown, morning_meals:morningMeals,
+      planned_morning_minutes:morningMeals.every(row=>row.planned_morning_minutes!=null) ?
+        morningMeals.reduce((sum,row)=>sum+row.planned_morning_minutes,0) : null,
+      effective_morning_minutes:morningMeals.every(row=>row.effective_morning_minutes!=null) ? morning : null,
+      morning_conditional:morningMeals.some(row=>row.evening_prep_required && row.evening_prep_status!=="ready"), nutritionCount, nutrition });
   }
 
   const end = isoAdd(week, 6);
@@ -331,12 +341,47 @@ export function dashboardLayout(profile) {
   return [...saved,...Object.keys(dashboardWidgets).filter(key=>!selected.has(key)).map(key=>({key,visible:true}))];
 }
 
+export function recipeTimeMeta(recipe) {
+  return Object.fromEntries(["minutes","activeMinutes","morningMinutes","eveningInstructions"]
+    .filter(key=>recipe[key]!=null).map(key=>[key,recipe[key]]));
+}
+
+export function mealMorningTime(meal, base, registry, date, slot, today, siblings = {}) {
+  const meta = meal.meta ?? {};
+  const current = !meal.recipeSteps && meal.customRecipeId &&
+    registry.recipes?.find(recipe=>recipe.id===meal.customRecipeId);
+  const legacy = current && meta.minutes===current.minutes &&
+    legacyRecipeMatch({...meal, customRecipeId:undefined}, [], [current]);
+  const timing = {...recipeTimeMeta(base ?? legacy ?? {}), ...meta};
+  const total = timing.minutes ?? null;
+  const evening = timing.eveningInstructions ?? null;
+  const planned = evening ? timing.morningMinutes ?? null : total;
+  const previous = isoAdd(date,-1);
+  const portions = meta.portions ?? 1;
+  const recipeId = meal.customRecipeId || meal.recipe;
+  const sharedRecipe = recipeId && Object.entries(siblings).some(([index, other])=>
+    String(index)!==String(slot) && !other.skipped && (other.customRecipeId || other.recipe)===recipeId);
+  const task = evening && (registry.prep ?? []).find(task=>task.useOn===date &&
+    task.prepOn===previous && (task.deadline ?? task.useOn)>=date && task.portions>=portions &&
+    (task.status==="ready" || task.status==="planned") &&
+    (task.plannedMeal ? task.plannedMeal===date+"-"+slot :
+      recipeId && !sharedRecipe && task.recipeId===recipeId));
+  const status = !evening ? "not_required" : task?.status==="ready" ? "ready" :
+    today>=date ? "unconfirmed" : task?.status==="planned" ? "planned" : "unlinked";
+  const effective = status==="ready" ? planned ?? total : total;
+  return {total_minutes:total, active_minutes:timing.activeMinutes ?? null,
+    morning_minutes:planned, planned_morning_minutes:planned, effective_morning_minutes:effective,
+    evening_prep_required:Boolean(evening), evening_instructions:evening, evening_prep_status:status,
+    morning_time_unknown:effective===null || planned===null,
+    time_source:legacy ? "legacy_recipe_estimate" : base && meta.minutes==null ? "built" : total===null ? "unknown" : "snapshot"};
+}
+
 export function customRecipeMeal(recipe, products, portions) {
   return {
     recipe: "", customRecipeId: recipe.id, name: recipe.name,
     ingredients: recipe.ingredients.map(({name, quantity, unit}) => [name, amount(quantity * portions / recipe.servings), unit]),
     recipeSteps: recipe.steps, ...(recipe.stepTips ? {recipeStepTips: recipe.stepTips} : {}),
-    meta: {portions, minutes: recipe.minutes, portable: recipe.portable,
+    meta: {portions, ...recipeTimeMeta(recipe), portable: recipe.portable,
       nutrition: completeRecipeNutrition(recipe, products, portions)}
   };
 }

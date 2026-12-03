@@ -160,6 +160,14 @@ function dashboard(ctx) {
 
 }
 
+function morningSummary(day, limit) {
+  const effective = day.effective_morning_minutes;
+  return `<p class="muted">Czas poranny · ${effective===null ? "nieustalony" : effective+" / "+limit+" min"}${day.morning_conditional ?
+    " · warunkowo "+(day.planned_morning_minutes ?? "—")+" min po przygotowaniu wieczorem" :
+    effective!==null && day.morning_meals.some(row=>row.evening_prep_status==="ready") ?
+    " · przygotowanie wieczorne wykonane" : ""}</p>`;
+}
+
 function todayCard(ctx, date) {
   const day=ctx.analysis.daily.findIndex(d=>d.day===date);
   const entries=ctx.plan.days[day] || {};
@@ -172,7 +180,7 @@ function todayCard(ctx, date) {
     return `<li><details><summary>${h(label)} · <strong>${h(meal.name)}</strong></summary><ul>${ingredients.map(v=>Array.isArray(v)?v:[v.name,v.quantity,v.unit]).map(([n,q,u])=>"<li>"+h(n)+" · "+h(qty(q))+" "+h(u)+"</li>").join("")}</ul><ol>${(recipe?.steps||[]).map(t=>"<li>"+h(t)+"</li>").join("")}</ol></details></li>`;
   });
   const prep=ctx.registry.prep.filter(t=>t.status!=="used" && [t.prepOn,t.useOn].includes(date));
-  return card(date===ctx.today?"Dzisiaj":dayLabel(date),list(meals,"") + (prep.length?"<h3>Meal prep</h3>"+list(prep.map(t=>row(t.name,t.portions+" porcji")),""):""));
+  return card(date===ctx.today?"Dzisiaj":dayLabel(date),morningSummary(ctx.analysis.daily[day],ctx.registry.profile.morningMinutes)+list(meals,"") + (prep.length?"<h3>Meal prep</h3>"+list(prep.map(t=>row(t.name,t.portions+" porcji")),""):""));
 }
 
 function consumedNutritionCard(ctx) {
@@ -204,7 +212,7 @@ function calendar(ctx) {
       return meal?[row(label,meal.name+(meal.skipped?" · Pominięte":"")+(mealLocked(ctx.registry,item.day,slot)?" · Zablokowane":""))]:[];
     }),"Brak posiłków."),action("Otwórz dzień","open-plan-day",{value:index}))
   ).join("")+"</div>";
-  return heading + `<div class="days" role="group" aria-label="Dni tygodnia">${ctx.analysis.daily.map((item, index) =>
+  return heading + morningSummary(day,data.morningMinutes) + `<div class="days" role="group" aria-label="Dni tygodnia">${ctx.analysis.daily.map((item, index) =>
     `<button class="day" type="button" data-action="day" data-value="${index}" aria-pressed="${index === ctx.day}" aria-label="${shortDays[index]} ${dayLabel(item.day)}">
       <span>${shortDays[index]}</span><b>${Number(item.day.slice(-2))}</b><small>${item.meals}/${item.target}</small></button>`).join("")}</div>` +
     `<div class="grid two">` + card(dayLabel(day.day), list(shownSlots.map(({ slot, index }) => {

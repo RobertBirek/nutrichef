@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker from "../dist/server/index.js";
 import { testDatabase } from "./database.mjs";
-import { plannerNotices, recipeForMeal, remainingTimerSeconds, comparePackages, analyze, isoAdd, profileDefaults, stockDeadline } from "../public/domain.js";
+import { mealMorningTime, customRecipeMeal, plannerNotices, recipeForMeal, remainingTimerSeconds, comparePackages, analyze, isoAdd, profileDefaults, stockDeadline } from "../public/domain.js";
 
 const week = "2026-11-30";
 const apiWeek = "/api/weeks/" + week;
@@ -1110,6 +1110,64 @@ test("NC-001: podgląd migracji, kontrola rewizji, jednoznaczność i kopia zapa
     registry_revision:0,calendar_revision:0},"nc001_restore");
   assert.equal(restore.status,200);
   assert.equal((await request(apiWeek,"GET",undefined,"nc001_restore")).data.state.days[0][2].customRecipeId,created.record.id);
+});
+
+test("NC-002: poranny bilans, wykonane przygotowanie i pominięty posiłek", () => {
+  const date="2026-12-03", id="recipe-bars";
+  const recipe={id,name:"Batoniki",minutes:40,activeMinutes:10,morningMinutes:1,
+    eveningInstructions:"Upiecz wieczorem.",ingredients:[],steps:["Upiecz."],servings:1,portable:true};
+  const bars=customRecipeMeal(recipe,[],1);
+  const breakfast=minutes=>({name:"Śniadanie",ingredients:[],meta:{portions:1,minutes,portable:true}});
+  const prep={recipeId:id,prepOn:"2026-12-02",useOn:date,deadline:date,portions:1,status:"ready"};
+  const registry={profile:profileDefaults,prep:[prep],products:[],stocks:[],receipts:[],recipes:[recipe]};
+  const run=(a,b)=>analyze(week,{budget:400,items:[],days:{3:{0:a,1:b}}},registry,[],date);
+  assert.equal(run(breakfast(5),breakfast(8)).daily[3].morningMinutes,13);
+  const result=run(breakfast(10),bars);
+  assert.equal(result.daily[3].effective_morning_minutes,11);
+  assert.equal(result.warnings.some(w=>w.day===date && w.code==="morning"),false);
+  assert.equal(run(breakfast(10),{...bars,skipped:true}).daily[3].morningMinutes,10);
+  assert.equal(run(breakfast(10),{name:"Bez czasu"}).daily[3].effective_morning_minutes,null);
+  assert.equal(mealMorningTime({...bars,meta:{...bars.meta,morningMinutes:0}},null,registry,date,1,date).effective_morning_minutes,0);
+  recipe.morningMinutes=5;
+  assert.equal(mealMorningTime(bars,null,registry,date,1,date).effective_morning_minutes,1);
+});
+
+test("NC-002: gotowość wymaga stabilnego powiązania, daty i dostępnej porcji", () => {
+  const date="2026-12-03";
+  const meal={name:"Batoniki",customRecipeId:"bars",meta:{portions:1,minutes:40,morningMinutes:1,eveningInstructions:"Upiecz."}};
+  const prep={name:meal.name,recipeId:"bars",prepOn:"2026-12-02",useOn:date,deadline:date,portions:1,status:"ready"};
+  const evaluate=(task,today=date)=>mealMorningTime(meal,null,{prep:[task]},date,1,today);
+  for(const task of [{...prep,status:"used"},{...prep,deadline:"2026-12-02"},{...prep,portions:0},
+    {...prep,recipeId:undefined},{...prep,useOn:"2026-12-04"}]) {
+    const result=evaluate(task);
+    assert.equal(result.planned_morning_minutes,1);
+    assert.equal(result.effective_morning_minutes,40);
+    assert.equal(result.evening_prep_status,"unconfirmed");
+  }
+  assert.equal(evaluate({...prep,status:"planned"},"2026-12-02").evening_prep_status,"planned");
+  assert.equal(evaluate({...prep,recipeId:undefined,plannedMeal:date+"-1"}).effective_morning_minutes,1);
+});
+
+test("NC-002: get_week i get_overview zwracają spójne czasy bez zmian w Meal prep",async()=>{
+  const who="nc002_mcp", date="2026-12-03";
+  const recipe={name:"Batoniki testowe",servings:1,minutes:40,activeMinutes:10,morningMinutes:1,
+    eveningInstructions:"Upiecz wieczorem.",portable:true,addedAlcohol:false,
+    ingredients:[{name:"Owies",quantity:50,unit:"g"}],steps:["Upiecz."]};
+  const save=(collection,record,expected_revision)=>tool("write_registry",
+    {collection,record,expected_revision,operation:"upsert"},who);
+  const created=await save("recipes",recipe,0);
+  assert.ok(created.record?.id);
+  await request(apiWeek,"PUT",{revision:0,state:{budget:400,items:[],
+    days:{3:{0:{recipe:"",name:"Jajecznica",ingredients:[],meta:{portions:1,minutes:10}}}}}},who);
+  await tool("schedule_recipe",{week,date,meal:"drugie_sniadanie",recipe_id:created.record.id,servings:1,expected_revision:1},who);
+  await save("prep",{name:recipe.name,prepOn:"2026-12-02",useOn:date,deadline:date,portions:1,
+    minutes:40,location:"fridge",status:"ready",recipeId:created.record.id},1);
+  const before=await tool("get_registry",{collection:"prep"},who);
+  const menu=(await tool("get_week",{week},who)).menu;
+  assert.equal(menu.find(row=>row.meal==="drugie_sniadanie").effective_morning_minutes,1);
+  const overview=await tool("get_overview",{week},who);
+  assert.equal(overview.daily.find(row=>row.day===date).effective_morning_minutes,11);
+  assert.deepEqual(await tool("get_registry",{collection:"prep"},who),before);
 });
 
 test("przekroczenie budżetu przez całe opakowanie blokuje zatwierdzenie planu", async () => {

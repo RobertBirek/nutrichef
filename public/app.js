@@ -1,7 +1,7 @@
 import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -563,9 +563,9 @@ function mealValues(values, prior) {
   if (type === "built") {
     const recipe = built.find(value => value.id === recipeId);
     if (!recipe) throw new Error("Przepis już nie jest dostępny.");
-    if (portions === 1) return { recipe: recipe.id, name: recipe.name, meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
+    if (portions === 1) return { recipe: recipe.id, name: recipe.name, meta: { ...recipeTimeMeta(recipe), portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
     return { recipe: recipe.id, name: recipe.name, ingredients: recipe.ingredients.map(([name, quantity, unit]) => [name, amount(quantity * portions), unit]),
-      meta: { minutes: recipe.minutes, portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
+      meta: { ...recipeTimeMeta(recipe), portions, portable: recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.data.products,portions) } };
   }
   if (type === "custom") {
     const recipe = registry.data.recipes.find(value => value.id === recipeId);
@@ -676,6 +676,13 @@ function updateShoppingMeasure(formNode, productChanged=false) {
   purchaseUnit.setCustomValidity(purchaseQuantity.value && !value ? "Wybierz jednostkę i podaj prawidłową ilość." : "");
 }
 
+function recipeTimeDetails(timing) {
+  const values = [["Całkowity",timing.total_minutes],["Aktywny",timing.active_minutes],
+    ["Rano po przygotowaniu",timing.planned_morning_minutes]];
+  return `<p class="muted">${values.map(([label,value])=>label+" · "+(value==null?"—":value+" min")).join(" / ")}</p>
+    ${timing.evening_instructions ? `<p>Wieczorem · ${h(timing.evening_instructions)}</p>` : ""}`;
+}
+
 function recipeDetails(type, id) {
   const recipe = (type === "built" ? built : registry.data.recipes).find(item => item.id === id);
   const ingredients = recipe.ingredients.map(value => Array.isArray(value) ? { name: value[0], quantity: value[1], unit: value[2] } : value);
@@ -683,7 +690,7 @@ function recipeDetails(type, id) {
   const nutrition=report.total?"<p>Na porcję · "+h(Object.entries(report.total).map(([key,value])=>
     qty(value)+" "+nutritionFields.find(item=>item[0]===key)[1]).join(" · "))+"</p>":"<p>Brak danych odżywczych.</p>";
   const missing=report.missing.length?"<p>Brak danych dla: "+h(report.missing.map(item=>item.name+" ("+item.unit+")").join(", "))+"</p>":"";
-  showDialog(recipe.name, `<div class="recipe-art-detail">${recipeArt(recipe,type)}</div><p class="muted">${recipe.minutes} min · ${recipe.servings || 1} porcji${recipe.rating ? " · ocena " + recipe.rating + "/5" : ""}</p>
+  showDialog(recipe.name, recipeTimeDetails({total_minutes:recipe.minutes,active_minutes:recipe.activeMinutes,planned_morning_minutes:recipe.morningMinutes ?? (!recipe.eveningInstructions ? recipe.minutes : null),evening_instructions:recipe.eveningInstructions}) + `<div class="recipe-art-detail">${recipeArt(recipe,type)}</div><p class="muted">${recipe.minutes} min · ${recipe.servings || 1} porcji${recipe.rating ? " · ocena " + recipe.rating + "/5" : ""}</p>
     <h3 class="section-title">Składniki</h3><ul>${ingredients.map(item => `<li>${h(item.name)} · ${h(qty(item.quantity))} ${h(item.unit)}</li>`).join("")}</ul>
     <h3 class="section-title">Przygotowanie</h3><ol>${recipe.steps.map(step => '<li>' + h(step) + '</li>').join("")}</ol>
     ${recipe.allergens ? `<p class="muted">Alergeny · ${h(recipe.allergens)}</p>` : ""}${recipe.notes ? `<p>${h(recipe.notes)}</p>` : ""}
@@ -1377,7 +1384,11 @@ document.addEventListener("click", event => {
     const recipe = recipeForMeal(meal, built, registry.data.recipes);
     const ingredients = meal?.ingredients ?? recipe?.ingredients ?? [];
     if (!meal) return;
-    showDialog(meal.name, `<div class="recipe-art-detail">${recipe ? recipeArt(recipe, meal.recipe ? "built" : "custom") : ""}</div>
+    const timing = mealMorningTime(meal,built.find(row=>row.id===meal.recipe),registry.data,isoAdd(settings.week,settings.day),data.slot,today,active().state.days[settings.day]);
+    const prepStatus = {ready:"wykonane",planned:"zaplanowane",unconfirmed:"niepotwierdzone",unlinked:"brak powiązania"};
+    showDialog(meal.name, recipeTimeDetails(timing) +
+      (timing.evening_prep_required ? "<p>Przygotowanie wieczorne · "+prepStatus[timing.evening_prep_status]+"</p>" : "") +
+      `<div class="recipe-art-detail">${recipe ? recipeArt(recipe, meal.recipe ? "built" : "custom") : ""}</div>
       <h3>Składniki</h3><ul>${ingredients.map(item => {
         const [name, quantity, unit] = Array.isArray(item) ? item : [item.name, item.quantity, item.unit];
         return `<li>${h(name)} · ${h(qty(quantity))} ${h(unit)}</li>`;
@@ -1538,14 +1549,16 @@ function cookingRows(day,slot,portions) {
 function swapOptions(slot) {
   const ctx=context(), day=settings.day, current=ctx.plan.days[day]?.[slot];
   const other=ctx.plan.days[day]?.[1-slot];
-  const otherMinutes=other?.meta?.minutes ?? built.find(r=>r.id===other?.recipe)?.minutes;
+  const date=isoAdd(ctx.week,day);
+  const otherMinutes=other && !other.skipped ? mealMorningTime(other,built.find(r=>r.id===other.recipe),ctx.registry,date,1-slot,today).planned_morning_minutes : 0;
   const candidates=[...registry.data.recipes.map(r=>({r,type:"custom"})),...built.map(r=>({r,type:"built"}))];
   const basePlan=structuredClone(ctx.plan);
   delete (basePlan.days[day]??={})[slot];
   const base=analyze(ctx.week,basePlan,ctx.registry,built,today);
   return candidates.filter(({r})=>r.name!==current?.name && !r.addedAlcohol &&
     !(day<5 && slot===1 && ctx.registry.profile.portableWeekdays && r.portable!==true) &&
-    !(slot<2 && (r.minutes+(otherMinutes||0)>ctx.registry.profile.morningMinutes))).map(({r,type})=>{
+    !(slot<2 && (otherMinutes==null || (r.eveningInstructions ? r.morningMinutes : r.minutes)==null ||
+      (r.eveningInstructions ? r.morningMinutes : r.minutes)+otherMinutes>ctx.registry.profile.morningMinutes))).map(({r,type})=>{
       const ingredients=r.ingredients.map(v=>Array.isArray(v)?v:[v.name,amount(v.quantity/r.servings),v.unit]);
       const state=structuredClone(basePlan);
       state.days[day][slot]={name:r.name,recipe:"",ingredients};
@@ -2183,9 +2196,9 @@ async function showTomorrowWorkflow() {
   let minutes=0, unknown=0;
   for (const [slot,entry] of Object.entries(snapshot.state.days[day] ?? {})) {
     if (entry.skipped) continue;
-    const recipe=recipeForMeal(entry,built,registry.data.recipes);
-    const task=recipe?.eveningInstructions;
-    const time=task && recipe.morningMinutes!=null ? recipe.morningMinutes : entry.meta?.minutes ?? recipe?.minutes;
+    const timing=mealMorningTime(entry,built.find(row=>row.id===entry.recipe),registry.data,tomorrow,slot,today,snapshot.state.days[day]);
+    const task=timing.evening_instructions;
+    const time=timing.effective_morning_minutes;
     if (task) evening.push(entry.name+" · "+task);
     const line=slots[slot]+" · "+entry.name+(time==null?" · czas nieustalony":" · "+time+" min");
     if (Number(slot)<2) {

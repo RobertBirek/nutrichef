@@ -175,7 +175,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.38.1",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.39.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -327,7 +327,7 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
   check(start>=today && offset>=0 && offset+days<=7,"Wybierz przyszłe dni w obrębie tygodnia, włącznie z dzisiejszym.");
   const candidates=[
     ...recipes.map(recipe=>({...recipe, entry:{recipe:recipe.id,name:recipe.name,
-      meta:{portions:1,minutes:recipe.minutes,portable:recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.products,1)}}})),
+      meta:{portions:1,...recipeTimeMeta(recipe),portable:recipe.portable ?? null,nutrition:completeRecipeNutrition(recipe,registry.products,1)}}})),
     ...registry.recipes.filter(recipe=>!recipe.addedAlcohol).slice(0,40).map(recipe=>({...recipe,
       entry:customRecipeMeal(recipe, registry.products, 1)}))
   ].filter(recipe=> recipePreference(registry.profile,recipe,recipesById.get(recipe.id)?.name===recipe.name ? "built" : "custom")!=="exclude" && (recipe.ingredients||[]).every(value=>ingredientAllowed(registry,Array.isArray(value)?{name:value[0]}:value)));
@@ -346,19 +346,21 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
     for(const slot of order) {
       if(slots[slot]) continue;
       const other=slots[1-slot];
-      const otherMinutes=other?.meta?.minutes ?? recipesById.get(other?.recipe)?.minutes;
+      const date=isoAdd(week,day);
+      const otherMinutes=other && !other.skipped ? mealMorningTime(other,recipesById.get(other.recipe),registry,date,1-slot,today).planned_morning_minutes : 0;
       const budgetOptions=[];
       let eligible=0;
       for(const recipe of candidates) {
         if(slot===1 && day<5 && profile.portableWeekdays && recipe.portable!==true) continue;
-        if(slot<2 && ((other && otherMinutes==null) || recipe.minutes+(otherMinutes||0)>profile.morningMinutes)) continue;
+        const timing=mealMorningTime(recipe.entry,recipesById.get(recipe.entry.recipe),registry,date,slot,today);
+        if(slot<2 && (otherMinutes==null || timing.planned_morning_minutes==null ||
+          timing.planned_morning_minutes+otherMinutes>profile.morningMinutes)) continue;
         eligible++;
         slots[slot]=recipe.entry;
         const result=analyzeAcrossWeeks(week,plan,registry,recipes,today,earlierWeeks);
         const {actual, estimatedPurchases, unknownCosts}=result.budget;
         if(actual+estimatedPurchases>plan.budget) continue;
         const gaps=result.ingredientBalance.filter(row=>row.toBuyForMeals>0).length;
-        const date=isoAdd(week,day);
         const stockProductsUsed=new Set(result.reservations.filter(lot=>
           lot.allocations.some(row=>row.day===date && row.slot===slot)).map(lot=>stockProducts.get(lot.id))).size;
         const preferences=priority==="time"?[recipe.minutes]:priority==="stock"?[-stockProductsUsed]:[];
@@ -383,7 +385,7 @@ function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommen
       if(chosen) {
         slots[slot]=chosen.recipe.entry;
         countRecipe(chosen.recipe.name);
-        recommendations.push({date:isoAdd(week,day),slot,...mealRecipeFields(chosen.recipe.entry),minutes:chosen.recipe.minutes,stock_products:chosen.stockProductsUsed});
+        recommendations.push({date:isoAdd(week,day),slot,...mealRecipeFields(chosen.recipe.entry),minutes:chosen.recipe.minutes,...mealMorningTime(chosen.recipe.entry,recipesById.get(chosen.recipe.entry.recipe),registry,date,slot,today),stock_products:chosen.stockProductsUsed});
       }
       else unfilled.push({date:isoAdd(week,day),slot,
         reason:eligible ? "budget" : candidates.length && slot<2 ? "breakfast_rules" : "no_recipe"});
