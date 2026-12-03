@@ -107,6 +107,13 @@ function hydrationCheckAlcohol(registry,name,status) {
   check(status!=="contains" && ingredientAllowed(registry,{name}),"Napój lub dodatek zawiera wykluczony alkohol.");
 }
 
+function hydrationCheckProduct(registry,id,unit,unitMessage) {
+  const product=productFor(registry,id);
+  check(product.unit===unit,unitMessage);
+  hydrationCheckAlcohol(registry,product.name,product.addedAlcohol?"contains":"unknown");
+  return product;
+}
+
 function hydrationMix(snapshot,volume,additions) {
   const remaining=volume-additions.reduce((sum,row)=>sum+(row.unit==="ml"?row.quantity:0),0);
   check(remaining>=0,"Objętość dodatków przekracza objętość napoju.");
@@ -149,16 +156,17 @@ async function hydrationCreateEntry(db,user,registry,catalog,input,prior,id,sour
     const entry=input.beverage_id ? catalog.find(row=>row.id===input.beverage_id && row.active!==false) :
       {name:input.name,category:input.category ?? "other",alcohol_status:"unknown"};
     check(entry,"Nieznany lub nieaktywny napój.");
-    const product=entry.product_id && productFor(registry,entry.product_id);
+    const product=entry.product_id && hydrationCheckProduct(registry,entry.product_id,"ml","Napój wymaga produktu w ml.");
     snapshot={...entry,nutrition_per_100_ml:product ? product.nutrition : entry.nutrition_per_100_ml,
       nutrition_source:product ? "kartoteka" : entry.nutrition_source};
+  } else if (snapshot.product_id) {
+    hydrationCheckProduct(registry,snapshot.product_id,"ml","Napój wymaga produktu w ml.");
   }
   hydrationCheckAlcohol(registry,snapshot.name,snapshot.alcohol_status);
-  const additions=same(input.additions,prior?.input.additions) && prior ? prior.additions : (input.additions ?? []).map(row=>{
-    const product=productFor(registry,row.product_id);
-    check(product.unit===row.unit,"Dodatek ma inną jednostkę w kartotece.");
-    hydrationCheckAlcohol(registry,product.name,product.addedAlcohol?"contains":"unknown");
-    return {...row,name:product.name,nutrition:product.nutrition ?? null};
+  const reuseAdditions=prior && same(input.additions,prior.input.additions);
+  const additions=(input.additions ?? []).map((row,index)=>{
+    const product=hydrationCheckProduct(registry,row.product_id,row.unit,"Dodatek ma inną jednostkę w kartotece.");
+    return reuseAdditions ? prior.additions[index] : {...row,name:product.name,nutrition:product.nutrition ?? null};
   });
   const result=hydrationMix(snapshot,input.volume_ml,additions);
   if(input.caffeine) result.caffeine=input.caffeine;
@@ -386,7 +394,7 @@ async function hydrationCall(db,user,name,args,source="mcp") {
   if(name==="write_beverage") {
     const item=args.beverage,id=args.id ?? crypto.randomUUID();
     hydrationCheckAlcohol(registry.data,item.name,item.alcohol_status);
-    if(item.product_id) check(productFor(registry.data,item.product_id).unit==="ml","Napój wymaga produktu w ml.");
+    if(item.product_id) hydrationCheckProduct(registry.data,item.product_id,"ml","Napój wymaga produktu w ml.");
     changes.push({kind:"beverage",id,before:await hydrationRead(db,user,"beverage",id),after:{...item,id}});
   } else if(name==="update_hydration_settings") {
     const item=args.settings,id=item.effective_on;

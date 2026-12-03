@@ -2274,3 +2274,48 @@ test("NC-004A potwierdzony rozchód napoju chroni zarezerwowaną partię",async(
   assert.equal((await f.record(1,"available",[{...input,volume_ml:20}])).revision,2);
   assert.equal((await f.call("get_registry",{collection:"stocks"})).records.find(row=>row.id===lot.record.id).quantity,80);
 });
+
+test("NC-004A-R1: powiązany produkt i dodatki są sprawdzane bez zmiany historii",async()=>{
+  const f=hydrationFixture("hydration_alcohol_audit");
+  const save=(name,addedAlcohol,expected_revision,id)=>f.call("write_registry",{
+    collection:"products",operation:"upsert",expected_revision,...(id?{id}:{}),
+    record:{name,unit:"ml",kind:"durable",addedAlcohol}
+  });
+  const blocked=(await save("Produkt X",true,0)).record;
+  const base=(await save("Produkt Y",false,1)).record;
+  const addition=(await save("Produkt Z",false,2)).record;
+  const definition={name:"Napój testowy",category:"other",default_ml:200,alcohol_status:"none"};
+  const define=(version,key,product_id)=>f.mutate("write_beverage",version,key,{beverage:{...definition,product_id}});
+  const before=await f.call("list_beverages");
+  const refusedDefine=await define(0,"blocked_base",blocked.id);
+  const afterRefusal=await f.call("list_beverages");
+  const allowed=await define(afterRefusal.revision,"allowed_base",base.id);
+  const beverage=allowed.records[0].id;
+  const add=product=>[{product_id:product.id,quantity:30,unit:"ml"}];
+  const normal=f.input(beverage,200,{additions:add(addition)});
+  const historical=await f.record(allowed.revision,"history",[normal]);
+  const planned=await f.record(historical.revision,"plan",[{...normal,status:"planned"}]);
+  const journal=()=>f.call("get_beverage_intake",{start:hydrationPast});
+  const checkpoint=await journal();
+  const refusedAdd=await f.record((await journal()).revision,"blocked_add",[{...normal,additions:add(blocked)}]);
+  assert.equal((await save(base.name,true,3,base.id)).revision,4);
+  const refusedRecord=await f.record((await journal()).revision,"blocked_record",[normal]);
+  const refusedConfirmation=await f.mutate("update_beverage_intake",(await journal()).revision,"blocked_confirmation",{
+    id:planned.records[0].id,changes:{status:"drunk"}
+  });
+  assert.equal((await save(base.name,false,4,base.id)).revision,5);
+  assert.equal((await save(addition.name,true,5,addition.id)).revision,6);
+  const refusedChangedAdd=await f.record((await journal()).revision,"changed_add",[normal]);
+  const refusedCachedAdd=await f.mutate("update_beverage_intake",(await journal()).revision,"cached_add",{
+    id:planned.records[0].id,changes:{status:"drunk"}
+  });
+  assert.deepEqual([refusedDefine,refusedAdd,refusedRecord,refusedConfirmation,refusedChangedAdd,refusedCachedAdd]
+    .map(result=>result.isError===true),[true,true,true,true,true,true]);
+  for(const rejected of [refusedDefine,refusedAdd,refusedRecord,refusedConfirmation,refusedChangedAdd,refusedCachedAdd])
+    assert.match(rejected.content[0].text,/alkohol/i);
+  assert.deepEqual(afterRefusal,before);
+  assert.deepEqual(await journal(),checkpoint);
+  const history=await f.call("get_hydration_report",{start:hydrationPast});
+  assert.equal(history.total_ml,200);
+  assert.deepEqual(history.days[0].last_entry,historical.records[0]);
+});
