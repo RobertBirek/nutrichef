@@ -178,7 +178,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.40.3",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.40.4",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -196,7 +196,7 @@ async function planningData(db,user,name,args) {
   const today=todayInPoland().toISOString().slice(0,10);
   const calendar=await readReservationCalendar(db,user,today);
   let source;
-  const copied=[];
+  const copied=[],copyWarnings=[];
   if(name==="simulate_copy_week") {
     weekDate(args.source_week);
     check(args.source_week!==week,"Wybierz inny tydzień docelowy.");
@@ -208,14 +208,11 @@ async function planningData(db,user,name,args) {
       if(date<today) continue;
       const target=proposed.days[day] ??= {};
       for(const [slot,meal] of Object.entries(entries)) {
-        const id=date+"-"+slot;
-        if(meal.skipped || target[slot] || mealLocked(registry.data,date,slot) ||
-          registry.data.cooks?.some(row=>row.id===id) || registry.data.mealConsumption?.some(row=>row.id===id)) continue;
-        target[slot]=structuredClone(meal);
-        copied.push({date,slot:Number(slot),name:meal.name});
+        const copy=copyMealToSlot(meal,target,registry.data,date,slot,copyWarnings);
+        if (copy) copied.push(copy);
       }
     }
-    check(copied.length,"Brak wolnych miejsc do skopiowania.");
+    check(copied.length || copyWarnings.length,"Brak wolnych miejsc do skopiowania.");
   }
   const recommendations=[];
   const priority=args.priority ?? "cost";
@@ -227,7 +224,7 @@ async function planningData(db,user,name,args) {
   const unfilled=name==="generate_menu"
     ? fillMenu(week,proposed,registry.data,today,calendar,args.start,args.days,priority,recommendations,weights)
     : name==="simulate_copy_day"
-      ? (copyPlanDay(proposed,week,args.source,args.destination),[])
+      ? (copied.push(...copyPlanDay(proposed,registry.data,week,args.source,args.destination,copyWarnings)),[])
       : name==="simulate_move_meal"
         ? (movePlanMeal(proposed,registry.data,args),[])
         : source || !args.changes?[]:(applyMeals(proposed,week,args.changes),[]);
@@ -271,7 +268,11 @@ async function planningData(db,user,name,args) {
       analyzeAcrossWeeks(prepWeek,prepPlan,registry.data,recipes,today,tentativeCalendar),
       analyzeAcrossWeeks(prepWeek,prepPlan,candidateRegistry,recipes,today,tentativeCalendar))};
   });
-  mealPrep.batch_balance={ingredients:mealPrep.proposals.flatMap(row=>(row.task.batchIngredients ?? []).map(item=>({...item,key:row.key}))),
+  mealPrep.batch_balance={ingredients:mealPrep.proposals.flatMap(row=>(row.task.batchIngredients ?? []).map(item=>({
+    ...item,key:row.key,...(row.task.stockSettlement ? {
+      covered:settledPrepCoverage(row.task,item,row.required),additional:0
+    } : {})
+  }))),
     weeks:balanceRows};
   mealPrep.assignment_changes=reconcilePrepAssignments(week,old.state,state,registry.data).changes;
   mealPrep.morning=previewAnalysis.daily.map(row=>({day:row.day,
@@ -286,7 +287,8 @@ async function planningData(db,user,name,args) {
     conflicts.push(error.message);
   }
   if(!args.meal_prep_only && analysis.budget.actual+analysis.budget.estimatedPurchases>state.budget) conflicts.push("Znane wydatki przekraczają limit budżetu.");
-  const warnings=[...analysis.warnings];
+  if (copyWarnings.length && !copied.length) conflicts.push("Żaden posiłek nie ma danych wystarczających do skopiowania.");
+  const warnings=[...analysis.warnings,...copyWarnings];
   if(analysis.budget.unknownCosts || analysis.budget.missingManualPrices) warnings.push({code:"unknown_prices",text:"Część zakupów nie ma znanej ceny."});
   if(unfilled.length) warnings.push({code:"unfilled",text:"Brak pasujących przepisów dla "+unfilled.length+" pozycji."});
   const coverage=name==="generate_menu"?menuCoverage(week,args.start,args.days,old.state,registry.data.profile.mealsPerDay,recommendations,unfilled):null;
@@ -568,16 +570,36 @@ async function mealLocksAction(db,user,name,args) {
   return {revision:snapshot.revision+1,week_revision:plan.revision,locked:args.locked};
 }
 
-function copyPlanDay(plan,week,source,destination) {
+function copyMealToSlot(meal, target, registry, date, slot, warnings) {
+  const key=date+"-"+slot;
+  if (meal.skipped || target[slot] || mealLocked(registry,date,slot) ||
+      registry.cooks?.some(row=>row.id===key) || registry.mealConsumption?.some(row=>row.id===key)) return null;
+  if (meal.meta?.preparedPortion &&
+      (!(meal.ingredients?.length || recipesById.get(meal.recipe)?.ingredients?.length) ||
+        (!meal.recipeSteps?.length && !recipesById.has(meal.recipe)))) {
+    warnings.push({code:"copy_prepared_meal_missing_recipe",day:date,slot:Number(slot),
+      text:"Pominięto „"+meal.name+"”: brak pełnego zapisu receptury i gramatur gotowej porcji."});
+    return null;
+  }
+  const copy=structuredClone(meal);
+  if (copy.meta) delete copy.meta.preparedPortion;
+  target[slot]=copy;
+  return {date,slot:Number(slot),name:meal.name};
+}
+
+function copyPlanDay(plan,registry,week,source,destination,warnings) {
   const monday=weekDate(week);
   const included=date=>Math.round((utcDay(date)-monday)/86400000);
   const from=included(source),to=included(destination);
   check(from>=0 && from<7 && to>=0 && to<7 && from!==to,"Wskaż dwa różne dni tego tygodnia.");
   const sourceMeals=plan.days[from] || {};
   const targetMeals=plan.days[to] ??= {};
-  const copied=Object.entries(sourceMeals).filter(([slot,entry])=>!entry.skipped && !targetMeals[slot]);
-  check(copied.length,"Brak posiłków do skopiowania na wolne miejsca.");
-  for(const [slot,entry] of copied) targetMeals[slot]=structuredClone(entry);
+  const copied=Object.entries(sourceMeals).flatMap(([slot,entry])=>{
+    const copy=copyMealToSlot(entry,targetMeals,registry,destination,slot,warnings);
+    return copy ? [copy] : [];
+  });
+  check(copied.length || warnings.length,"Brak posiłków do skopiowania na wolne miejsca.");
+  return copied;
 }
 
 function movePlanMeal(plan,registry,args) {

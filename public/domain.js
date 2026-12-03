@@ -65,16 +65,23 @@ export function comparePackages(quantity, product, observed) {
   }).sort((a,b)=>(a.cost??Infinity)-(b.cost??Infinity) || a.remaining-b.remaining || a.count-b.count || a.size-b.size);
 }
 
+export function settledPrepCoverage(task, ingredient, portions) {
+  return amount(ingredient.full*portions/task.portions);
+}
+
 export function mealIngredientsAfterPrep(ingredients,meal,day,slot,registry) {
     const key=(name,unit)=>matchProduct(registry.products,name,unit)?.id ?? nameKey(name)+"|"+unit;
     const credits=new Map();
     for (const task of registry.prep ?? []) {
-      const target=task.targets.find(row=>row.meal===day+"-"+slot && row.snapshot===prepMealSnapshot(meal));
+      const target=task.targets?.find(row=>row.meal===day+"-"+slot && row.snapshot===prepMealSnapshot(meal));
       if (!target) continue;
       const assigned=task.targets.reduce((sum,row)=>sum+row.portions,0);
-      for (const row of task.batchIngredients) {
+      if (task.stockSettlement && assigned+(task.consumedPortions ?? 0)>task.portions) continue;
+      for (const row of task.batchIngredients ?? []) {
         const id=key(row.name,row.unit);
-        credits.set(id,amount((credits.get(id) ?? 0)+amount(row.covered*target.portions/assigned)));
+        // The settled batch records actual consumption. Its active targets determine current coverage.
+        const coverage=task.stockSettlement ? settledPrepCoverage(task,row,target.portions) : row.covered*target.portions/assigned;
+        credits.set(id,amount((credits.get(id) ?? 0)+amount(coverage)));
       }
     }
     return ingredients.flatMap(value=>{

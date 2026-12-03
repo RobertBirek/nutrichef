@@ -33,7 +33,7 @@ function reconcilePrepAssignments(week, previous, proposed, registry) {
     if (targets.length===task.targets.length) return task;
     const assigned=task.targets.reduce((sum,row)=>sum+row.portions,0);
     const retained=targets.reduce((sum,row)=>sum+row.portions,0);
-    const batchIngredients=(task.batchIngredients ?? []).map(row=>{
+    const batchIngredients=task.stockSettlement ? task.batchIngredients : (task.batchIngredients ?? []).map(row=>{
       const covered=amount(row.covered*retained/assigned);
       return {...row,covered,additional:amount(row.full-covered)};
     });

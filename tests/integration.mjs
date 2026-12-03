@@ -1537,3 +1537,174 @@ test("awaria zapisu historii cofa plan i klucz zatwierdzenia", async () => {
   assert.equal((await request(apiWeek, "GET", undefined, owner)).data.revision, 1);
   assert.equal((await tool("get_history", {}, owner)).events.length, 1);
 });
+
+async function finalAuditFixture(owner, {withSpare=false, withUsed=false, withSnapshot=false, shared=false}={}) {
+  const {week:current}=await tool("get_week",{},owner);
+  const target=isoAdd(current,7), path="/api/weeks/"+target;
+  const save=(record,expected_revision)=>tool("write_registry",
+    {collection:"recipes",operation:"upsert",record,expected_revision},owner);
+  const batch=(await save({name:"Partia testowa",servings:1,minutes:20,portable:true,addedAlcohol:false,
+    ingredients:[{name:"Mąka",quantity:100,unit:"g"}],steps:["Upiecz."]},0)).record;
+  const recipe=(await save({name:"Śniadanie testowe",servings:1,minutes:10,morningMinutes:1,eveningInstructions:"Upiecz wieczorem.",
+    prepDependencies:[{recipeId:batch.id,portions:1}],portable:true,addedAlcohol:false,
+    ingredients:[{name:"Mąka",quantity:100,unit:"g"}],steps:["Podaj."]},1)).record;
+  const meal=customRecipeMeal(recipe,[],1);
+  const extra=withSnapshot ? {2:{...meal,meta:{...meal.meta,preparedPortion:"audit-batch"}}} :
+    withSpare ? {2:{recipe:"",manual:true,name:"Historyczna resztka",ingredients:[],meta:{portions:1,preparedPortion:"audit-batch"}}} : {};
+  if (shared) extra[1]=meal;
+  assert.equal((await request(path,"PUT",{revision:0,state:{budget:400,items:[],days:{0:{0:meal,...extra}}}},owner)).status,200);
+  const {state}=fixtureDatabase.prepare("SELECT state FROM nutrichef_registry WHERE user_id=?").get(owner);
+  const registry=JSON.parse(state);
+  const task={id:"audit-batch",name:batch.name,origin:"generated",generationKey:"batch:"+target+":"+batch.id,recipeId:batch.id,
+    status:"ready",portions:withSpare?3:shared?2:1,...(withSpare?{consumedPortions:1}:{}),location:"fridge",
+    prepOn:isoAdd(target,-1),useOn:target,deadline:target,minutes:20,activeMinutes:null,instructions:"Upiecz.",
+    batchSnapshot:JSON.stringify([batch.id,batch.servings,batch.ingredients,batch.steps]),
+    stockSettlement:{key:"audit-preexisting",date:isoAdd(target,-1),lots:[{id:"old-lot",quantity:withSpare?300:shared?200:100}]},
+    batchIngredients:[{name:"Mąka",unit:"g",full:withSpare?300:shared?200:100,covered:shared?200:100,additional:withSpare?200:0}],
+    targets:[{meal:target+"-0",recipeId:recipe.id,portions:1,snapshot:prepMealSnapshot(meal)}]};
+  if (shared) task.targets.push({meal:target+"-1",recipeId:recipe.id,portions:1,snapshot:prepMealSnapshot(meal)});
+  registry.products.push({id:"audit-flour",name:"Mąka",unit:"g",kind:"durable",aliases:[]});
+  registry.stocks.push({id:"audit-stock",productId:"audit-flour",quantity:75,location:"pantry",availableOn:current});
+  registry.prep.push(task);
+  if (withUsed) registry.prep.push({id:"audit-used",name:"Wykorzystana partia",status:"used",portions:1,
+    location:"fridge",prepOn:isoAdd(target,-1),useOn:target,deadline:target,minutes:20});
+  fixtureDatabase.prepare("UPDATE nutrichef_registry SET revision=3,state=? WHERE user_id=?").run(JSON.stringify(registry),owner);
+  const getPrep=async()=>await tool("get_registry",{collection:"prep"},owner);
+  const skip=(skipped,week_revision,expected_revision)=>request("/api/workflow","POST",
+    {action:"set_meal_skipped",week:target,date:target,slot:0,skipped,week_revision,expected_revision},owner);
+  return {owner,target,path,recipe,task,getPrep,skip};
+}
+
+test("R2-T10a: ponowny przydział zwolnionej, wolnej porcji zachowuje rozchód surowca",async()=>{
+  const f=await finalAuditFixture("audit_restore_free");
+  assert.equal((await f.skip(true,1,3)).status,200);
+  assert.equal(prepPortionBalance((await f.getPrep()).records[0]).free,1);
+  assert.equal((await f.skip(false,2,4)).status,200);
+  const p=await tool("simulate_plan",{week:f.target,week_revision:3,expected_revision:4,meal_prep_only:true},f.owner);
+  const proposal=p.data.meal_prep.proposals.find(row=>row.reallocate);
+  assert.ok(proposal,JSON.stringify(p));
+  const result=await tool("commit_plan",{simulation_id:p.data.simulation_id,idempotency_key:"reassign",
+    confirm_storage:true,meal_prep:[{key:proposal.key}]},f.owner);
+  assert.equal(result.success,true,JSON.stringify(result));
+  const [task]=(await f.getPrep()).records;
+  assert.equal(task.targets.length,1);
+  assert.deepEqual(task.stockSettlement,f.task.stockSettlement);
+  const overview=await tool("get_overview",{week:f.target,view:"shopping"},f.owner);
+  assert.equal(overview.ingredientBalance.find(row=>row.name==="Mąka")?.required ?? 0,0,
+    "Ponowny przydział ma zachować pokrycie surowców już rozliczonych.");
+});
+
+test("R2-T10b: przywrócenie nie odzyskuje porcji wykorzystanej w innym posiłku",async()=>{
+  const f=await finalAuditFixture("audit_restore_taken");
+  assert.equal((await f.skip(true,1,3)).status,200);
+  const p=await tool("simulate_plan",{week:f.target,week_revision:2,expected_revision:4,
+    leftover:{id:f.task.id,date:f.target,slot:2}},f.owner);
+  assert.equal((await tool("commit_plan",{simulation_id:p.data.simulation_id,idempotency_key:"take"},f.owner)).success,true);
+  assert.equal((await f.skip(false,3,5)).status,200);
+  const overview=await tool("get_overview",{week:f.target},f.owner);
+  const preview=await tool("simulate_plan",{week:f.target,week_revision:4,expected_revision:5,meal_prep_only:true},f.owner);
+  assert.equal(preview.data.meal_prep.proposals.some(row=>row.reallocate),false);
+  assert.equal(overview.daily[0].morning_meals[0].evening_prep_status==="ready",false);
+  const [task]=(await f.getPrep()).records;
+  assert.equal(prepPortionBalance(task).free,0);
+  assert.equal(task.consumedPortions,1);
+});
+
+test("R2-T11a: przypisanie tej samej receptury na inny dzień nie kopiuje gotowości",async()=>{
+  const f=await finalAuditFixture("audit_copy_single",{withUsed:true});
+  const day=isoAdd(f.target,1);
+  const before=await f.getPrep();
+  const result=await tool("schedule_recipe",{week:f.target,date:day,meal:"sniadanie",recipe_id:f.recipe.id,servings:1,expected_revision:1},f.owner);
+  assert.equal(result.menu.find(meal=>meal.date===day)?.custom_recipe_id,f.recipe.id);
+  assert.deepEqual(await f.getPrep(),before);
+  const read=await tool("get_week",{week:f.target},f.owner);
+  assert.notEqual(read.menu.find(meal=>meal.date===day).evening_prep_status,"ready");
+});
+
+for (const mode of ["day","week"]) test("R2-T11b: kopia "+mode+" nie powiela ready, used ani identyfikatora wolnej porcji",async()=>{
+  const f=await finalAuditFixture("audit_copy_"+mode,{withSpare:true,withUsed:true});
+  const before=await f.getPrep();
+  const destination=isoAdd(f.target, mode==="day"?1:7);
+  const proposal=await tool("simulate_copy_"+mode,mode==="day" ?
+    {week:f.target,week_revision:1,expected_revision:3,source:f.target,destination} :
+    {week:destination,week_revision:0,expected_revision:3,source_week:f.target,source_revision:1},f.owner);
+  assert.equal(proposal.success,true,JSON.stringify(proposal));
+  const saved=await tool("commit_plan",{simulation_id:proposal.data.simulation_id,idempotency_key:"audit-copy"},f.owner);
+  assert.equal(saved.success,true,JSON.stringify(saved));
+  assert.deepEqual(await f.getPrep(),before);
+  const copied=(await request("/api/weeks/"+saved.data.week,"GET",undefined,f.owner)).data.state.days[mode==="day"?1:0];
+  assert.equal(copied[0]?.customRecipeId,f.recipe.id);
+  assert.equal(proposal.data.daily[mode==="day"?1:0].morning_meals[0].evening_prep_status==="ready",false);
+  assert.equal(copied[2]?.meta?.preparedPortion,undefined,"Kopia powiela trwałe wskazanie już zużytej porcji.");
+  assert.equal(copied[2],undefined,"Brak gramatur ma pominąć resztkę.");
+  assert.ok(proposal.warnings.some(row=>row.code==="copy_prepared_meal_missing_recipe" && row.day===destination));
+});
+
+test("R2-T12: eksport i import zachowują przydziały, zużycie i rozchód partii",async()=>{
+  const f=await finalAuditFixture("audit_backup_src",{withSpare:true,withUsed:true});
+  const exported=await request("/api/backup","POST",{include_health:false},f.owner);
+  assert.equal(exported.status,200);
+  const destination="audit_backup_dst";
+  const restored=await request("/api/backup/restore","POST",
+    {backup:exported.data,apply:true,registry_revision:0,calendar_revision:0},destination);
+  assert.equal(restored.status,200,JSON.stringify(restored));
+  const [task]=(await tool("get_registry",{collection:"prep"},destination)).records;
+  assert.deepEqual(task,f.task);
+  assert.deepEqual(prepPortionBalance(task),{total:3,assigned:1,consumed:1,free:1});
+});
+
+test("R3-T07–T09 i T13: częściowe zwolnienie, dwa cykle przydziału i cofnięcie zachowują bilans",async()=>{
+  const f=await finalAuditFixture("audit_r3_shared",{shared:true});
+  const stock=async()=> (await tool("get_registry",{collection:"stocks"},f.owner)).records;
+  const before=await stock();
+  const required=async()=> {
+    const overview=await tool("get_overview",{week:f.target,view:"shopping"},f.owner);
+    return overview.ingredientBalance.find(row=>row.name==="Mąka")?.required ?? 0;
+  };
+  assert.equal(await required(),0);
+  let weekRevision=1, revision=3;
+  for(let i=0;i<2;i++) {
+    assert.equal((await f.skip(true,weekRevision++,revision++)).status,200);
+    const [remaining]=(await f.getPrep()).records;
+    assert.equal(remaining.targets.length,1);
+    assert.deepEqual(remaining.batchIngredients,f.task.batchIngredients);
+    assert.deepEqual(remaining.stockSettlement,f.task.stockSettlement);
+    assert.equal(await required(),0,"Pozostała porcja nadal w całości pokrywa swoje 100 g.");
+    assert.equal((await f.skip(false,weekRevision++,revision)).status,200);
+    const preview=await tool("simulate_plan",{week:f.target,week_revision:weekRevision,expected_revision:revision,meal_prep_only:true},f.owner);
+    const proposal=preview.data.meal_prep.proposals.find(row=>row.reallocate);
+    assert.ok(proposal);
+    assert.deepEqual(preview.data.meal_prep.batch_balance.ingredients.map(row=>[row.covered,row.additional]),[[200,0]]);
+    const args={simulation_id:preview.data.simulation_id,idempotency_key:"r3-cycle-"+i,
+      confirm_storage:true,meal_prep:[{key:proposal.key}]};
+    assert.equal((await tool("commit_plan",args,f.owner)).success,true);
+    assert.equal((await tool("commit_plan",args,f.owner)).success,true);
+    revision++;
+    assert.equal(await required(),0);
+    assert.deepEqual(await stock(),before);
+    assert.deepEqual((await f.getPrep()).records[0].stockSettlement,f.task.stockSettlement);
+  }
+  const {events}=await tool("get_history",{},f.owner);
+  assert.equal((await tool("undo_change",{id:events[0].id},f.owner)).undone,events[0].id);
+  const [unassigned]=(await f.getPrep()).records;
+  assert.equal(unassigned.targets.length,1);
+  assert.deepEqual(unassigned.stockSettlement,f.task.stockSettlement);
+  assert.equal(await required(),100);
+  assert.deepEqual(await stock(),before);
+});
+
+test("R3-T10 i T12: pełny snapshot resztki kopiuje gramatury bez referencji i zmiany źródła",async()=>{
+  const f=await finalAuditFixture("audit_r3_snapshot",{withSpare:true,withSnapshot:true});
+  const before=await f.getPrep();
+  const original=(await request(f.path,"GET",undefined,f.owner)).data.state.days[0][2];
+  const destination=isoAdd(f.target,1);
+  const p=await tool("simulate_copy_day",{week:f.target,week_revision:1,expected_revision:3,source:f.target,destination},f.owner);
+  assert.equal(p.success,true);
+  const {preparedPortion,...meta}=original.meta;
+  assert.ok(preparedPortion);
+  assert.deepEqual(p.data.plan.days[1][2],{...original,meta});
+  assert.ok(p.data.plan.days[1][2].ingredients.length>0);
+  assert.equal((await tool("commit_plan",{simulation_id:p.data.simulation_id,idempotency_key:"r3-snapshot"},f.owner)).success,true);
+  assert.deepEqual(await f.getPrep(),before);
+  assert.deepEqual((await request(f.path,"GET",undefined,f.owner)).data.state.days[0][2],original);
+});

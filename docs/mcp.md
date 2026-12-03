@@ -278,3 +278,16 @@ wykorzystaniem przy zmianie receptury pod tym samym identyfikatorem.
   Starsze zadania bez znanych gramatur nie otrzymują wstecznego rozchodu.
 - B06: zatwierdzenie wybranych przygotowań sprawdza budżet tygodnia jadłospisu
   i każdego tygodnia przygotowania, z rzeczywistymi wydatkami z tych tygodni.
+
+### NC-003-R3 · Przydział rozliczonej partii i kopiowanie
+
+W partii z `stockSettlement` pokrycie posiłku wynika z faktycznej
+gramatury pełnej partii i liczby porcji aktualnego przydziału. Pominięcie
+posiłku może zmienić przydziały. Rozchód oraz bilans rozliczonej partii
+pozostają zapisane. Podgląd ponownego przydziału pokazuje zerowy przyrost
+zapotrzebowania z tytułu już rozliczonych surowców.
+
+`simulate_copy_day` oraz `simulate_copy_week` odłączają kopię posiłku
+od źródłowej gotowej porcji. Resztka bez pełnego zapisu receptury i
+gramatur pozostaje na dacie źródłowej, a podgląd zgłasza
+`copy_prepared_meal_missing_recipe`. Kontrakty narzędzi MCP pozostają zgodne.
