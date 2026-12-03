@@ -264,3 +264,17 @@ z aktualizacją licznika w transakcji `commit_plan`. Historyczne rekordy used
 nie są dostępne do planowania. Snapshoty przydziałów chronią przed ponownym
 wykorzystaniem przy zmianie receptury pod tym samym identyfikatorem.
 `meal_prep.assignment_changes` przedstawia proponowane zwolnienia.
+
+### NC-003-R2 · Potwierdzenie rozchodu partii
+
+- B04: starszy rekord z samym `plannedMeal` rezerwuje wszystkie porcje,
+  ponieważ nie zawiera liczbowego przydziału. Jeśli istnieje `targets`,
+  przydziały liczone są wyłącznie z tej listy.
+- B05: istniejące narzędzie `cook_meal` obsługuje drugi wariant
+  `{prep_id, expected_revision, idempotency_key}`. Rozlicza pełne gramatury
+  z `batchIngredients` według FEFO, szanując cudze rezerwacje. Zapisuje
+  `stockSettlement` i status ready w tej samej transakcji co rozchód i historia.
+  Ponowienie tego samego klucza zwraca zapisany rozchód bez kolejnej mutacji.
+  Starsze zadania bez znanych gramatur nie otrzymują wstecznego rozchodu.
+- B06: zatwierdzenie wybranych przygotowań sprawdza budżet tygodnia jadłospisu
+  i każdego tygodnia przygotowania, z rzeczywistymi wydatkami z tych tygodni.

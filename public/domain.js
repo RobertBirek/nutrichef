@@ -65,6 +65,26 @@ export function comparePackages(quantity, product, observed) {
   }).sort((a,b)=>(a.cost??Infinity)-(b.cost??Infinity) || a.remaining-b.remaining || a.count-b.count || a.size-b.size);
 }
 
+export function mealIngredientsAfterPrep(ingredients,meal,day,slot,registry) {
+    const key=(name,unit)=>matchProduct(registry.products,name,unit)?.id ?? nameKey(name)+"|"+unit;
+    const credits=new Map();
+    for (const task of registry.prep ?? []) {
+      const target=task.targets.find(row=>row.meal===day+"-"+slot && row.snapshot===prepMealSnapshot(meal));
+      if (!target) continue;
+      const assigned=task.targets.reduce((sum,row)=>sum+row.portions,0);
+      for (const row of task.batchIngredients) {
+        const id=key(row.name,row.unit);
+        credits.set(id,amount((credits.get(id) ?? 0)+amount(row.covered*target.portions/assigned)));
+      }
+    }
+    return ingredients.flatMap(value=>{
+      const [name,quantity,unit]=mcpIngredient(value), id=key(name,unit);
+      const deduction=Math.min(quantity,credits.get(id) ?? 0);
+      credits.set(id,amount((credits.get(id) ?? 0)-deduction));
+      return quantity>deduction ? [[name,amount(quantity-deduction),unit]] : [];
+    });
+  }
+
 export function analyze(week, state, registry, builtIns, today) {
   const profile = { ...profileDefaults, ...registry.profile };
   const cycles = makeCycles(week, profile);
@@ -98,7 +118,7 @@ export function analyze(week, state, registry, builtIns, today) {
     }
   }
 
-  function useStock(pool, productId, day, needed, track, slot) {
+  function useStock(pool, productId, day, needed, track, slot, prepId) {
     for (const lot of pool.filter(x => x.product.id === productId && x.availableOn <= day &&
         (!x.deadline || x.deadline >= day) && x.left > 0)
       .sort((a, b) => (a.deadline || "9999").localeCompare(b.deadline || "9999") || a.availableOn.localeCompare(b.availableOn))) {
@@ -108,7 +128,7 @@ export function analyze(week, state, registry, builtIns, today) {
       if (track) useDates.set(lot.id, [...new Set([...(useDates.get(lot.id)||[]),day])]);
       if (track) {
         const entries=allocations.get(lot.id) || [];
-        entries.push({day,slot:slot===null ? null : Number(slot),quantity});
+        entries.push({day,slot:slot===null ? null : Number(slot),quantity,...(prepId ? {prepId} : {})});
         allocations.set(lot.id,entries);
       }
       if (track) used.set(lot.id, amount((used.get(lot.id) || 0) + quantity));
@@ -151,27 +171,7 @@ export function analyze(week, state, registry, builtIns, today) {
 
   const bookedBatches=(registry.prep ?? []).filter(task=>task.status==="planned" &&
     task.prepOn>=today && task.targets?.length && task.batchIngredients?.length);
-  function mealIngredientsAfterPrep(ingredients,meal,day,slot) {
-    const key=(name,unit)=>matchProduct(registry.products,name,unit)?.id ?? nameKey(name)+"|"+unit;
-    const credits=new Map();
-    for (const task of bookedBatches) {
-      const target=task.targets.find(row=>row.meal===day+"-"+slot && row.snapshot===prepMealSnapshot(meal));
-      if (!target) continue;
-      const assigned=task.targets.reduce((sum,row)=>sum+row.portions,0);
-      for (const row of task.batchIngredients) {
-        const id=key(row.name,row.unit);
-        credits.set(id,amount((credits.get(id) ?? 0)+amount(row.covered*target.portions/assigned)));
-      }
-    }
-    return ingredients.flatMap(value=>{
-      const [name,quantity,unit]=mcpIngredient(value), id=key(name,unit);
-      const deduction=Math.min(quantity,credits.get(id) ?? 0);
-      credits.set(id,amount((credits.get(id) ?? 0)-deduction));
-      return quantity>deduction ? [[name,amount(quantity-deduction),unit]] : [];
-    });
-  }
-
-  function accountIngredient(value,day,slot,cycle) {
+  function accountIngredient(value,day,slot,cycle,prepId) {
         const [name, quantity, unit] = mcpIngredient(value);
         const product = matchProduct(registry.products, name, unit);
         const key = product?.id || nameKey(name) + "|" + unit;
@@ -191,7 +191,7 @@ export function analyze(week, state, registry, builtIns, today) {
           warnings.push({ day, code: "alcohol", text: "Sprawdź skład dania. Produkt z dodanym alkoholem: " + name });
           return;
         }
-        let missing = useStock(stock, product.id, day, quantity, true, slot);
+        let missing = useStock(stock, product.id, day, quantity, true, slot, prepId);
         balance.stockUsed = amount(balance.stockUsed + quantity - missing);
         if (missing > 0) {
           const beforePackageReuse = missing;
@@ -239,14 +239,15 @@ export function analyze(week, state, registry, builtIns, today) {
       }
       if (!ingredients.length) missingIngredients++;
       if (registry.cooks?.some(c=>c.id===day+"-"+slot) || historical || day < firstActiveDate) continue;
-      for (const value of mealIngredientsAfterPrep(ingredients,entry,day,slot)) accountIngredient(value,day,slot,cycle);
+      for (const value of mealIngredientsAfterPrep(ingredients,entry,day,slot,
+        {...registry,prep:[...bookedBatches,...(registry.prep ?? []).filter(task=>task.stockSettlement)]})) accountIngredient(value,day,slot,cycle);
     }
 
     if (!historical && day>=firstActiveDate) {
       for (const task of bookedBatches) {
         if (task.prepOn!==day) continue;
         for (const row of task.batchIngredients)
-          if (row.full>0) accountIngredient([row.name,row.full,row.unit],day,null,cycle);
+          if (row.full>0) accountIngredient([row.name,row.full,row.unit],day,null,cycle,task.id);
       }
     }
 
@@ -388,7 +389,8 @@ export function prepMealSnapshot(meal) {
 }
 
 export function prepPortionBalance(task) {
-  const assigned=(task.targets ?? []).reduce((sum,target)=>sum+target.portions,0);
+  const assigned=task.targets?.length ? task.targets.reduce((sum,target)=>sum+target.portions,0) :
+    task.plannedMeal ? task.portions : 0;
   const consumed=task.consumedPortions ?? 0;
   return {total:task.portions,assigned,consumed,free:task.status==="used" ? 0 : Math.max(0,task.portions-assigned-consumed)};
 }

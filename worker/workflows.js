@@ -104,11 +104,16 @@ async function commitChanges(db,user,week,title,plan,reg,undoId,extraStatements=
 }
 const selectedLine = schema({index:integer(0,79),quantity:measure,location:choice(Object.keys(locations)),expiresOn:optional(dateValue),kind:choice(["fresh","durable"]),shoppingIndex:optional(integer(0,299))},["index","quantity","location","kind"]);
 const motion = {week:weekField,week_revision:revisionField,expected_revision:revisionField};
+const cookMealInput=schema({...motion,day:integer(0,6),slot:integer(0,4),portions:integer(1,20),
+  leftovers:integer(0,19),lots:array(schema({id:idValue,quantity:measure}),150)});
+const cookPrepInput=schema({prep_id:idValue,expected_revision:revisionField,idempotency_key:idValue});
 const workflowTools = Object.entries({
   get_history:["Historia zmian",schema({limit:integer(1,100)},[])],
   undo_change:["Cofnij wybraną zmianę bez nadpisywania późniejszych edycji",schema({id:integer(1,Number.MAX_SAFE_INTEGER)})],
   receive_receipt:["Przyjmij pozycje zapisanego paragonu do zapasów i powiąż zakupy",schema({...motion,receipt_id:idValue,lines:array(selectedLine,80,1)})],
-  cook_meal:["Zapisz rzeczywiste zużycie wskazanych partii i pozostałe porcje",schema({...motion,day:integer(0,6),slot:integer(0,4),portions:integer(1,20),leftovers:integer(0,19),lots:array(schema({id:idValue,quantity:measure}),150)})]
+  cook_meal:["Rozlicz posiłek lub partię Meal prep. Dla partii podaj prep_id, expected_revision i idempotency_key.",
+    schema({...cookMealInput.properties,...cookPrepInput.properties},["expected_revision"])]
+
 }).map(([name,[description,inputSchema]])=>({name,title:description,description,inputSchema,annotations:{readOnlyHint:name==="get_history",openWorldHint:false}}));
 async function undoChange(db,user,id) {
   const event=await db.prepare("SELECT * FROM nutrichef_history WHERE user_id=? AND id=?").bind(user,id).first();
@@ -248,15 +253,72 @@ async function preparePlannedMeal(db,user,args) {
   return {id:task.id,revision:reg.revision+1};
 }
 
+async function settlePrepBatch(db,user,args) {
+  const snapshot=await readRegistry(db,user);
+  const task=snapshot.data.prep.find(row=>row.id===args.prep_id);
+  check(task,"Partia przygotowań jest niedostępna.");
+  if (task.stockSettlement?.key===args.idempotency_key)
+    return {id:task.id,status:task.status,revision:snapshot.revision,lots:task.stockSettlement.lots};
+  requireRevision(snapshot,args.expected_revision);
+  check(task.status==="planned" && task.batchIngredients?.length,"Partia nie oczekuje na rozchód.");
+  const today=todayInPoland().toISOString().slice(0,10);
+  check(task.prepOn<=today && today<=task.useOn && (!task.deadline || task.deadline>=today),"Sprawdź datę przygotowania i termin partii.");
+  const calendar=await readReservationCalendar(db,user,today);
+  const week=reservationStart(today);
+  const plan=calendar.find(row=>row.week===week)?.state ?? emptyWeek();
+  const {reservations}=analyzeAcrossWeeks(week,plan,snapshot.data,recipes,today,calendar);
+  const available=new Map(reservations.map(row=>[row.id,amount(row.free+row.allocations
+    .filter(entry=>entry.prepId===task.id).reduce((sum,entry)=>sum+entry.quantity,0))]));
+  const data=structuredClone(snapshot.data);
+  const used=new Map();
+  for (const row of task.batchIngredients) {
+    const product=matchProduct(data.products,row.name,row.unit);
+    check(product && !product.addedAlcohol,"Składnik partii nie ma zgodnego produktu w katalogu.");
+    let remaining=row.full;
+    const pool=data.stocks.filter(lot=>lot.productId===product.id && lot.availableOn<=today)
+      .map(lot=>({lot,deadline:stockDeadline(lot,product,data.profile)}))
+      .filter(({deadline})=>!deadline || deadline>=today)
+      .sort((a,b)=>(a.deadline || "9999").localeCompare(b.deadline || "9999") || a.lot.availableOn.localeCompare(b.lot.availableOn));
+    for (const {lot} of pool) {
+      const quantity=Math.min(remaining,lot.quantity,available.get(lot.id) ?? 0);
+      if (quantity<=0) continue;
+      lot.quantity=amount(lot.quantity-quantity);
+      remaining=amount(remaining-quantity);
+      available.set(lot.id,amount(available.get(lot.id)-quantity));
+      used.set(lot.id,amount((used.get(lot.id) ?? 0)+quantity));
+      if (!remaining) break;
+    }
+    check(!remaining,"Brak wolnego zapasu na pełną partię: "+row.name+".");
+  }
+  data.stocks=data.stocks.filter(row=>row.quantity>0);
+  const lots=[...used].map(([id,quantity])=>({id,quantity}));
+  const updated=data.prep.find(row=>row.id===task.id);
+  updated.status="ready";
+  updated.stockSettlement={key:args.idempotency_key,date:today,lots};
+  try {
+    await commitChanges(db,user,week,"Przygotowano partię · "+task.name,null,{old:snapshot,data},null,
+      [guardReservationCalendar(db,user,today,calendar)]);
+  } catch (error) {
+    if (error.status!==409) throw error;
+    const current=await readRegistry(db,user);
+    const saved=current.data.prep.find(row=>row.id===task.id);
+    if (saved?.stockSettlement?.key!==args.idempotency_key) throw error;
+    return {id:saved.id,status:saved.status,revision:current.revision,lots:saved.stockSettlement.lots};
+  }
+  return {id:task.id,status:"ready",revision:snapshot.revision+1,lots};
+}
+
 async function workflow(db,user,name,args) {
   const tool=workflowTools.find(t=>t.name===name);
   check(tool,"Nieznana operacja.");
-  validateShape(args,tool.inputSchema,name);
+  const input=name==="cook_meal" ? Object.hasOwn(args,"prep_id") ? cookPrepInput : cookMealInput : tool.inputSchema;
+  validateShape(args,input,name);
   if(name==="get_history") {
     const {results}=await db.prepare("SELECT id,week,title,at,undone FROM nutrichef_history WHERE user_id=? ORDER BY id DESC LIMIT ?").bind(user,args.limit || 50).all();
     return {events:results};
   }
   if(name==="undo_change") return undoChange(db,user,args.id);
+  if(name==="cook_meal" && args.prep_id) return settlePrepBatch(db,user,args);
   weekDate(args.week);
   const [reg,plan]=await Promise.all([readRegistry(db,user),readWeek(db,user,args.week)]);
   requireRevision(reg,args.expected_revision);
@@ -295,6 +357,22 @@ async function workflow(db,user,name,args) {
     guards.push(guardReservationCalendar(db,user,today,calendar));
     const {reservations}=analyzeAcrossWeeks(args.week,state,reg.data,recipes,today,calendar);
     const available=new Map(reservations.map(row=>[row.id,availableForMeal(row,day,args.slot)]));
+    const settled=data.prep.filter(task=>task.stockSettlement && task.targets?.some(target=>target.meal===key && target.snapshot===prepMealSnapshot(meal)));
+    if (settled.length || meal.meta?.preparedPortion) {
+      const raw=meal.ingredients ?? recipesById.get(meal.recipe)?.ingredients ?? [];
+      const remaining=mealIngredientsAfterPrep(raw,meal,day,args.slot,{...data,prep:settled});
+      const caps=new Map();
+      for (const [name,quantity,unit] of remaining) {
+        const product=matchProduct(data.products,name,unit);
+        if (product) caps.set(product.id,amount((caps.get(product.id) ?? 0)+quantity));
+      }
+      for (const used of args.lots) {
+        const productId=data.stocks.find(lot=>lot.id===used.id)?.productId;
+        const cap=caps.get(productId) ?? 0;
+        check(used.quantity<=cap,"Składniki przygotowanej porcji zostały już rozliczone.");
+        caps.set(productId,amount(cap-used.quantity));
+      }
+    }
     const usedByLot=new Map();
     for(const used of args.lots) {
       const free=available.get(used.id) ?? 0;

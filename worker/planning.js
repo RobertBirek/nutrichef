@@ -178,7 +178,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.40.2",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.40.3",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -246,7 +246,7 @@ async function planningData(db,user,name,args) {
       const task=registry.data.prep.find(item=>item.id===id);
       check(availableLeftover(task,date),"Porcja meal prep jest niedostępna w tym dniu.");
       check(slot>=2,"Porcję meal prep zaplanuj od obiadu do kolacji.");
-      entries[slot]={name:task.name,recipe:"",manual:true,ingredients:[],meta:{portions:1}};
+      entries[slot]={name:task.name,recipe:"",manual:true,ingredients:[],meta:{portions:1,preparedPortion:id}};
       leftover={id,date,slot,name:task.name,remaining:prepPortionBalance(task).free-1};
     } else {
       const recipe=registry.data.recipes.find(item=>item.id===id);
@@ -355,11 +355,17 @@ async function commitSimulation(db,user,args) {
     }
     if (selections.length) {
       const calendar=await readReservationCalendar(db,user,today);
-      const next=analyzeAcrossWeeks(run.week,proposal.plan,data,recipes,today,calendar);
-      const previous=analyzeAcrossWeeks(run.week,proposal.plan,registry.data,recipes,today,calendar);
-      check(next.budget.actual+next.budget.estimatedPurchases<=proposal.plan.budget ||
-        next.budget.estimatedPurchases<=previous.budget.estimatedPurchases,
-        "Zaakceptowane partie przekraczają budżet.");
+      const affected=new Set([run.week,...selections.map(selection=>
+        reservationStart(proposal.mealPrep.proposals.find(row=>row.key===selection.key).task.prepOn))]);
+      const plans=[...calendar.filter(row=>row.week!==run.week),{week:run.week,state:proposal.plan}];
+      for (const week of affected) {
+        const state=week===run.week ? proposal.plan : (await readWeek(db,user,week)).state;
+        const next=analyzeAcrossWeeks(week,state,data,recipes,today,plans);
+        const previous=analyzeAcrossWeeks(week,state,registry.data,recipes,today,plans);
+        check(next.budget.actual+next.budget.estimatedPurchases<=next.budget.limit ||
+          next.budget.estimatedPurchases<=previous.budget.estimatedPurchases,
+          "Zaakceptowane partie przekraczają budżet tygodnia "+week+".");
+      }
     }
     check(!proposal.prepOnly || selections.length,"Wybierz przygotowania do zapisania.");
     await commitChanges(db,user,run.week,"Zapis symulacji planu",proposal.prepOnly ? null : {old,state:proposal.plan},reg,null,[

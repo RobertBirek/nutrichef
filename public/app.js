@@ -1,7 +1,7 @@
 import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, packageLabel, plannedPurchase, scannedCatalogPackage, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, packageLabel, plannedPurchase, scannedCatalogPackage, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, mealIngredientsAfterPrep, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -978,6 +978,11 @@ document.addEventListener("submit", event => {
       registry=currentRegistry;
       return "Zapisano plan.";
     }
+    if (data.form==="settle-prep-batch") {
+      await workflowRequest("cook_meal",{prep_id:data.id,expected_revision:Number(data.revision),idempotency_key:data.key});
+      registry=await request("/api/registry");
+      return "Rozliczono pełną partię FEFO.";
+    }
     if (data.form === "receive" || data.form === "cook" || data.form === "undo" || data.form==="sync") return submitWorkflow(formNode,values);
     if (data.form==="settle-receipt") {
       const draft=pendingReceipt;
@@ -1497,6 +1502,13 @@ document.addEventListener("click", event => {
   }
   if (selected === "prep-status") {
     const item = registry.data.prep.find(record => record.id === data.id);
+    if (item?.status==="planned" && item.batchIngredients?.length) {
+      form("Przygotowano · "+item.name,"settle-prep-batch",
+        "<p>Potwierdź rozchód składników pełnej partii z Twoich zapasów.</p><ul>"+
+        item.batchIngredients.map(row=>"<li>"+h(row.name)+" · "+h(qty(row.full))+" "+h(row.unit)+"</li>").join("")+"</ul>",
+        {data:{id:item.id,revision:registry.revision,key:crypto.randomUUID()},submit:"Potwierdź rozchód"});
+      return;
+    }
     const { id, ...record } = item;
     record.status = item.status === "planned" ? "ready" : "used";
     void perform(() => saveRegistry("write_registry", { operation: "upsert", collection: "prep", id, record }));
@@ -1548,9 +1560,10 @@ function shoppingDiff(ctx) {
 function cookingRows(day,slot,portions) {
   const meal=active().state.days[day][slot];
   const recipe=built.find(r=>r.id===meal.recipe);
-  const ingredients=meal.ingredients||recipe?.ingredients||[];
-  const required=new Map(),notes=[];
   const on=isoAdd(settings.week,day);
+  const ingredients=mealIngredientsAfterPrep(meal.ingredients||recipe?.ingredients||[],meal,on,slot,
+    {...registry.data,prep:registry.data.prep.filter(task=>task.stockSettlement)});
+  const required=new Map(),notes=[];
   const {reservations}=context().analysis;
   for(const [name,q,unit] of ingredients) {
     const product=matchProduct(registry.data.products,name,unit);
