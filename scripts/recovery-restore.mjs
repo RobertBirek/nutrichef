@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
-import { decryptRecovery, recoveryAssert, recoveryBytes, recoveryDigest, recoveryTables, verifyRecovery } from "../public/recovery.mjs";
+import { decryptRecovery, recoveryAssert, recoveryBytes, recoveryDigest, recoveryTablesFor, verifyRecovery } from "../public/recovery.mjs";
 
 import { testBinding } from "../tests/database.mjs";
 
@@ -14,19 +14,22 @@ export async function restoreInMemory(bundle) {
   const manifest=await verifyRecovery(bundle);
   recoveryAssert(manifest.status==="logically-complete" && manifest.includesHealth===true &&
     manifest.scope==="single-account" && manifest.consistency==="single-d1-batch","Kopia nie jest pełna w zakresie konta.");
+  const definitions=recoveryTablesFor(manifest.schemaVariant ?? "base");
   const db=new DatabaseSync(":memory:");
   try {
     const dir=resolve(project,"drizzle");
     const names=(await readdir(dir)).filter(name=>/^000[0-4]_.*\.sql$/.test(name)).sort();
     recoveryAssert(names.length===5,"Brak zaufanego schematu 5.");
     for(const name of names) db.exec(await readFile(resolve(dir,name),"utf8"));
+    if(manifest.schemaVariant==="hydration-0005")
+      db.exec(await readFile(resolve(project,"scripts/schema/0005_nutrichef_hydration.sql"),"utf8"));
     const schema=db.prepare("SELECT name,tbl_name,type,sql FROM sqlite_master WHERE tbl_name IN ("+
-      Object.keys(recoveryTables).map(()=>"?").join(",")+") AND sql IS NOT NULL AND type IN ('table','index') ORDER BY type,name")
-      .all(...Object.keys(recoveryTables));
-    recoveryAssert(JSON.stringify(schema)===JSON.stringify(bundle.schema),"Struktura tabel lub indeksów nie odpowiada migracjom 0000–0004.");
+      Object.keys(definitions).map(()=>"?").join(",")+") AND sql IS NOT NULL AND type IN ('table','index') ORDER BY type,name")
+      .all(...Object.keys(definitions));
+    recoveryAssert(JSON.stringify(schema)===JSON.stringify(bundle.schema),"Struktura tabel lub indeksów nie odpowiada zaufanemu wariantowi.");
     db.exec("BEGIN");
     try {
-      for(const [name,{columns}] of Object.entries(recoveryTables)) {
+      for(const [name,{columns}] of Object.entries(definitions)) {
         const keys=Object.keys(columns);
         const insert=db.prepare("INSERT INTO "+name+" ("+keys.join(",")+") VALUES ("+keys.map(()=>"?").join(",")+")");
         for(const row of bundle.tables[name]) insert.run(...keys.map(key=>row[key]));
@@ -38,7 +41,7 @@ export async function restoreInMemory(bundle) {
     }
     recoveryAssert(db.prepare("PRAGMA integrity_check").get().integrity_check==="ok" &&
       db.prepare("PRAGMA foreign_key_check").all().length===0,"SQLite zgłasza błąd integralności.");
-    for(const [name,{columns,key}] of Object.entries(recoveryTables)) {
+    for(const [name,{columns,key}] of Object.entries(definitions)) {
       const rows=db.prepare("SELECT "+Object.keys(columns).join(",")+" FROM "+name+" ORDER BY "+key.join(",")).all();
       recoveryAssert(rows.length===manifest.tables[name].count &&
         await recoveryDigest(recoveryBytes(rows))===manifest.tables[name].sha256,"Odtworzone dane różnią się od kopii.");

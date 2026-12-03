@@ -12,6 +12,28 @@ export const recoveryTables = {
     registry_revision:"integer",state:"text",expires_at:"integer",commit_key:"nullable-text"}}
 };
 
+const recoveryHydrationTables = {
+  nutrichef_hydration_revision: {key:["user_id"],columns:{user_id:"text",revision:"integer"}},
+  nutrichef_hydration: {key:["user_id","kind","id"],columns:{user_id:"text",kind:"text",id:"text",day:"text",state:"text"}},
+  nutrichef_hydration_events: {key:["user_id","id"],columns:{user_id:"text",id:"text",revision:"integer",
+    request:"text",changes:"text",undone:"integer"}}
+};
+
+// Hashes of the ordered SQLite schema metadata from trusted SQL files.
+const recoverySchemaHashes = {
+  "40a82c50bc8a55e1e915a48509789f5f56358a62c4f36551e64d273d6fee81ea":"base",
+  "3248645dc4df0eb206bb9a2e385800a187cd7927d9b6519e6ed6309f535e6dfa":"hydration-0005"
+};
+
+export function recoverySchemaVariant(hash) {
+  return Object.hasOwn(recoverySchemaHashes,hash) ? recoverySchemaHashes[hash] : null;
+}
+
+export function recoveryTablesFor(variant) {
+  recoveryAssert(variant==="base" || variant==="hydration-0005","Nieznany schemat kopii.");
+  return variant==="base" ? recoveryTables : {...recoveryTables,...recoveryHydrationTables};
+}
+
 export const recoveryBytes = value=>recoveryEncoder.encode(JSON.stringify(value));
 
 export async function recoveryDigest(bytes) {
@@ -23,7 +45,7 @@ export function recoveryAssert(condition,message) {
 }
 
 export function recoveryCheckRows(name,rows,owner) {
-  const shape=recoveryTables[name].columns, columns=Object.keys(shape);
+  const shape=(recoveryTables[name] ?? recoveryHydrationTables[name]).columns, columns=Object.keys(shape);
   recoveryAssert(Array.isArray(rows),"Nieprawidłowa tabela kopii.");
   for(const row of rows) {
     recoveryAssert(row && row.user_id===owner && Object.keys(row).join()===columns.join(),
@@ -74,17 +96,21 @@ export async function recoveryFiles(tables) {
 export async function verifyRecovery(bundle) {
   const m=bundle?.manifest;
   recoveryAssert(m?.format==="nutrichef-logical-backup" && m.formatVersion===1 && m.schemaVersion===5 &&
-    m.appVersion==="2.41.3" && /^[0-9a-f]{40}$/.test(m.sourceSha) &&
+    ["2.41.3","2.41.4"].includes(m.appVersion) && /^[0-9a-f]{40}$/.test(m.sourceSha) &&
     typeof bundle.owner==="string" && bundle.owner.length>0 && Array.isArray(bundle.schema),
     "Nieobsługiwany format, schemat lub brak identyfikacji źródeł.");
   const {manifestSha256,...fields}=m;
   recoveryAssert(await recoveryDigest(recoveryBytes(fields))===manifestSha256,"Niezgodna suma manifestu.");
   recoveryAssert(await recoveryDigest(recoveryBytes(bundle.owner))===m.ownerSha256,"Niezgodny właściciel kopii.");
   recoveryAssert(await recoveryDigest(recoveryBytes(bundle.schema))===m.schemaSha256,"Niezgodna suma schematu.");
-  recoveryAssert(Object.keys(bundle.tables??{}).sort().join()===Object.keys(recoveryTables).sort().join() &&
-    Object.keys(m.tables??{}).sort().join()===Object.keys(recoveryTables).sort().join(),"Brak wymaganych tabel.");
+  const variant=recoverySchemaVariant(m.schemaSha256);
+  recoveryAssert(m.appVersion==="2.41.3" ? variant==="base" && m.schemaVariant===undefined :
+    variant!==null && m.schemaVariant===variant,"Nieznany schemat kopii.");
+  const definitions=recoveryTablesFor(variant);
+  recoveryAssert(Object.keys(bundle.tables??{}).sort().join()===Object.keys(definitions).sort().join() &&
+    Object.keys(m.tables??{}).sort().join()===Object.keys(definitions).sort().join(),"Brak wymaganych tabel.");
   let size=0;
-  for(const name of Object.keys(recoveryTables)) {
+  for(const name of Object.keys(definitions)) {
     const rows=bundle.tables[name], meta=m.tables[name];
     recoveryCheckRows(name,rows,bundle.owner);
     const bytes=recoveryBytes(rows);

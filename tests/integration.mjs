@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -16,6 +17,8 @@ const env = testDatabase(sqlite => {
   sqlite.prepare("INSERT INTO nutrichef_weeks (user_id, week, revision, state) VALUES (?, ?, ?, ?)")
     .run(user, week, 4, JSON.stringify(existing));
 }, sqlite);
+if(process.env.NUTRICHEF_TEST_SCHEMA==="hydration-0005")
+  sqlite.exec(readFileSync(new URL("../scripts/schema/0005_nutrichef_hydration.sql",import.meta.url),"utf8"));
 
 async function request(path, method = "GET", data, identity = user, extraHeaders = {}) {
   const headers = { "Content-Type": "application/json", ...extraHeaders };
@@ -44,6 +47,11 @@ test("migracja zachowuje dotychczasowe dane i cztery narzędzia MCP", async () =
   assert.deepEqual(result.tools.slice(0, 4).map(entry => entry.name),
     ["get_week", "list_recipes", "update_meals", "update_shopping"]);
   assert.equal(result.tools.length, 46);
+  assert.equal((await tool("get_capabilities",{})).data.app_version,"2.41.4");
+  assert.equal((await tool("health_check",{})).data.database,"ok");
+  const schemaInfo=(await tool("get_schema_info",{})).data;
+  assert.equal(schemaInfo.schema_version,5);
+  assert.equal(schemaInfo.physical_schema_variant,process.env.NUTRICHEF_TEST_SCHEMA ?? "base");
   assert.deepEqual((await rpc("server/discover")).supportedVersions, ["2026-07-28"]);
   assert.equal((await tool("get_week", { week })).revision, 4);
   assert.ok((await tool("list_recipes", {})).recipes.length > 0);
@@ -2058,4 +2066,32 @@ test("zakupy na wagę uczą wagi sztuki, zachowują koszt i zapisują stabilny p
     {name:"Banan",quantity:200,unit:"g",piece_count:1,weight_estimated:true}]);
   const invalid=await save("receipts",{...receipt,shop:"Inny sklep",lines:[{...line,unit:"ml",productId:null,purchase:undefined}]},4);
   assert.equal(invalid.isError,true);
+});
+
+test("R4: produkcyjny format eksportu JSON odtwarza dane konta w izolacji, z ograniczeniami importu",async()=>{
+  const source="r4_partial_source", target="r4_partial_destination";
+  const created=await tool("write_registry",{collection:"products",operation:"upsert",expected_revision:0,record:product},source);
+  await tool("write_registry",{collection:"logs",operation:"upsert",expected_revision:1,record:{date:week,weight:98}},source);
+  for(const budget of [390,380]) {
+    const {revision}=await tool("get_week",{week},source);
+    assert.equal((await request(apiWeek,"PUT",{revision,state:{...existing,budget}},source)).status,200);
+  }
+  const {status,data:backup}=await request("/api/backup","POST",{include_health:true},source);
+  assert.equal(status,200);
+  assert.equal(backup.includes_health,true);
+  assert.ok(backup.history.length>0);
+  assert.equal(backup.weeks[0].revision,2);
+  assert.ok(!Object.hasOwn(backup,"plan_runs") && !Object.hasOwn(backup,"hydration"));
+  const path="/api/backup/restore", payload={backup,include_health:true};
+  const {data:preview}=await request(path,"POST",payload,target);
+  assert.deepEqual(preview.conflicts,[]);
+  const applied=await request(path,"POST",{...payload,apply:true,
+    registry_revision:preview.registry_revision,calendar_revision:preview.calendar_revision},target);
+  assert.equal(applied.data.applied,true);
+  assert.equal((await tool("get_registry",{collection:"products"},target)).records[0].id,created.record.id);
+  assert.equal((await tool("get_registry",{collection:"logs"},target)).records[0].weight,98);
+  const plan=await request(apiWeek,"GET",undefined,target);
+  assert.equal(plan.data.state.budget,380);
+  assert.equal(plan.data.revision,1);
+  assert.deepEqual((await tool("get_history",{},target)).events.map(event=>event.title),["Odtworzenie kopii"]);
 });

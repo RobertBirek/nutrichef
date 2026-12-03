@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,4 +160,72 @@ test("INFRA: wykrycie obcięcia odpowiedzi, przekroczenia limitu i brak migracji
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'nutrichef_hydration%'").get().n,0);
     assert.equal(await recoveryDigest(recoveryBytes([])),"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
   } finally { db.close(); }
+});
+
+test("R4: pełna kopia i odtworzenie 0005 zachowują dane, historię, rewizje i izolację kont",async()=>{
+  const db=new DatabaseSync(":memory:"), env=testDatabase(()=>{},db);
+  try {
+    seed(db);
+    db.exec(readFileSync(new URL("../scripts/schema/0005_nutrichef_hydration.sql",import.meta.url),"utf8"));
+    db.prepare("INSERT INTO nutrichef_hydration_revision VALUES (?,?)").run(owner,7);
+    db.prepare("INSERT INTO nutrichef_hydration VALUES (?,?,?,?,?)").run(owner,"entry","water-one",week,'{"amount_ml":300}');
+    db.prepare("INSERT INTO nutrichef_hydration VALUES (?,?,?,?,?)").run("other","entry","foreign-one",week,'{}');
+    db.prepare("INSERT INTO nutrichef_hydration_events VALUES (?,?,?,?,?,?)").run(owner,"event-one",7,"request-one","[]",1);
+    const response=await download(env);
+    assert.equal(response.status,200);
+    const bundle=await response.json();
+    assert.equal((await verifyRecovery(bundle)).schemaVariant,"hydration-0005");
+    assert.equal(Object.keys(bundle.tables).length,8);
+    const decoded=await decryptRecovery(await encryptRecovery(bundle,"testowe-haslo-r4-bardzo-dlugie"),"testowe-haslo-r4-bardzo-dlugie");
+    const restored=await restoreInMemory(decoded);
+    try {
+      for(const name of Object.keys(bundle.tables)) {
+        const sql="SELECT * FROM "+name+" WHERE user_id=?";
+        assert.deepEqual(restored.prepare(sql).all(owner),db.prepare(sql).all(owner),name);
+      }
+      assert.equal(restored.prepare("SELECT count(*) AS n FROM nutrichef_hydration").get().n,1);
+      await smokeRecovery(restored,decoded);
+    } finally { restored.close(); }
+    const limited=await (await download(env,false)).json();
+    assert.equal(limited.manifest.status,"incomplete");
+    for(const name of Object.keys(limited.tables).filter(name=>name.startsWith("nutrichef_hydration")))
+      assert.deepEqual(limited.tables[name],[]);
+    const rpc=async(method,params)=> (await (await makeRequest(env,"/mcp",{jsonrpc:"2.0",id:1,method,params})).json()).result;
+    const listed=await rpc("tools/list");
+    assert.equal(listed.tools.length,46);
+    assert.ok(listed.tools.every(tool=>!/hydration|beverage/i.test(tool.name)));
+    const schema=await rpc("tools/call",{name:"get_schema_info",arguments:{}});
+    assert.equal(schema.structuredContent.data.physical_schema_variant,"hydration-0005");
+  } finally {db.close();}
+});
+
+test("R4: nieznany schemat jest odrzucany przy eksporcie oraz w weryfikatorze mimo spójnych sum",async()=>{
+  const db=new DatabaseSync(":memory:"),env=testDatabase(()=>{},db);
+  try {
+    const bundle=await (await download(env)).json();
+    db.exec("CREATE TABLE nutrichef_unknown (user_id TEXT)");
+    assert.equal((await download(env)).ok,false);
+    bundle.schema.push({name:"nutrichef_unknown",tbl_name:"nutrichef_unknown",type:"table",sql:"CREATE TABLE nutrichef_unknown (user_id TEXT)"});
+    bundle.manifest.schemaSha256=await recoveryDigest(recoveryBytes(bundle.schema));
+    const {manifestSha256,...fields}=bundle.manifest;
+    bundle.manifest.manifestSha256=await recoveryDigest(recoveryBytes(fields));
+    await assert.rejects(verifyRecovery(bundle),/Nieznany schemat/);
+    await assert.rejects(restoreInMemory(bundle),/Nieznany schemat/);
+  } finally {db.close();}
+});
+
+test("R4: format kopii 2.41.3 bez identyfikatora wariantu nadal się odtwarza",async()=>{
+  const db=new DatabaseSync(":memory:"),env=testDatabase(()=>{},db);
+  try {
+    seed(db);
+    const bundle=await (await download(env)).json();
+    const {schemaVariant,manifestSha256,...fields}=bundle.manifest;
+    fields.appVersion="2.41.3";
+    bundle.manifest={...fields,manifestSha256:await recoveryDigest(recoveryBytes(fields))};
+    const restored=await restoreInMemory(bundle);
+    try {
+      assert.equal(restored.prepare("SELECT revision FROM nutrichef_registry").get().revision,11);
+      await smokeRecovery(restored,bundle);
+    } finally {restored.close();}
+  } finally {db.close();}
 });

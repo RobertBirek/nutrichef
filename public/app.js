@@ -943,7 +943,7 @@ document.addEventListener("submit", event => {
       }
       keepDialog=true;
       showDialog("Manifest kopii","<p>"+(manifest.status==="logically-complete"?
-        "Kompletna logicznie w zakresie konta.":"Niekompletna do odtworzenia. Pominięto dane monitoringu i związane rekordy.")+
+        "Kompletna logicznie w zakresie konta.":"Niekompletna do odtworzenia. Pominięto dane zdrowotne i związane rekordy.")+
         "</p><p>Sumy SHA-256 sprawdzone. "+(evidence ?? "Odtworzenie tej kopii pozostaje niezweryfikowane.")+"</p><pre>"+
         h(JSON.stringify(manifest,null,2))+"</pre>");
       return "Sprawdzono integralność kopii.";
@@ -1343,7 +1343,7 @@ document.addEventListener("click", event => {
     const creating=selected==="recovery-create";
     const password='<label>Hasło szyfrowania (min. 16 znaków)<input name="recoveryPassword" type="password" minlength="16" maxlength="256" autocomplete="off" required></label>';
     form(creating?"Utwórz zaszyfrowaną kopię":"Sprawdź zaszyfrowaną kopię",selected,password+
-      (creating ? check("Dołącz monitoring, jego historię i dane techniczne potrzebne do odtworzenia","includeHealth",false) :
+      (creating ? check("Dołącz dane zdrowotne, ich historię i dane techniczne potrzebne do odtworzenia","includeHealth",false) :
         '<label>Plik kopii<input name="recoveryFile" type="file" accept=".json,application/json" required></label><label>Raport z lokalnego odtworzenia (opcjonalny)<input name="recoveryProof" type="file" accept=".json,application/json"></label>'),
       {submit:creating?"Utwórz i pobierz":"Sprawdź integralność"});
   }

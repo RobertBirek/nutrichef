@@ -1,11 +1,26 @@
 const recoveryTableLimit=1024*1024;
 const recoveryRowLimit=5000;
 
+function recoverySchemaQuery(db) {
+  return db.prepare("SELECT name, tbl_name, type, sql FROM sqlite_master WHERE tbl_name GLOB 'nutrichef_*' "+
+    "AND sql IS NOT NULL AND type IN ('table','index','trigger','view') ORDER BY type,name").bind();
+}
+
+async function readRecoverySchema(result) {
+  check(result?.success!==false && Array.isArray(result?.results),"Nie można odczytać schematu kopii.");
+  const schema=result.results.map(({name,tbl_name,type,sql})=>({name,tbl_name,type,sql}));
+  const hash=await recoveryDigest(recoveryBytes(schema));
+  return {schema,hash,variant:recoverySchemaVariant(hash)};
+}
+
 async function exportRecovery(db,user,includeHealth) {
   const startedAt=new Date().toISOString();
-  const names=Object.keys(recoveryTables);
+  const detected=await readRecoverySchema(await recoverySchemaQuery(db).all());
+  check(detected.variant,"Schemat produkcyjny nie odpowiada zakresowi formatu kopii.");
+  const definitions=recoveryTablesFor(detected.variant);
+  const names=Object.keys(definitions);
   const values=names.map(name=>{
-    const {columns,key}=recoveryTables[name];
+    const {columns,key}=definitions[name];
     const fields=Object.keys(columns);
     const select=fields.join(",");
     const order=key.join(",");
@@ -18,15 +33,10 @@ async function exportRecovery(db,user,includeHealth) {
         ") WHERE count<=? AND bytes<=?) ORDER BY "+order).bind(user,user,recoveryRowLimit,recoveryTableLimit)
     ];
   });
-  const sequence=db.prepare("SELECT name, tbl_name, type, sql FROM sqlite_master WHERE tbl_name GLOB 'nutrichef_*' "+
-    "AND sql IS NOT NULL AND type IN ('table','index') ORDER BY type,name").bind();
-  // A single D1 batch is the snapshot. Never retry by issuing independent page queries.
-  const [schemaResult,...results]=await db.batch([sequence,...values.flat()]);
-  check(schemaResult?.success!==false && Array.isArray(schemaResult?.results),"Nie można odczytać schematu kopii.");
-  const schema=schemaResult.results.map(({name,tbl_name,type,sql})=>({name,tbl_name,type,sql}));
-  check(schema.filter(item=>item.type==="table").length===names.length && names.every(name=>schema.some(item=>item.type==="table" && item.name===name)) &&
-    ["nutrichef_history_owner","nutrichef_plan_runs_expiry"].every(name=>schema.some(item=>item.type==="index" && item.name===name)),
-    "Schemat produkcyjny nie odpowiada zakresowi formatu kopii.");
+  // The initial read selects statements. The batch validates the same schema and captures the rows atomically.
+  const [schemaResult,...results]=await db.batch([recoverySchemaQuery(db),...values.flat()]);
+  const {schema,hash,variant}=await readRecoverySchema(schemaResult);
+  check(hash===detected.hash,"Schemat zmienił się podczas tworzenia kopii.");
   const tables={}, summaries={};
   let dataBytes=0;
   for(const [index,name] of names.entries()) {
@@ -35,7 +45,7 @@ async function exportRecovery(db,user,includeHealth) {
       totals.bytes<=recoveryTableLimit && data?.results?.length===totals.count,
       "Kopia przekracza limit odczytu lub jest niekompletna. Nie utworzono pliku.");
     // Normalize property order, without reserializing the original SQLite TEXT values.
-    let rows=data.results.map(row=>Object.fromEntries(Object.keys(recoveryTables[name].columns).map(key=>[key,row[key]])));
+    let rows=data.results.map(row=>Object.fromEntries(Object.keys(definitions[name].columns).map(key=>[key,row[key]])));
     recoveryCheckRows(name,rows,user);
     const actualBytes=rows.reduce((sum,row)=>sum+Object.values(row).reduce((total,value)=>
       total+(value===null?0:recoveryEncoder.encode(String(value)).length),0),0);
@@ -47,7 +57,7 @@ async function exportRecovery(db,user,includeHealth) {
         return {...row,state:JSON.stringify(state)};
       });
       if(name==="nutrichef_history") rows=rows.filter(row=>!JSON.parse(row.changes).some(([path])=>path[0]==="logs"));
-      if(name==="nutrichef_plan_runs") rows=[];
+      if(name==="nutrichef_plan_runs" || name.startsWith("nutrichef_hydration")) rows=[];
     }
     tables[name]=rows;
     const bytes=recoveryBytes(rows);
@@ -56,14 +66,14 @@ async function exportRecovery(db,user,includeHealth) {
   }
   check(dataBytes<=recoveryLimit,"Kopia przekracza limit pliku.");
   const fields={
-    format:"nutrichef-logical-backup",formatVersion:1,schemaVersion:5,appVersion:"2.41.3",
+    format:"nutrichef-logical-backup",formatVersion:1,schemaVersion:5,schemaVariant:variant,appVersion:"2.41.4",
     id:crypto.randomUUID(),sourceSha:recoverySourceSha,startedAt,finishedAt:new Date().toISOString(),
     scope:"single-account",includesHealth:includeHealth,ownerSha256:await recoveryDigest(recoveryBytes(user)),
     consistency:"single-d1-batch",status:includeHealth?"logically-complete":"incomplete",
-    restoreTest:"unverified",schemaSha256:await recoveryDigest(recoveryBytes(schema)),tables:summaries,dataBytes,
+    restoreTest:"unverified",schemaSha256:hash,tables:summaries,dataBytes,
     files:await recoveryFiles(tables),
     exclusions:["other-accounts","platform-management","secrets","browser-local-cache","source-assets-by-sha",
-      ...(!includeHealth?["monitoring-and-its-history","transient-planning-runs"]:[])]
+      ...(!includeHealth?["monitoring-and-its-history","transient-planning-runs",...(variant==="hydration-0005"?["hydration-and-its-history"]:[])]:[])]
   };
   return {owner:user,schema,tables,manifest:{...fields,manifestSha256:await recoveryDigest(recoveryBytes(fields))}};
 }
