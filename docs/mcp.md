@@ -400,3 +400,11 @@ i historię wyłącznie przy zaznaczeniu uwzględnienia danych monitoringu.
 Przy odtwarzaniu należy przekazać `hydration_revision` z podglądu. Import
 odrzuca różny dziennik na zajętym koncie. Samo odtworzenie nie realizuje rozchodu.
 Systemowe powiadomienia zależą od zgody przeglądarki i od otwartej aplikacji.
+
+### NutriChef 2.42.1 — kopie i wariant bazy
+
+`get_capabilities` raportuje wersję aplikacji 2.42.1 oraz obsługę nawodnienia.
+`get_schema_info.physical_schema_variant` zwraca `base`, `hydration-0005` albo `unknown`.
+Numer schematu API pozostaje 5. MCP udostępnia 56 narzędzi po wdrożeniu.
+Pełna kopia logiczna konta po migracji obejmuje osiem tabel.
+Skrypt `scripts/recovery-restore.mjs` przyjmuje również zaszyfrowane kopie 2.41.3 i 2.41.4.

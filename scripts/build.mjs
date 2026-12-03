@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile, copyFile } from "node:fs/promises";
 
 const types = {
@@ -10,6 +11,7 @@ const types = {
   "hydration.js": "text/javascript; charset=utf-8",
   "app.js": "text/javascript; charset=utf-8",
   "domain.js": "text/javascript; charset=utf-8",
+  "recovery.mjs": "text/javascript; charset=utf-8",
   "receipt-scan.mjs": "text/javascript; charset=utf-8",
   "icons.js": "text/javascript; charset=utf-8",
   "icons.LICENSE.txt": "text/plain; charset=utf-8",
@@ -36,4 +38,6 @@ const domain = assets["/domain.js"].body.replace(/^export /gm, "");
 await mkdir("dist/server", { recursive: true });
 await mkdir("dist/.openai", { recursive: true });
 await copyFile(".openai/hosting.json", "dist/.openai/hosting.json");
-await writeFile("dist/server/index.js", ["const assets = " + JSON.stringify(assets) + ";", recipes, domain, server, registry, await readFile("worker/workflows.js","utf8"), await readFile("worker/planning.js","utf8"), await readFile("worker/backup.js","utf8"), await readFile("worker/hydration.js","utf8")].join("\n"));
+const recoverySourceSha = execFileSync("git", ["rev-parse","HEAD"], {encoding:"utf8"}).trim();
+const recovery = assets["/recovery.mjs"].body.replace(/^export /gm, "");
+await writeFile("dist/server/index.js", ["const recoverySourceSha = "+JSON.stringify(recoverySourceSha)+";", recovery,"const assets = " + JSON.stringify(assets) + ";", recipes, domain, server, registry, await readFile("worker/workflows.js","utf8"), await readFile("worker/planning.js","utf8"), await readFile("worker/backup.js","utf8"), await readFile("worker/recovery.js","utf8"), await readFile("worker/hydration.js","utf8")].join("\n"));

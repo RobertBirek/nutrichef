@@ -1,8 +1,12 @@
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import worker from "../dist/server/index.js";
 import { testDatabase } from "./database.mjs";
 
-const db = testDatabase();
+const sqlite = new DatabaseSync(":memory:");
+const db = testDatabase(()=>{},sqlite);
+sqlite.exec(readFileSync(new URL("../drizzle/0005_nutrichef_hydration.sql",import.meta.url),"utf8"));
 const mobile = '<!doctype html><meta charset="utf-8"><title>NutriChef · 390 px</title><body style="margin:12px;background:#a2aab3"><iframe title="Podgląd telefonu" src="/" style="width:390px;height:780px;border:1px solid #54645b;border-radius:20px"></iframe></body>';
 
 createServer(async (req, res) => {
