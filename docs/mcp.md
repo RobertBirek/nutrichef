@@ -291,3 +291,28 @@ zapotrzebowania z tytułu już rozliczonych surowców.
 od źródłowej gotowej porcji. Resztka bez pełnego zapisu receptury i
 gramatur pozostaje na dacie źródłowej, a podgląd zgłasza
 `copy_prepared_meal_missing_recipe`. Kontrakty narzędzi MCP pozostają zgodne.
+
+### NC-004 · Walidacja jadłospisu
+
+Pole `valid` na głównym poziomie odpowiedzi nadal opisuje zgodność operacji
+z dotychczasowymi kontrolami. Pole `validation.complete` opisuje pokrycie
+slotów wskazanego zakresu, a `validation.ready_to_commit` warunki zapisu.
+Pola `validation.issues` mają kod, poziom BLOCKER / ERROR / WARNING / INFO,
+kategorię, komunikat i flagę `blocking`. Identyfikatory daty, slotu,
+receptury i przygotowania zależą od konkretnego komunikatu.
+`validation_changes` podaje problemy sprzed zmiany, rozwiązane, nowe i pozostające.
+
+`validate_plan` może ocenić zapisany tydzień wyłącznie na podstawie `week`,
+`week_revision` i `expected_revision`. Opcjonalne `validation_scope`
+w walidacji, symulacji i generatorze przyjmuje `mode` (draft, partial,
+complete, prep_only), daty `start` i `end` w obrębie tygodnia oraz
+`slot` dla zakresu jednodniowego. Pojedyncza zmiana domyślnie ocenia jeden
+slot. Generator domyślnie ocenia generowane daty. Do wskazania sumy 35 slotów
+użyj wyraźnego zakresu siedmiu dni z profilem pięciu posiłków.
+
+Wynik budżetu przy niepełnych cenach to `within_budget: null`, chyba że już
+znane kwoty przekraczają limit. Wskaźniki poszczególnych składników
+odżywczych podają liczbę znanych wartości, sumę częściową oraz pełną sumę
+lub `null`. Niepotwierdzony skład oznacza nieustalone bezpieczeństwo.
+Zatwierdzenie ponawia ocenę na aktualnych danych z wybranymi przygotowaniami,
+zachowując kontrolę rewizji, izolację i atomowość.

@@ -1059,3 +1059,144 @@ export function preparedMealTask(registry, meal, date, slot) {
   return matching.find(task=>task.plannedMeal===date+"-"+slot) ??
     matching.find(task=>!task.plannedMeal && task.status!=="used");
 }
+
+export function validateMenu({week, plan, registry, built, analysis, today, scope = {}, mealPrep, conflicts = [], allowPrepared}) {
+  const endOfWeek=isoAdd(week,6), mode=scope.mode ?? "draft";
+  const start=scope.start ?? (today>week && today<=endOfWeek ? today : week);
+  const end=scope.end ?? (scope.start ? start : endOfWeek);
+  const slots=["sniadanie","drugie_sniadanie","obiad","podwieczorek","kolacja"];
+  const days=[], issues=[];
+  const add=(code,severity,category,message,details={})=>issues.push({code,severity,category,message,
+    blocking:severity==="BLOCKER",...details});
+  const fields=["kcal","protein","fat","carbs","fiber"];
+  const byId=new Map(built.map(row=>[row.id,row]));
+  const custom=new Map((registry.recipes ?? []).map(row=>[row.id,row]));
+  const prep=new Map((registry.prep ?? []).map(row=>[row.id,row]));
+  const counts={required:0,active:0,occupied:0,skipped:0,missing:0,cooked:0,consumed:0,
+    ingredients:0,nutrition:0};
+  const strict=mode==="complete";
+  const historical=end<today;
+  for (const [index,day] of analysis.daily.entries()) {
+    if (day.day<start || day.day>end || (day.day<today && !scope.start)) continue;
+    const entries=plan.days[index] ?? {};
+    const expected=scope.slot===undefined ? Array.from({length:registry.profile.mealsPerDay},(_,slot)=>slot) : [scope.slot];
+    const assessment={date:day.day,required:mode==="prep_only"?0:expected.length,active:0,nutrition:0,
+      missing:[],skipped:[],occupied:[],cooked:[],consumed:[],
+      nutrition_fields:Object.fromEntries(fields.map(key=>[key,{known:0,subtotal:null,total:null}]))};
+    counts.required+=assessment.required;
+    for (const slot of expected) {
+      const meal=entries[slot];
+      const details={date:day.day,slot,meal:slots[slot],recipe_id:meal?.customRecipeId || meal?.recipe || undefined};
+      if (meal) { assessment.occupied.push(slot); counts.occupied++; }
+      if (!meal || meal.skipped) {
+        if (meal?.skipped) { assessment.skipped.push(slot); counts.skipped++; }
+        else { assessment.missing.push(slot); counts.missing++; }
+        if (mode!=="prep_only" && day.day>=today && (strict || !meal))
+          add(meal?"skipped_meal":"missing_meal",strict?"ERROR":"INFO","coverage",
+            meal?"Posiłek pominięty.":"Brakuje posiłku w tym slocie.",
+            {...details,expected:1,actual:0,blocking:strict,suggested_action:"Uzupełnij wskazany slot."});
+        continue;
+      }
+      counts.active++; assessment.active++;
+      if (registry.cooks?.some(row=>row.id===day.day+"-"+slot)) { counts.cooked++; assessment.cooked.push(slot); }
+      if (mealConsumption(registry,day.day,slot,meal)) { counts.consumed++; assessment.consumed.push(slot); }
+      const recipe=meal.recipe ? byId.get(meal.recipe) : custom.get(meal.customRecipeId);
+      const ingredients=meal.ingredients ?? (meal.recipe ? recipe?.ingredients : null) ?? [];
+      const portions=meal.meta?.portions ?? 1;
+      const snapshot=meal.recipeSteps?.length && ingredients.length;
+      const prepared=meal.meta?.preparedPortion;
+      const preparedTask=prep.get(prepared);
+      const confirmed=prepared && (allowPrepared===prepared || (preparedTask && preparedTask.prepOn<=day.day &&
+        preparedTask.useOn<=day.day && preparedTask.deadline>=day.day &&
+        (preparedTask.consumedPortions>0 || !preparedTask.targets?.length)));
+      if ((meal.recipe || meal.customRecipeId) && !recipe && !snapshot)
+        add("recipe_unavailable","ERROR","ingredients","Brak przepisu i pełnego zapisu receptury.",
+          {...details,blocking:strict,suggested_action:"Wybierz istniejącą recepturę."});
+      if (prepared && !confirmed)
+        add("prepared_portion_unverified","WARNING","prep","Nie można potwierdzić powiązania gotowej porcji.",
+          {...details,prep_id:prepared,suggested_action:"Sprawdź przygotowanie w Meal prep."});
+      const measures=ingredients.length>0 && ingredients.every(raw=>{
+        const [,quantity,unit]=mcpIngredient(raw);
+        return Number.isFinite(quantity) && quantity>0 && unitNames.includes(unit);
+      });
+      if (measures && Number.isInteger(portions) && portions>0) counts.ingredients++;
+      else add("ingredients_incomplete",ingredients.length?"ERROR":"WARNING","ingredients",
+        ingredients.length?"Nieprawidłowa gramatura, jednostka lub liczba porcji.":"Brak kompletnych danych surowców.",
+        {...details,blocking:strict && !confirmed,suggested_action:"Sprawdź składniki, jednostki i porcje."});
+      const nutrition=meal.meta?.nutrition;
+      const known=fields.filter(key=>Number.isFinite(nutrition?.[key]));
+      for (const key of known) {
+        const metric=assessment.nutrition_fields[key];
+        metric.known++;
+        metric.subtotal=amount((metric.subtotal ?? 0)+nutrition[key]);
+      }
+      if (known.length===fields.length) { counts.nutrition++; assessment.nutrition++; }
+      else add("nutrition_incomplete","WARNING","nutrition","Brak pełnego bilansu odżywczego.",
+        {...details,expected:fields,actual:known,suggested_action:"Uzupełnij dane receptury lub katalogu."});
+      if (recipe && recipePreference(registry.profile,recipe,meal.recipe?"built":"custom")==="exclude")
+        add("recipe_excluded","BLOCKER","safety","Przepis jest wykluczony w profilu.",details);
+      if (recipe?.addedAlcohol || ingredients.some(raw=>!ingredientAllowed(registry,{name:mcpIngredient(raw)[0]})))
+        add("added_alcohol","BLOCKER","safety","Posiłek zawiera składnik z dodanym alkoholem.",details);
+      if (ingredients.some(raw=>{const [name,,unit]=mcpIngredient(raw);return !matchProduct(registry.products,name,unit);}))
+        add("product_unverified","WARNING","safety","Nie potwierdzono identyfikacji lub jednostki produktu.",
+          {...details,suggested_action:"Sprawdź produkt i jednostkę w katalogu."});
+      if (slot===1 && index<5 && registry.profile.portableWeekdays && meal.meta?.portable!==true)
+        add("portable_breakfast",meal.meta?.portable===false?"ERROR":"WARNING","time",
+          "Sprawdź możliwość zabrania drugiego śniadania.",
+          {...details,expected:true,actual:meal.meta?.portable ?? null,blocking:strict && day.day>=today});
+    }
+    const selected=day.morning_meals.filter(row=>expected.includes(row.slot));
+    const total=key=>selected.every(row=>row[key]!=null) ? selected.reduce((sum,row)=>sum+row[key],0) : null;
+    assessment.morning={planned_minutes:total("planned_morning_minutes"),effective_minutes:total("effective_morning_minutes"),
+      limit:registry.profile.morningMinutes,conditional:selected.some(row=>row.evening_prep_required && row.evening_prep_status!=="ready")};
+    const morning={date:day.day,unit:"min",expected:assessment.morning.limit};
+    if (selected.some(row=>row.morning_time_unknown)) add("unknown_time","WARNING","time","Czas śniadań jest nieustalony.",morning);
+    if (assessment.morning.conditional) add("conditional_morning","WARNING","prep","Czas poranny zależy od przygotowania.",
+      {...morning,suggested_action:"Sprawdź termin i status przygotowania."});
+    const minutes=assessment.morning.conditional && day.day>today ? assessment.morning.planned_minutes : assessment.morning.effective_minutes;
+    if (minutes!=null && minutes>assessment.morning.limit) add("morning_limit","ERROR","time","Śniadania przekraczają limit poranny.",
+      {...morning,actual:minutes,blocking:strict && day.day>=today});
+    for (const metric of Object.values(assessment.nutrition_fields)) {
+      if (assessment.active && metric.known===assessment.active && assessment.active===assessment.required) metric.total=metric.subtotal;
+    }
+    days.push(assessment);
+  }
+  for (const conflict of conflicts) add(
+    conflict.includes("budżet")?"budget_conflict":conflict.includes("Zablokowany")?"meal_locked":"operation_conflict",
+    conflict.includes("budżet")?"ERROR":"BLOCKER","operation",conflict,{blocking:true});
+  for (const proposal of mealPrep?.conflicts ?? []) {
+    const date=String(proposal.key ?? "").match(/20\d\d-\d\d-\d\d/)?.[0];
+    if (date && (date<start || date>end || date<today)) continue;
+    add("prep_conflict","ERROR","prep",proposal.reason,{date,blocking:strict,suggested_action:"Sprawdź podgląd Meal prep."});
+  }
+  const budget=analysis.budget;
+  const unknown=budget.unknownCosts+budget.missingManualPrices;
+  const over=cents(budget.actual)+cents(budget.estimatedPurchases)>cents(budget.limit);
+  if (unknown) add("unknown_prices","WARNING","budget","Część zakupów nie ma znanej ceny.",
+    {actual:unknown,suggested_action:"Uzupełnij ceny zakupów i opakowań."});
+  if (over) add("budget_limit","ERROR","budget","Znany koszt przekracza limit tygodnia.",
+    {actual:amount(budget.actual+budget.estimatedPurchases),expected:budget.limit,unit:"PLN",blocking:mode!=="prep_only"});
+  if (analysis.ingredientBalance.some(row=>row.toBuyForMeals>0))
+    add("purchases_required","WARNING","stock","Część składników wymaga zakupu.",
+      {suggested_action:"Sprawdź listę zakupów i dostępność produktów."});
+  if (analysis.ingredientBalance.some(row=>row.stockUsed>0))
+    add("stock_reused","INFO","stock","Plan wykorzystuje istniejące zapasy.");
+  const counter=severity=>issues.filter(row=>row.severity===severity).length;
+  return {valid:!conflicts.length,complete:counts.required ? counts.active===counts.required : null,
+    ingredients_complete:counts.active ? counts.ingredients===counts.active : null,
+    nutrition_complete:counts.active ? counts.nutrition===counts.active : null,
+    budget_verified:unknown===0,within_budget:over?false:unknown?null:true,
+    safety_verified:issues.some(row=>row.category==="safety" && row.blocking) ? false : null,
+    preparation_feasible:issues.some(row=>row.code==="prep_conflict" || row.code==="morning_limit")?false:
+      issues.some(row=>["conditional_morning","unknown_time"].includes(row.code)) || !counts.active ? null : true,
+    ready_to_commit:!historical && !issues.some(row=>row.blocking),
+    blockers_count:counter("BLOCKER"),errors_count:counter("ERROR"),warnings_count:counter("WARNING"),info_count:counter("INFO"),
+    validation_scope:{mode,start,end,...(scope.slot===undefined?{}:{slot:scope.slot}),historical},counts,days,budget,issues};
+}
+
+export function validationChanges(before, after) {
+  const key=row=>JSON.stringify([row.code,row.category,row.date,row.slot,row.recipe_id,row.product_id,row.prep_id,row.message]);
+  const beforeKeys=new Set(before.issues.map(key)), afterKeys=new Set(after.issues.map(key));
+  return {existing:before.issues, resolved:before.issues.filter(row=>!afterKeys.has(key(row))),
+    introduced:after.issues.filter(row=>!beforeKeys.has(key(row))),remaining:after.issues.filter(row=>beforeKeys.has(key(row)))};
+}

@@ -465,9 +465,11 @@ async function callRegistryTool(db, user, name, args) {
     };
     const view = args.view ?? "dashboard";
     check(Object.hasOwn(views, view), "Nieznany zakres analizy.");
+    const mealPrep=view==="dashboard" ? previewMealPrep(week,plan.state,registry.data,recipes,today) : null;
+    const validation=mealPrep ? validateMenu({week,plan:plan.state,registry:registry.data,built:recipes,analysis:result,today,mealPrep}) : null;
     return { week, week_revision: plan.revision, registry_revision: registry.revision,
       ...Object.fromEntries(views[view].map(key => [key, result[key]])),
-      ...(view==="dashboard" ? {meal_prep:previewMealPrep(week,plan.state,registry.data,recipes,today)} : {}) };
+      ...(view==="dashboard" ? {meal_prep:mealPrep,validation} : {}) };
   }
   if (name === "schedule_recipe") {
     const week = args.week;
@@ -511,6 +513,10 @@ async function verifyMealProducts(db, user, week, state) {
             sameBackup({...cleanMeal(meal), skipped:undefined},{...entry, skipped:undefined})), "Przepis jest niedostępny.");
       }
       if (entry.skipped) continue;
+      const recipe=entry.recipe ? recipesById.get(entry.recipe) : data.recipes.find(row=>row.id===entry.customRecipeId);
+      check(!recipe || recipePreference(data.profile,recipe,entry.recipe?"built":"custom")!=="exclude",
+        "Przepis jest wykluczony w profilu.");
+      check(!recipe?.addedAlcohol,"Przepis zawiera dodany alkohol.");
       const ingredients = entry.ingredients ?? recipesById.get(entry.recipe)?.ingredients ?? [];
       check(ingredients.every(([name, , unit]) => ingredientAllowed(data, { name, unit })), "Posiłek zawiera produkt z dodanym alkoholem.");
     }

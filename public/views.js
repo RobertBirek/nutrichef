@@ -1,5 +1,5 @@
 import { renderIcon } from "./icons.js";
-import { preparedMealTask, plannedPurchase, purchaseDisplayLabel, prepPortionBalance, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
+import { validateMenu, previewMealPrep, preparedMealTask, plannedPurchase, purchaseDisplayLabel, prepPortionBalance, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
 
 export const nav = [
   ["pulpit", "Pulpit", "layout-dashboard"], ["plan", "Jadłospis", "calendar-days"], ["zakupy", "Zakupy", "shopping-basket"],
@@ -98,7 +98,7 @@ const pill = (text, type = "") => `<span class="pill ${h(type)}">${h(text)}</spa
 const metric = (label, value) => `<article class="metric"><span>${h(label)}</span><strong>${h(value)}</strong></article>`;
 const link = (label, target) => `<a class="button ghost icon-button" href="#${h(target)}"
   aria-label="${h(label)}" data-tooltip="${h(label)}">${renderIcon("arrow-up-right")}</a>`;
-const row = (title, subtitle, trail = "") => `<li class="list-row"><div><strong>${h(title)}</strong>${subtitle ? `<small>${h(subtitle)}</small>` : ""}</div><div class="actions">${trail}</div></li>`;
+const row = (title, subtitle, trail = "", slot = null) => `<li class="list-row"${slot==null?"":' tabindex="-1" data-validation-slot="'+slot+'"'}><div><strong>${h(title)}</strong>${subtitle ? `<small>${h(subtitle)}</small>` : ""}</div><div class="actions">${trail}</div></li>`;
 const list = (rows, message) => rows.length ? `<ul class="list">${rows.join("")}</ul>` : empty(message);
 const edit = (collection, id, label = "Edytuj") => action(label, "edit", { collection, id });
 const tab = (label, name, value, current) => `<button class="ghost" type="button" data-action="${name}" data-value="${h(value)}" aria-pressed="${value === current}">${h(label)}</button>`;
@@ -119,6 +119,48 @@ function warnings(ctx, day = "") {
     "Brak ostrzeżeń dla wpisanych posiłków.");
 }
 
+export function validationPanel(report, week) {
+  const title={BLOCKER:"Błędy blokujące",ERROR:"Błędy planu",WARNING:"Ostrzeżenia",INFO:"Informacje"};
+  const labels={budget:"Budżet",prep:"Meal prep",stock:"Zapasy",ingredients:"Przepisy"};
+  const targets={budget:"budzet",prep:"prep",stock:"zapasy",ingredients:"przepisy"};
+  const range=dayLabel(report.validation_scope.start)+" – "+dayLabel(report.validation_scope.end);
+  const groups=Object.entries(title).map(([level,label])=>{
+    const all=report.issues.filter(row=>row.severity===level);
+    return all.length ? `<details ${level==="BLOCKER"||level==="ERROR"?"open":""}>
+      <summary>${label} · ${all.length}</summary>${list(all.map(row=>{
+        const offset=row.date ? Math.round((Date.parse(row.date)-Date.parse(week))/86400000) : -1;
+        const jump=offset>=0 && offset<7 ? action("Przejdź do dnia "+dayLabel(row.date),"validation-day",{day:offset,slot:row.slot ?? ""}) :
+          targets[row.category] ? '<a class="button ghost" href="#'+targets[row.category]+'">'+labels[row.category]+'</a>' : "";
+        return validationRow(row,jump);
+      }),"")}</details>` : "";
+  }).join("");
+  const preparation=report.preparation_feasible===true ? "wykonalne" : report.preparation_feasible===false ? "wymaga zmiany" : "nieustalone";
+  const budget=report.within_budget===false?"przekroczony":report.budget_verified?"zweryfikowany":"ceny niepełne";
+  return card("Walidacja jadłospisu",`<p>${h(range)} · posiłki ${report.counts.active}/${report.counts.required}
+    · braki ${report.counts.missing} · pominięte ${report.counts.skipped}</p>
+    <p>Pełne dane odżywcze ${report.counts.nutrition}/${report.counts.active} · budżet ${budget} · przygotowania ${preparation}</p>`+groups);
+}
+
+function validationRow(issue,jump) {
+  return row(issue.message,[issue.date?dayLabel(issue.date):"",issue.slot!=null?slots[issue.slot]:"",
+    issue.suggested_action].filter(Boolean).join(" · "),jump);
+}
+
+function currentValidation(ctx, scope) {
+  return validateMenu({week:ctx.week, plan:ctx.plan, registry:ctx.registry, built:ctx.built, analysis:ctx.analysis,
+    today:ctx.today,scope,mealPrep:previewMealPrep(ctx.week,ctx.plan,ctx.registry,ctx.built,ctx.today)});
+}
+
+const nutritionLabels={kcal:"Energia",protein:"Białko",fat:"Tłuszcz",carbs:"Węglowodany",fiber:"Błonnik"};
+
+function validationNutrition(day) {
+  if (!day?.active) return empty("Brak danych odżywczych dla tego dnia.");
+  return `<p class="muted">Pełne dane dla ${day.nutrition} z ${day.active} posiłków (${day.required} wymaganych).</p>`+
+    list(Object.entries(day.nutrition_fields).map(([key,metric])=>row(nutritionLabels[key],
+      metric.subtotal==null ? "Nieustalone" : qty(metric.subtotal)+(key==="kcal"?" kcal":" g")+
+      (metric.total==null ? " · suma częściowa ("+metric.known+"/"+day.required+")" : ""))),"");
+}
+
 function dashboard(ctx) {
   const { analysis: a, registry } = ctx;
   const planned = a.daily.reduce((sum, day) => sum + day.meals, 0);
@@ -127,6 +169,7 @@ function dashboard(ctx) {
   const next = a.shopping.find(cycle => cycle.end >= ctx.today);
   const day = a.daily.find(item => item.day === ctx.today) || a.daily[ctx.day];
   const budget = a.budget;
+  const validation=currentValidation(ctx);
   const widgets={
     today:()=>todayCard(ctx,day.day),
     plan:()=>card("Plan posiłków",`<div class="chart" role="list" aria-label="Posiłki w poszczególnych dniach">${a.daily.map((day,i)=>
@@ -141,10 +184,8 @@ function dashboard(ctx) {
       row("Limit",pln(budget.limit)),row("Wydatki",pln(budget.actual)),row("Pozostało",pln(budget.remaining)),
       row("Szacowane zakupy",budget.unknownCosts ? pln(budget.estimatedPurchases)+" · część cen nieustalona" : pln(budget.estimatedPurchases))
     ],""),link("Budżet","budzet")),
-    nutrition:()=>card("Wartości odżywcze · "+dayLabel(day.day),day.nutritionCount ?
-      list([row("Posiłki z oszacowaniem",day.nutritionCount+" / "+day.meals),row("Energia",qty(day.nutrition.kcal)+" kcal"),
-        row("Białko, tłuszcz, węglowodany",[day.nutrition.protein,day.nutrition.fat,day.nutrition.carbs].map(x=>qty(x)+" g").join(" · "))],"")
-      : empty("Brak danych odżywczych dla tego dnia."),link("Jadłospis","plan")),
+    nutrition:()=>card("Wartości odżywcze · "+dayLabel(day.day),
+      validationNutrition(validation.days.find(row=>row.date===day.day)),link("Jadłospis","plan")),
     restock:()=>card("Produkty poniżej MIN",list(a.inventory.filter(item=>item.status==="low").map(item=>
       row(item.name,qty(item.onHand)+" / "+qty(item.min)+" "+item.unit)),"Brak produktów poniżej MIN."),link("Zapasy","zapasy")),
     reserved:()=>card("Rezerwacje składników",list(a.deadlines.filter(lot=>lot.plannedUsed>0).map(lot=>
@@ -156,7 +197,7 @@ function dashboard(ctx) {
       <p>${planned} / ${target} posiłków w planie tygodnia</p></div><a class="button" href="#plan">Jadłospis</a></section>`+
     `<div class="toolbar kitchen-shortcuts">${action("Co ugotuję z tego, co mam?","cook-from-stock",{},"")}
       ${action("Zmieniły się plany","plans-changed")}${action("Plan gotowania na jutro","tomorrow-workflow")}</div>`+
-    (enabled.length ? '<div class="grid two">'+enabled.map(item=>widgets[item.key]()).join("")+"</div>" : empty("Wybierz sekcje przyciskiem Dostosuj."));
+    validationPanel(validation,ctx.week) + (enabled.length ? '<div class="grid two">'+enabled.map(item=>widgets[item.key]()).join("")+"</div>" : empty("Wybierz sekcje przyciskiem Dostosuj."));
 
 }
 
@@ -199,9 +240,8 @@ function calendar(ctx) {
   const records = ctx.plan.days[ctx.day] || {};
   const data = ctx.registry.profile;
   const shownSlots = slots.map((slot, index) => ({ slot, index })).filter(({ index }) => index < data.mealsPerDay || records[index]);
-  const nutrition = day.nutritionCount ? `<p class="muted">Oszacowane dla ${day.nutritionCount} z ${day.meals} posiłków ·
-    ${qty(day.nutrition.kcal)} kcal · B ${qty(day.nutrition.protein)} g · T ${qty(day.nutrition.fat)} g · W ${qty(day.nutrition.carbs)} g · błonnik ${qty(day.nutrition.fiber)} g</p>`
-    : empty("Brak danych odżywczych dla tego dnia.");
+  const validation=currentValidation(ctx,{start:day.day,end:day.day});
+  const nutrition=validationNutrition(validation.days[0]);
   const heading=head("Jadłospis",action("Symuluj zmianę","plan-simulation")+action("Ułóż menu","auto-menu")+
     action(ctx.weekView?"Widok dnia":"Widok tygodnia","week-view")+action("Widok miesiąca","month-view")+
     (Object.values(ctx.plan.days).some(day=>Object.keys(day).length)?action("Kopiuj tydzień","copy-week")+action("Powiąż receptury","recipe-links"):"")+
@@ -212,7 +252,7 @@ function calendar(ctx) {
       return meal?[row(label,meal.name+(meal.skipped?" · Pominięte":"")+(mealLocked(ctx.registry,item.day,slot)?" · Zablokowane":""))]:[];
     }),"Brak posiłków."),action("Otwórz dzień","open-plan-day",{value:index}))
   ).join("")+"</div>";
-  return heading + morningSummary(day,data.morningMinutes) + `<div class="days" role="group" aria-label="Dni tygodnia">${ctx.analysis.daily.map((item, index) =>
+  return heading + validationPanel(validation,ctx.week) + morningSummary(day,data.morningMinutes) + `<div class="days" role="group" aria-label="Dni tygodnia">${ctx.analysis.daily.map((item, index) =>
     `<button class="day" type="button" data-action="day" data-value="${index}" aria-pressed="${index === ctx.day}" aria-label="${shortDays[index]} ${dayLabel(item.day)}">
       <span>${shortDays[index]}</span><b>${Number(item.day.slice(-2))}</b><small>${item.meals}/${item.target}</small></button>`).join("")}</div>` +
     `<div class="grid two">` + card(dayLabel(day.day), list(shownSlots.map(({ slot, index }) => {
@@ -223,14 +263,14 @@ function calendar(ctx) {
       const locked=entry && mealLocked(ctx.registry,day.day,index);
       const prep=entry && preparedMealTask(ctx.registry,entry,day.day,index);
       if (entry?.skipped) return row(slot,entry.name+" · Pominięte",
-        locked ? "" : action("Cofnij pominięcie","restore-meal",{slot:index}));
+        locked ? "" : action("Cofnij pominięcie","restore-meal",{slot:index}),index);
       const skip=entry && !locked && !cooked && !consumed ? action("Pomiń danie","skip-meal",{slot:index}) : "";
       const prepare=entry && !consumed && day.day>=ctx.today && prep?.status!=="ready" && prep?.status!=="used"
         ? action("Oznacz jako przygotowane","prepare-planned-meal",{slot:index}) : "";
       const status=(prep?.status==="ready"?" · Przygotowane":"")+(locked?" · Zablokowane":"")+(cooked?" · Ugotowane"+(cost.known_cost==null?" · koszt nieustalony":" · składniki "+pln(cost.known_cost)+(cost.unknown_lots?" + braki cen":"")):"")+(consumed?" · Zjedzone ("+consumed.portions+")":"");
       const details = entry?.meta?.portions ? " · " + entry.meta.portions + " porcji" : "";
       return row(slot, entry ? entry.name + details + status : "Do zaplanowania",
-        skip + prepare + (entry ? action("Szczegóły dania","meal-recipe",{slot:index}) + (day.day<=ctx.today?action(consumed?"Cofnij spożycie":"Oznacz jako zjedzone","meal-consumption",{slot:index}):"")+(recipeForMeal(entry,ctx.built,ctx.registry.recipes) ? action("Gotuj","cooking-meal",{slot:index}) : "")+ (locked?"":action("Zamienniki","swaps",{slot:index})+(!cooked && !consumed?action("Przenieś","move-meal",{slot:index}):"")) + (day.day <= ctx.today && !ctx.registry.cooks?.some(c=>c.id===day.day+"-"+index) ? action("Ugotowane","cook",{slot:index}) : "") : "") + (entry?action(locked?"Odblokuj":"Zablokuj","meal-lock",{slot:index}):"") + (locked?"":action((entry ? "Zmień " : "Dodaj ") + slotObjects[index], "meal", { slot: index })));
+        skip + prepare + (entry ? action("Szczegóły dania","meal-recipe",{slot:index}) + (day.day<=ctx.today?action(consumed?"Cofnij spożycie":"Oznacz jako zjedzone","meal-consumption",{slot:index}):"")+(recipeForMeal(entry,ctx.built,ctx.registry.recipes) ? action("Gotuj","cooking-meal",{slot:index}) : "")+ (locked?"":action("Zamienniki","swaps",{slot:index})+(!cooked && !consumed?action("Przenieś","move-meal",{slot:index}):"")) + (day.day <= ctx.today && !ctx.registry.cooks?.some(c=>c.id===day.day+"-"+index) ? action("Ugotowane","cook",{slot:index}) : "") : "") + (entry?action(locked?"Odblokuj":"Zablokuj","meal-lock",{slot:index}):"") + (locked?"":action((entry ? "Zmień " : "Dodaj ") + slotObjects[index], "meal", { slot: index })),index);
     }), "Brak posiłków.") + nutrition) + consumedNutritionCard(ctx) + card("Reguły dnia", warnings(ctx, day.day)) + "</div>";
 }
 

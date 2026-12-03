@@ -2,7 +2,7 @@ import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
 import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, packageLabel, plannedPurchase, scannedCatalogPackage, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, mealIngredientsAfterPrep, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
-import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage } from "./views.js";
+import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage, validationPanel } from "./views.js";
 
 const $ = id => document.getElementById(id);
 const view = $("view");
@@ -913,10 +913,10 @@ document.addEventListener("submit", event => {
         source_week:data.source,source_revision:Number(data.revision)});
       const menu="<ul>"+result.copied.map(row=>"<li>"+h(dayLabel(row.date)+" · "+slots[row.slot]+" · "+row.name)+"</li>").join("")+"</ul>";
       const messages=[...result.conflicts,...result.warnings.map(item=>item.text)];
-      const body="<p>Posiłki do dodania: "+result.copied.length+"</p>"+menu+planChangesMarkup(result.changes)+mealPrepMarkup(result.meal_prep)+
+      const body="<p>Posiłki do dodania: "+result.copied.length+"</p>"+menu+planChangesMarkup(result.changes)+mealPrepMarkup(result.meal_prep)+(result.validation?validationPanel(result.validation,result.week):"")+
         (messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
       keepDialog=true;
-      if(result.valid) form("Podgląd kopiowania tygodnia","plan-commit",body,{
+      if(result.simulation_id) form("Podgląd kopiowania tygodnia","plan-commit",body,{
         data:{simulation:result.simulation_id,key:crypto.randomUUID()},submit:"Zapisz w tygodniu docelowym"});
       else showDialog("Konflikt planu",body);
       return "Sprawdzono propozycję.";
@@ -958,10 +958,10 @@ document.addEventListener("submit", event => {
       const coverageMarkup=coverage?"<p>"+h("Nowe: "+coverage.added+" · zachowane: "+coverage.kept+
         " · puste: "+coverage.missing+" / "+coverage.target)+"</p>":"";
       const body = (automatic?"<p>Priorytet · "+h(menuPriorities[proposed.priority])+"</p>":"")+coverageMarkup+weightSummary+menu+
-        planChangesMarkup(proposed.changes)+mealPrepMarkup(proposed.meal_prep)+
+        planChangesMarkup(proposed.changes)+mealPrepMarkup(proposed.meal_prep)+(proposed.validation?validationPanel(proposed.validation,proposed.week):"")+
         (lines.length?"<ul>"+lines.map(l=>"<li>"+h(l)+"</li>").join("")+"</ul>":"");
       keepDialog = true;
-      if (proposed.valid) form("Wynik symulacji","plan-commit",body,{
+      if (proposed.simulation_id) form("Wynik symulacji","plan-commit",body,{
         data:{simulation:proposed.simulation_id,key:crypto.randomUUID()},submit:"Zapisz plan"
       });
       else showDialog("Konflikt planu",body);
@@ -1050,7 +1050,7 @@ document.addEventListener("submit", event => {
         ? previous.name+" · "+dayLabel(day)+" → "+dayLabel(destination)
         : dayLabel(day)+" · "+slots[slot]+": "+(previous?.name || "puste miejsce")+" → "+(replacement?.name || "posiłek poza domem"))+"</p>";
       const messages=[...proposed.conflicts,...proposed.warnings.filter(row=>!row.day || row.day===day).map(row=>row.text)];
-      const body=summary+planChangesMarkup(proposed.changes)+mealPrepMarkup(proposed.meal_prep)+(messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
+      const body=summary+planChangesMarkup(proposed.changes)+mealPrepMarkup(proposed.meal_prep)+(proposed.validation?validationPanel(proposed.validation,proposed.week):"")+(messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
       keepDialog=true;
       if (proposed.simulation_id && !proposed.warnings.some(row=>(row.day===day || (move && row.day===destination)) && ["morning","portable","unknown_time"].includes(row.code))) form("Podgląd zmiany","plan-commit",body,{data:{simulation:proposed.simulation_id,key:crypto.randomUUID()},submit:"Zatwierdź zmianę"});
       else showDialog("Sprawdź zmianę planu",body);
@@ -1304,6 +1304,20 @@ document.addEventListener("click", event => {
     modal.close();
     render();
     void load();
+  }
+  if (selected==="validation-day") {
+    if (modal.open) modal.close();
+    settings.day=Number(data.day);
+    settings.weekView=false;
+    const focus=()=>document.querySelector(data.slot ? '[data-validation-slot="'+data.slot+'"]' : ".days .selected")?.focus();
+    if (location.hash!=="#plan") {
+      addEventListener("hashchange",focus,{once:true});
+      location.hash="plan";
+    } else {
+      render();
+      focus();
+    }
+    return;
   }
   if(selected==="week-view" || selected==="open-plan-day") {
     settings.weekView=selected==="week-view"?!settings.weekView:false;

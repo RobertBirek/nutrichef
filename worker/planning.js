@@ -1,6 +1,19 @@
+const validationScopeShape = schema({
+  mode:choice(["draft","partial","complete","prep_only"]),start:dateValue,end:dateValue,slot:integer(0,4)
+},[]);
+
+function readValidationScope(week, scope) {
+  if (!scope) return {};
+  const start=scope.start ?? week;
+  const end=scope.end ?? (scope.start ? start : isoAdd(week,6));
+  check(start>=week && end<=isoAdd(week,6) && start<=end,"Zakres walidacji musi mieścić się w tygodniu.");
+  check(scope.slot===undefined || start===end,"Pojedynczy slot wymaga jednego dnia.");
+  return {...scope,start,end};
+}
+
 const planningInput = schema({
   ...motion,
-  meal_prep_only:bool,
+  meal_prep_only:bool, validation_scope:validationScopeShape,
   changes: tools.find(tool => tool.name === "update_meals").inputSchema.properties.changes,
   leftover: schema({id:idValue,date:dateValue,slot:integer(0,4)}),
   custom_recipe: schema({id:idValue,date:dateValue,slot:integer(0,4)})
@@ -58,7 +71,7 @@ const planningTools = [
   ["get_schema_info", "Wersja schematu i schematy rejestrów", schema({})],
   ["validate_plan", "Oceń proponowane zmiany tygodnia i oblicz bilans", planningInput],
   ["simulate_plan", "Przelicz proponowane zmiany bez zapisu jadłospisu", planningInput],
-  ["generate_menu", "Zaproponuj jadłospis na 2–7 dni w obrębie tygodnia, zachowując istniejące posiłki", schema({...motion,start:dateValue,days:integer(2,7),priority:choice(Object.keys(menuPriorities)),weights:menuWeightsShape},[...Object.keys(motion),"start","days"])],
+  ["generate_menu", "Zaproponuj jadłospis na 2–7 dni w obrębie tygodnia, zachowując istniejące posiłki", schema({...motion,start:dateValue,days:integer(2,7),priority:choice(Object.keys(menuPriorities)),weights:menuWeightsShape,validation_scope:validationScopeShape},[...Object.keys(motion),"start","days"])],
   ["commit_plan", "Zapisz zaakceptowaną symulację z kontrolą rewizji", schema({
     simulation_id:idValue, idempotency_key:idValue,
     meal_prep:array(schema({key:string(180,1),location:choice(Object.keys(locations))},["key"]),35),
@@ -178,7 +191,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.40.4",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.41.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -230,7 +243,9 @@ async function planningData(db,user,name,args) {
         : source || !args.changes?[]:(applyMeals(proposed,week,args.changes),[]);
   let leftover;
   if (["simulate_plan","validate_plan"].includes(name))
-    check([args.changes,args.leftover,args.custom_recipe,args.meal_prep_only].filter(Boolean).length===1,"Wybierz jedną zmianę planu.");
+    check([args.changes,args.leftover,args.custom_recipe,args.meal_prep_only].filter(Boolean).length===1 ||
+      (name==="validate_plan" && !args.changes && !args.leftover && !args.custom_recipe && !args.meal_prep_only),
+      "Wybierz jedną zmianę planu.");
   const linked=args.leftover || args.custom_recipe;
   if (linked) {
     const {id,date,slot}=linked;
@@ -292,14 +307,30 @@ async function planningData(db,user,name,args) {
   if(analysis.budget.unknownCosts || analysis.budget.missingManualPrices) warnings.push({code:"unknown_prices",text:"Część zakupów nie ma znanej ceny."});
   if(unfilled.length) warnings.push({code:"unfilled",text:"Brak pasujących przepisów dla "+unfilled.length+" pozycji."});
   const coverage=name==="generate_menu"?menuCoverage(week,args.start,args.days,old.state,registry.data.profile.mealsPerDay,recommendations,unfilled):null;
-  const result={...(name==="generate_menu"?{priority,recommendations,coverage,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,meal_prep:mealPrep,...(leftover ? {leftover} : {}),valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
+  const defaults=args.meal_prep_only ? {mode:"prep_only"} :
+    name==="generate_menu" ? {mode:"partial",start:args.start,end:isoAdd(args.start,args.days-1)} :
+    linked ? {mode:"partial",start:linked.date,slot:linked.slot} :
+    args.changes?.length===1 ? {mode:"partial",start:args.changes[0].date,slot:meals.indexOf(args.changes[0].meal)} :
+    args.destination ? {mode:"partial",start:args.destination} : {mode:"draft"};
+  const scope=readValidationScope(week,args.validation_scope ? {...defaults,...args.validation_scope,
+    slot:args.validation_scope.slot,start:args.validation_scope.start,end:args.validation_scope.end} : null);
+  const assessmentScope=args.validation_scope ? scope : defaults;
+  const input={week,registry:registry.data,built:recipes,today,scope:assessmentScope};
+  const earlierValidation=validateMenu({...input,plan:old.state,analysis:previous,
+    mealPrep:previewMealPrep(week,old.state,registry.data,recipes,today)});
+  const validation=validateMenu({...input,plan:state,analysis,mealPrep,conflicts,allowPrepared:leftover?.id});
+  const validation_changes=validationChanges(earlierValidation,validation);
+  // Existing out-of-scope issues do not prevent a partial correction.
+  if (assessmentScope.mode!=="complete") validation.ready_to_commit=!conflicts.length &&
+    !validation_changes.introduced.some(issue=>issue.blocking);
+  const result={...(name==="generate_menu"?{priority,recommendations,coverage,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,validation,validation_changes,meal_prep:mealPrep,...(leftover ? {leftover} : {}),valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
     balance:analysis.ingredientBalance,shopping:analysis.shopping,budget:analysis.budget,daily:analysis.daily,inventory:analysis.inventory};
-  if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid) {
+  if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid && validation.ready_to_commit) {
     result.simulation_id=crypto.randomUUID();
     await db.batch([
       db.prepare("DELETE FROM nutrichef_plan_runs WHERE user_id=? AND expires_at <= unixepoch()").bind(user),
       db.prepare("INSERT INTO nutrichef_plan_runs (user_id,id,week,week_revision,registry_revision,state,expires_at) VALUES (?,?,?,?,?,?,unixepoch()+3600)")
-        .bind(user,result.simulation_id,week,old.revision,registry.revision,JSON.stringify({plan:state,today,source,leftover,mealPrep,prepOnly:args.meal_prep_only===true,calendarRevision:calendar.reduce((sum,row)=>sum+row.revision,0)}))
+        .bind(user,result.simulation_id,week,old.revision,registry.revision,JSON.stringify({plan:state,today,source,leftover,mealPrep,scope:assessmentScope,prepOnly:args.meal_prep_only===true,calendarRevision:calendar.reduce((sum,row)=>sum+row.revision,0)}))
     ]);
   }
   return result;
@@ -368,6 +399,19 @@ async function commitSimulation(db,user,args) {
           next.budget.estimatedPurchases<=previous.budget.estimatedPurchases,
           "Zaakceptowane partie przekraczają budżet tygodnia "+week+".");
       }
+    }
+    await verifyMealProducts(db,user,run.week,proposal.plan);
+    if (proposal.scope) {
+      const calendar=await readReservationCalendar(db,user,today);
+      const next=analyzeAcrossWeeks(run.week,proposal.plan,data,recipes,today,calendar);
+      const previous=analyzeAcrossWeeks(run.week,old.state,registry.data,recipes,today,calendar);
+      const evaluation={week:run.week,built:recipes,today,scope:proposal.scope};
+      const validation=validateMenu({...evaluation,plan:proposal.plan,registry:data,analysis:next,
+        allowPrepared:proposal.leftover?.id,mealPrep:previewMealPrep(run.week,proposal.plan,data,recipes,today)});
+      const baseline=validateMenu({...evaluation,plan:old.state,registry:registry.data,analysis:previous});
+      check(proposal.scope.mode==="complete" ? validation.ready_to_commit :
+        !validationChanges(baseline,validation).introduced.some(issue=>issue.blocking),
+        "Plan wymaga ponownej walidacji przed zapisem.");
     }
     check(!proposal.prepOnly || selections.length,"Wybierz przygotowania do zapisania.");
     await commitChanges(db,user,run.week,"Zapis symulacji planu",proposal.prepOnly ? null : {old,state:proposal.plan},reg,null,[
