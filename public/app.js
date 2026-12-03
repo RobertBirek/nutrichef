@@ -1,7 +1,7 @@
 import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -2053,6 +2053,10 @@ function mealPrepMarkup(preview) {
   const lists=[...preview.reusable.map(row=>"Do wykorzystania · "+row.name+" · "+row.status),
     ...preview.obsolete.map(row=>"Poza bieżącym planem · "+row.name+" · "+row.portions+" porcji"),
     ...preview.conflicts.map(row=>row.name+" · "+row.reason)];
+  for (const change of preview.assignment_changes ?? [])
+    lists.push("Zwolnienie przydziału · "+change.meal+" · "+change.portions+" porcji");
+  for (const row of preview.batch_balance?.ingredients ?? [])
+    lists.push(row.name+" · pełna partia "+row.full+" "+row.unit+" · dodatkowo "+row.additional+" "+row.unit);
   if (preview.proposals.length && preview.ingredients_to_check?.length)
     lists.push("Do sprawdzenia na liście zakupów: "+preview.ingredients_to_check.map(row=>row.name+" "+row.quantity+" "+row.unit).join(", "));
   const morning=(preview.morning ?? []).filter(row=>row.morning_conditional && row.planned_morning_minutes!=null)
@@ -2224,7 +2228,7 @@ function openQuickPlan(data) {
   const suggested=Boolean(data.id);
   const tomorrow=isoAdd(today,1);
   const leftovers=registry.data.prep.filter(task=>availableLeftover(task,today) || availableLeftover(task,tomorrow));
-  const options=[["","Posiłek poza domem"],["move","Przenieś posiłek na następny dzień"],...leftovers.map(task=>[task.id,task.name+" · "+dayLabel(task.useOn)+" · "+task.portions+" porcji"])];
+  const options=[["","Posiłek poza domem"],["move","Przenieś posiłek na następny dzień"],...leftovers.map(task=>[task.id,task.name+" · "+dayLabel(task.useOn)+" · "+prepPortionBalance(task).free+" wolnych porcji"])];
   form(suggested?"Zaplanuj danie":"Zmieniły się plany","quick-plan",
     select("Dzień","date",suggested?today:tomorrow,[[today,"Dzisiaj"],[tomorrow,"Jutro"]],true) +
     select("Posiłek","slot",built.find(recipe=>data.source==="built" && recipe.id===data.id)?.slot ?? 2,slots.map((label,index)=>[index,label]),true) +

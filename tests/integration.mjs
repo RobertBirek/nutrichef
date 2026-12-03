@@ -9,8 +9,10 @@ const week = "2026-11-30";
 const apiWeek = "/api/weeks/" + week;
 const user = "test_owner";
 const existing = { budget: 390, days: { 0: { 0: { recipe: "owsianka", name: "Owsianka" } } }, items: [] };
+let fixtureDatabase;
 const sqlite = new DatabaseSync(":memory:");
 const env = testDatabase(sqlite => {
+  fixtureDatabase=sqlite;
   sqlite.prepare("INSERT INTO nutrichef_weeks (user_id, week, revision, state) VALUES (?, ?, ?, ?)")
     .run(user, week, 4, JSON.stringify(existing));
 }, sqlite);
@@ -1208,7 +1210,11 @@ test("NC-003: poniedziałkowy podgląd partii, atomowy zapis, deduplikacja, rewi
   assert.equal(prep.total,1);
   assert.equal(prep.records[0].recipeId,batch.id);
   assert.equal(prep.records[0].status,"planned");
-  assert.deepEqual((await overview()).shopping,shopping.shopping);
+  const afterShopping=await overview();
+  const sumNeeds=rows=>rows.ingredientBalance.find(row=>row.name==="Owies").required;
+  assert.equal(sumNeeds(shopping)-sumNeeds(afterShopping),100);
+  const preparationWeek=await tool("get_overview",{week:isoAdd(target,-7),view:"shopping"},who);
+  assert.equal(sumNeeds(preparationWeek),150);
   assert.equal((await simulate(3)).data.meal_prep.proposals.length,0);
   const planned=(await tool("get_week",{week:target},who)).menu;
   assert.ok(planned.filter(row=>!row.skipped).every(row=>row.effective_morning_minutes===10));
@@ -1228,6 +1234,81 @@ test("NC-003: poniedziałkowy podgląd partii, atomowy zapis, deduplikacja, rewi
   assert.equal((await tool("get_registry",{collection:"prep"},who)).records[0].status,"planned");
   await tool("undo_change",{id:history.events[1].id},who);
   assert.equal((await tool("get_registry",{collection:"prep"},who)).total,0);
+});
+
+test("NC-003-R1: pełna partia, odrzucenie, wolna porcja i zwolnienie przydziału",async()=>{
+  const who="nc003r1";
+  const {week:now}=await tool("get_week",{},who);
+  const target=isoAdd(now,7), day=isoAdd(target,1), path="/api/weeks/"+target;
+  const save=(record,expected_revision)=>tool("write_registry",
+    {collection:"recipes",operation:"upsert",expected_revision,record},who);
+  const batch=(await save({name:"Chlebki",servings:3,minutes:40,portable:true,addedAlcohol:false,
+    ingredients:[{name:"Twaróg",quantity:250,unit:"g"},{name:"Płatki",quantity:120,unit:"g"},
+      {name:"Jaja",quantity:1,unit:"szt."}],steps:["Upiecz."]},0)).record;
+  const mealRecipe=(await save({name:"Kanapka",servings:1,minutes:10,morningMinutes:2,eveningInstructions:"Upiecz chlebki.",
+    prepDependencies:[{recipeId:batch.id,portions:1}],portable:true,addedAlcohol:false,
+    ingredients:[{name:"Twaróg",quantity:83.333,unit:"g"},{name:"Płatki",quantity:40,unit:"g"},
+      {name:"Jaja",quantity:0.333,unit:"szt."}],steps:["Złóż."]},1)).record;
+  const meal=customRecipeMeal(mealRecipe,[],1);
+  const state={budget:400,items:[],days:{1:{0:meal,1:meal}}};
+  assert.equal((await request(path,"PUT",{revision:0,state},who)).status,200);
+  const overview=async()=>tool("get_overview",{week:target,view:"shopping"},who);
+  const baseline=await overview();
+  const simulate=()=>tool("simulate_plan",{week:target,week_revision:1,expected_revision:2,meal_prep_only:true},who);
+  const simulatedChange=await tool("simulate_plan",{week:target,week_revision:1,expected_revision:2,
+    custom_recipe:{id:mealRecipe.id,date:day,slot:4}},who);
+  const changes=simulatedChange.data.meal_prep.proposals;
+  assert.equal(changes.length,1);
+  fixtureDatabase.exec(`CREATE TRIGGER nc003r1_abort BEFORE UPDATE ON nutrichef_registry
+    WHEN NEW.user_id='nc003r1' BEGIN SELECT RAISE(ABORT,'test'); END`);
+  try {
+    const failed=await tool("commit_plan",{simulation_id:simulatedChange.data.simulation_id,idempotency_key:"rollback-prep",
+      confirm_storage:true,meal_prep:[{key:changes[0].key}]},who);
+    assert.equal(failed.success,false);
+    assert.equal((await request(path,"GET",undefined,who)).data.revision,1);
+    assert.equal((await tool("get_registry",{collection:"prep"},who)).total,0);
+  } finally { fixtureDatabase.exec("DROP TRIGGER nc003r1_abort"); }
+  const preview=await simulate();
+  assert.equal(preview.success,true,JSON.stringify(preview));
+  const [proposal]=preview.data.meal_prep.proposals;
+  assert.deepEqual(proposal.task.batchIngredients.map(({full,covered,additional})=>[full,covered,additional]),
+    [[250,166.666,83.334],[120,80,40],[1,0.666,0.334]]);
+  assert.equal((await tool("commit_plan",{simulation_id:preview.data.simulation_id,idempotency_key:"reject"},who)).success,false);
+  assert.deepEqual(await overview(),baseline);
+  const commit={simulation_id:preview.data.simulation_id,idempotency_key:"accept",
+    confirm_storage:true,meal_prep:[{key:proposal.key}]};
+  assert.equal((await tool("commit_plan",commit,who)).success,true);
+  const shopping=await overview();
+  assert.equal(shopping.ingredientBalance.find(row=>row.name==="Twaróg").required,250);
+  const {records:[{id,...prep}]}=await tool("get_registry",{collection:"prep"},who);
+  assert.equal((await tool("write_registry",{collection:"prep",operation:"upsert",id,expected_revision:3,
+    record:{...prep,status:"ready"}},who)).revision,4);
+  const leftover=await tool("simulate_plan",{week:target,week_revision:1,expected_revision:4,
+    leftover:{id,date:day,slot:2}},who);
+  assert.equal(leftover.data.leftover.remaining,0);
+  const consume={simulation_id:leftover.data.simulation_id,idempotency_key:"consume"};
+  assert.equal((await tool("commit_plan",consume,who)).success,true);
+  assert.equal((await tool("commit_plan",consume,who)).success,true);
+  assert.equal((await tool("simulate_plan",{week:target,week_revision:2,expected_revision:5,
+    leftover:{id,date:day,slot:4}},who)).success,false);
+  const skip=await request("/api/workflow","POST",{action:"set_meal_skipped",week:target,date:day,slot:0,
+    skipped:true,week_revision:2,expected_revision:5},who);
+  assert.equal(skip.status,200,JSON.stringify(skip.data));
+  const [current]=(await tool("get_registry",{collection:"prep"},who)).records;
+  assert.deepEqual([current.portions,current.consumedPortions,current.targets.length],[3,1,1]);
+  const move=await tool("simulate_move_meal",{week:target,week_revision:3,expected_revision:6,
+    source:day,destination:isoAdd(day,1),source_slot:1,destination_slot:1},who);
+  assert.equal(move.success,true,JSON.stringify(move));
+  assert.equal(move.data.meal_prep.assignment_changes.some(row=>row.meal===day+"-1"),true);
+  assert.equal(move.data.meal_prep.proposals.some(row=>row.task.useOn===isoAdd(day,1)),true);
+  const replace=await tool("simulate_plan",{week:target,week_revision:3,expected_revision:6,
+    changes:[{date:day,meal:"drugie_sniadanie",recipe_id:"owsianka"}]},who);
+  assert.equal(replace.success,true,JSON.stringify(replace));
+  assert.equal(replace.data.meal_prep.assignment_changes.some(row=>row.meal===day+"-1"),true);
+  const history=await tool("get_history",{},who);
+  assert.equal((await tool("undo_change",{id:history.events[0].id},who)).undone,history.events[0].id);
+  const [restored]=(await tool("get_registry",{collection:"prep"},who)).records;
+  assert.deepEqual([restored.portions,restored.consumedPortions,restored.targets.length],[3,1,2]);
 });
 
 test("przekroczenie budżetu przez całe opakowanie blokuje zatwierdzenie planu", async () => {

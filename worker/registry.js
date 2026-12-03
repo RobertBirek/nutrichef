@@ -24,7 +24,7 @@ const receiptLineShape = schema({
 const menuWeightsShape=schema(Object.fromEntries(Object.keys(defaultMenuWeights).map(key=>[key,integer(0,100)])),["cost","time","stock"]);
 
 const prepDependenciesShape = array(schema({recipeId:idValue,portions:integer(1,20)}),10);
-const prepTargetsShape = array(schema({meal:string(12,12),recipeId:idValue,portions:integer(1,150)}),35,1);
+const prepTargetsShape = array(schema({meal:string(12,12),recipeId:idValue,snapshot:string(20000,1),portions:integer(1,150)},["meal","recipeId","portions"]),35);
 const formSchemas = {
   products: schema({
     name: string(80, 1), nutrition:optional(nutritionShape), barcode:optional(string(14,8)), aliases: array(string(80, 1), 12), unit: unitValue,
@@ -49,7 +49,9 @@ const formSchemas = {
     name: string(100, 1), prepOn: dateValue, useOn: dateValue, deadline: optional(dateValue),
     portions: integer(1, 150), minutes: integer(0, 1000), location: choice(Object.keys(locations)),
     recipeId: optional(idValue), plannedMeal:string(12,12), origin:choice(["manual","generated"]),
-    generationKey:string(180,1), targets:prepTargetsShape, instructions:string(12000,1),
+    generationKey:string(180,1), targets:prepTargetsShape, batchSnapshot:string(20000,1), consumedPortions:integer(0,150),
+    batchIngredients:array(schema({name:string(80,1),unit:unitValue,full:number(0,10000000),
+      covered:number(0,10000000),additional:number(0,10000000)}),20), instructions:string(12000,1),
     activeMinutes:optional(integer(0,1000)), status: choice(["planned", "ready", "used"]), notes: string(600)
   }, ["name", "prepOn", "useOn", "portions", "minutes", "location", "status"]),
   receipts: schema({
@@ -265,14 +267,14 @@ function cleanRegistryRecord(data, collection, input, id) {
   if (collection === "prep") {
     const old=data.prep.find(task=>task.id===id);
     if (old?.origin==="generated") {
-      for (const field of ["origin","generationKey","targets","instructions","activeMinutes"]) {
+      for (const field of ["origin","generationKey","targets","instructions","activeMinutes","consumedPortions","batchIngredients","batchSnapshot"]) {
         if (!Object.hasOwn(value,field)) value[field]=old[field];
       }
     }
     if (value.targets) {
       check(new Set(value.targets.map(row=>row.meal)).size===value.targets.length &&
         value.targets.every(row=>new RegExp("^"+value.useOn+"-[0-4]$").test(row.meal)) &&
-        value.targets.reduce((sum,row)=>sum+row.portions,0)<=value.portions,
+        value.targets.reduce((sum,row)=>sum+row.portions,0)+(value.consumedPortions ?? 0)<=value.portions,
         "Sprawdź przydział porcji i datę wykorzystania.");
     }
     if (!value.plannedMeal && old?.plannedMeal && old.useOn===value.useOn && old.name===value.name) value.plannedMeal=old.plannedMeal;
@@ -300,6 +302,24 @@ function cleanRegistryRecord(data, collection, input, id) {
   return value;
 }
 
+function validatePrepDependencies(recipes) {
+  const byId=new Map(recipes.map(row=>[row.id,row]));
+  const visiting=new Set(), visited=new Set();
+  function visit(recipe) {
+    check(!visiting.has(recipe.id),"Zależności półproduktów tworzą cykl.");
+    if (visited.has(recipe.id)) return;
+    visiting.add(recipe.id);
+    for (const dependency of recipe.prepDependencies ?? []) {
+      const next=byId.get(dependency.recipeId);
+      check(next,"Receptura półproduktu nie istnieje.");
+      visit(next);
+    }
+    visiting.delete(recipe.id);
+    visited.add(recipe.id);
+  }
+  for (const recipe of recipes) visit(recipe);
+}
+
 function editRegistry(data, collection, operation, id, input, allowDuplicate=false) {
   check(collectionNames.includes(collection), "Nieznany rejestr.");
   check(["upsert", "delete"].includes(operation), "Nieznana operacja.");
@@ -324,15 +344,13 @@ function editRegistry(data, collection, operation, id, input, allowDuplicate=fal
     check(index >= 0, "Rekord nie istnieje.");
     if (collection === "products") check(!data.stocks.some(lot => lot.productId === id) && !data.receipts.some(receipt => receipt.lines.some(line => line.productId === id)),
       "Produkt jest powiązany z zapasem lub paragonem.");
-    if (collection === "recipes") check(!data.prep.some(task => task.recipeId === id), "Przepis jest powiązany z meal prep.");
+    if (collection === "recipes") check(!data.recipes.some(row=>row.prepDependencies?.some(dep=>dep.recipeId===id)) && !data.prep.some(task => task.recipeId === id), "Przepis jest powiązany z meal prep.");
     return entries.splice(index, 1)[0];
   }
   if (id) check(index >= 0, "Edytowany rekord nie istnieje.");
   check(index >= 0 || entries.length < 5000, "Osiągnięto limit rejestru.");
   const value = cleanRegistryRecord(data, collection, input, id || crypto.randomUUID());
-  if (collection==="recipes" && value.prepDependencies)
-    check(value.prepDependencies.every(row=>data.recipes.some(recipe=>recipe.id===row.recipeId)),
-      "Receptura półproduktu nie istnieje.");
+  if (collection==="recipes") validatePrepDependencies([...entries.filter(row=>row.id!==value.id),value]);
   if (collection === "receipts") {
     const shop = nameKey(value.shop);
     const number = nameKey(value.number || "");

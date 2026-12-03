@@ -108,7 +108,7 @@ export function analyze(week, state, registry, builtIns, today) {
       if (track) useDates.set(lot.id, [...new Set([...(useDates.get(lot.id)||[]),day])]);
       if (track) {
         const entries=allocations.get(lot.id) || [];
-        entries.push({day,slot:Number(slot),quantity});
+        entries.push({day,slot:slot===null ? null : Number(slot),quantity});
         allocations.set(lot.id,entries);
       }
       if (track) used.set(lot.id, amount((used.get(lot.id) || 0) + quantity));
@@ -149,6 +149,59 @@ export function analyze(week, state, registry, builtIns, today) {
     }
   }
 
+  const bookedBatches=(registry.prep ?? []).filter(task=>task.status==="planned" &&
+    task.prepOn>=today && task.targets?.length && task.batchIngredients?.length);
+  function mealIngredientsAfterPrep(ingredients,meal,day,slot) {
+    const key=(name,unit)=>matchProduct(registry.products,name,unit)?.id ?? nameKey(name)+"|"+unit;
+    const credits=new Map();
+    for (const task of bookedBatches) {
+      const target=task.targets.find(row=>row.meal===day+"-"+slot && row.snapshot===prepMealSnapshot(meal));
+      if (!target) continue;
+      const assigned=task.targets.reduce((sum,row)=>sum+row.portions,0);
+      for (const row of task.batchIngredients) {
+        const id=key(row.name,row.unit);
+        credits.set(id,amount((credits.get(id) ?? 0)+amount(row.covered*target.portions/assigned)));
+      }
+    }
+    return ingredients.flatMap(value=>{
+      const [name,quantity,unit]=mcpIngredient(value), id=key(name,unit);
+      const deduction=Math.min(quantity,credits.get(id) ?? 0);
+      credits.set(id,amount((credits.get(id) ?? 0)-deduction));
+      return quantity>deduction ? [[name,amount(quantity-deduction),unit]] : [];
+    });
+  }
+
+  function accountIngredient(value,day,slot,cycle) {
+        const [name, quantity, unit] = mcpIngredient(value);
+        const product = matchProduct(registry.products, name, unit);
+        const key = product?.id || nameKey(name) + "|" + unit;
+        const balance = balances.get(key) || { name: product?.name || name, unit, required: 0, stockUsed: 0,
+          packageRemainderUsed: 0, toBuyForMeals: 0, excluded: false };
+        balance.required = amount(balance.required + quantity);
+        balances.set(key, balance);
+        if (!product) {
+          const wrongUnit = registry.products.some(item => [item.name, ...item.aliases].some(alias => nameKey(alias) === nameKey(name)));
+          if (wrongUnit) warnings.push({ day, code: "unit", text: "Niezgodna jednostka katalogowa: " + name });
+          addToCycle(cycle, name, unit, quantity, day, null);
+          balance.toBuyForMeals = amount(balance.toBuyForMeals + quantity);
+          return;
+        }
+        if (product.addedAlcohol) {
+          balance.excluded = true;
+          warnings.push({ day, code: "alcohol", text: "Sprawdź skład dania. Produkt z dodanym alkoholem: " + name });
+          return;
+        }
+        let missing = useStock(stock, product.id, day, quantity, true, slot);
+        balance.stockUsed = amount(balance.stockUsed + quantity - missing);
+        if (missing > 0) {
+          const beforePackageReuse = missing;
+          missing = useStock(purchases.get(product.id) || [], product.id, day, missing, false);
+          balance.packageRemainderUsed = amount(balance.packageRemainderUsed + beforePackageReuse - missing);
+        }
+        balance.toBuyForMeals = amount(balance.toBuyForMeals + missing);
+        if (missing > 0) addToCycle(cycle, name, unit, missing, day, product);
+  }
+
   for (let index = 0; index < 7; index++) {
     const day = isoAdd(week, index);
     const slots = state.days[index] || {};
@@ -186,35 +239,14 @@ export function analyze(week, state, registry, builtIns, today) {
       }
       if (!ingredients.length) missingIngredients++;
       if (registry.cooks?.some(c=>c.id===day+"-"+slot) || historical || day < firstActiveDate) continue;
-      for (const value of ingredients) {
-        const [name, quantity, unit] = mcpIngredient(value);
-        const product = matchProduct(registry.products, name, unit);
-        const key = product?.id || nameKey(name) + "|" + unit;
-        const balance = balances.get(key) || { name: product?.name || name, unit, required: 0, stockUsed: 0,
-          packageRemainderUsed: 0, toBuyForMeals: 0, excluded: false };
-        balance.required = amount(balance.required + quantity);
-        balances.set(key, balance);
-        if (!product) {
-          const wrongUnit = registry.products.some(item => [item.name, ...item.aliases].some(alias => nameKey(alias) === nameKey(name)));
-          if (wrongUnit) warnings.push({ day, code: "unit", text: "Niezgodna jednostka katalogowa: " + name });
-          addToCycle(cycle, name, unit, quantity, day, null);
-          balance.toBuyForMeals = amount(balance.toBuyForMeals + quantity);
-          continue;
-        }
-        if (product.addedAlcohol) {
-          balance.excluded = true;
-          warnings.push({ day, code: "alcohol", text: "Sprawdź skład dania. Produkt z dodanym alkoholem: " + name });
-          continue;
-        }
-        let missing = useStock(stock, product.id, day, quantity, true, slot);
-        balance.stockUsed = amount(balance.stockUsed + quantity - missing);
-        if (missing > 0) {
-          const beforePackageReuse = missing;
-          missing = useStock(purchases.get(product.id) || [], product.id, day, missing, false);
-          balance.packageRemainderUsed = amount(balance.packageRemainderUsed + beforePackageReuse - missing);
-        }
-        balance.toBuyForMeals = amount(balance.toBuyForMeals + missing);
-        if (missing > 0) addToCycle(cycle, name, unit, missing, day, product);
+      for (const value of mealIngredientsAfterPrep(ingredients,entry,day,slot)) accountIngredient(value,day,slot,cycle);
+    }
+
+    if (!historical && day>=firstActiveDate) {
+      for (const task of bookedBatches) {
+        if (task.prepOn!==day) continue;
+        for (const row of task.batchIngredients)
+          if (row.full>0) accountIngredient([row.name,row.full,row.unit],day,null,cycle);
       }
     }
 
@@ -348,9 +380,56 @@ export function recipeTimeMeta(recipe) {
 
 const mealRecipeId = meal => meal.customRecipeId || meal.recipe;
 
+export function prepMealSnapshot(meal) {
+  const meta=meal.meta ?? {};
+  return JSON.stringify([mealRecipeId(meal),meal.ingredients ?? null,meal.recipeSteps ?? null,
+    meta.portions ?? 1,meta.eveningInstructions ?? null,meta.prepDependencies ?? null,
+    meta.minutes ?? null,meta.activeMinutes ?? null,meta.morningMinutes ?? null]);
+}
+
+export function prepPortionBalance(task) {
+  const assigned=(task.targets ?? []).reduce((sum,target)=>sum+target.portions,0);
+  const consumed=task.consumedPortions ?? 0;
+  return {total:task.portions,assigned,consumed,free:task.status==="used" ? 0 : Math.max(0,task.portions-assigned-consumed)};
+}
+
+function prepIngredientRows(recipe, targets, plan, week, built, registry, batches, credited) {
+  const rows=new Map();
+  const keyFor=(name,unit)=>matchProduct(registry.products,name,unit)?.id ?? nameKey(name)+"|"+unit;
+  for (const raw of recipe.ingredients) {
+    const [name,quantity,unit]=mcpIngredient(raw), key=keyFor(name,unit);
+    const row=rows.get(key) ?? {name,unit,full:0,covered:0,additional:0,perBatch:0};
+    row.perBatch+=quantity;
+    rows.set(key,row);
+  }
+  for (const row of rows.values()) row.full=amount(row.perBatch*batches);
+  const deductions=[];
+  for (const target of targets) {
+    const [date,slot]=[target.meal.slice(0,10),target.meal.at(-1)];
+    const day=Math.round((Date.parse(date)-Date.parse(week))/86400000);
+    const meal=plan.days[day][slot];
+    const raw=meal.ingredients ?? built.find(recipe=>recipe.id===meal.recipe)?.ingredients ?? [];
+    const amounts=new Map();
+    for (const item of raw) {
+      const [name,q,unit]=mcpIngredient(item), key=keyFor(name,unit);
+      amounts.set(key,(amounts.get(key) ?? 0)+q);
+    }
+    for (const [key,row] of rows) {
+      const creditKey=target.meal+"|"+key;
+      const wanted=amount(row.perBatch*target.portions/recipe.servings);
+      if ((amounts.get(key) ?? 0)-(credited.get(creditKey) ?? 0)+0.001<wanted) return null;
+      deductions.push([creditKey,wanted]);
+      row.covered+=wanted;
+    }
+  }
+  for (const [key,q] of deductions) credited.set(key,(credited.get(key) ?? 0)+q);
+  return [...rows.values()].map(({perBatch,...row})=>({...row,covered:amount(row.covered),
+    additional:amount(Math.max(0,row.full-row.covered))}));
+}
+
 function prepAvailable(task, date, portions) {
   return task.useOn===date && task.prepOn===isoAdd(date,-1) &&
-    (task.deadline ?? task.useOn)>=date && task.portions>=portions &&
+    (task.deadline ?? task.useOn)>=date && task.portions-(task.consumedPortions ?? 0)>=portions &&
     ["ready","planned"].includes(task.status);
 }
 
@@ -380,21 +459,26 @@ export function previewMealPrep(week, plan, registry, built, today) {
           conflicts.push({key,name:meal.name,reason:"Receptura przygotowania jest niedostępna lub wykluczona."});
           continue;
         }
+        if ((shared ? recipe.minutes : timing.total_minutes)==null) {
+          conflicts.push({key,name:meal.name,reason:"Brak czasu przygotowania."});
+          continue;
+        }
         const generationKey=shared ? "batch:"+date+":"+recipe.id : "meal:"+key+":"+id;
         const group=groups.get(generationKey) ?? {generationKey,recipeId:recipe.id,
           name:shared?recipe.name:meal.name, prepOn:isoAdd(date,-1),useOn:date,deadline:date,
-          minutes:(shared?recipe.minutes:timing.total_minutes) ?? 0,
+          minutes:shared?recipe.minutes:timing.total_minutes,
           activeMinutes:shared?recipe.activeMinutes ?? null:timing.active_minutes,
           instructions:shared?recipe.steps.join("\n").slice(0,12000):timing.evening_instructions,
+          batchSnapshot:JSON.stringify([recipe.id,recipe.servings,recipe.ingredients,recipe.steps]),
           location:"fridge",origin:"generated",status:"planned", targets:[], yield:shared?recipe.servings ?? 1:1,
           ...(!shared?{plannedMeal:key}:{})};
-        group.targets.push({meal:key,recipeId:id,portions:dependency.portions*(meal.meta?.portions ?? 1)});
+        group.targets.push({meal:key,recipeId:id,snapshot:prepMealSnapshot(meal),portions:dependency.portions*(meal.meta?.portions ?? 1)});
         groups.set(generationKey,group);
       }
     }
   }
   const proposals=[], reusable=[], obsolete=[];
-  const claimed=new Set();
+  const claimed=new Set(), credited=new Map();
   for (const group of groups.values()) {
     const {yield:batchYield,...task}=group;
     const required=task.targets.reduce((sum,target)=>sum+target.portions,0);
@@ -404,6 +488,12 @@ export function previewMealPrep(week, plan, registry, built, today) {
       task.minutes*=batches;
       if (task.activeMinutes!=null) task.activeMinutes*=batches;
     }
+    const balance=task.plannedMeal ? [] : prepIngredientRows(recipes.get(task.recipeId),task.targets,plan,week,built,registry,batches,credited);
+    if (!balance) {
+      conflicts.push({key:task.generationKey,name:task.name,reason:"Nie można rozliczyć składników półproduktu w gramaturach posiłków."});
+      continue;
+    }
+    task.batchIngredients=balance;
     const prior=registry.prep.find(row=>row.generationKey===task.generationKey && row.status!=="used");
     const compatible=registry.prep.find(row=>!claimed.has(row.id) && row.recipeId===task.recipeId &&
       prepAvailable(row,task.useOn,required) &&
@@ -418,6 +508,14 @@ export function previewMealPrep(week, plan, registry, built, today) {
     }
     if (required>0 && task.targets.some(target=>target.portions>150)) {
       conflicts.push({key:task.generationKey,name:task.name,reason:"Przydział przekracza limit rejestru."});
+      continue;
+    }
+    if (prior?.status==="ready" && prior.batchSnapshot===task.batchSnapshot &&
+      prepAvailable(prior,task.useOn,required) &&
+      task.targets.every(target=>!prior.targets?.some(old=>old.meal===target.meal && old.snapshot!==target.snapshot))) {
+      proposals.push({key:task.generationKey,id:prior.id,required,
+        surplus:prior.portions-(prior.consumedPortions ?? 0)-required,batches,
+        task:{...prior,targets:task.targets},reallocate:true});
       continue;
     }
     if (task.prepOn<today || task.portions>150 || task.minutes>1000 || task.activeMinutes>1000 || (prior && prior.status==="ready")) {
@@ -458,7 +556,7 @@ export function mealMorningTime(meal, base, registry, date, slot, today, sibling
   const tasks=evening ? requirements.map(requirement=>(registry.prep ?? [])
     .filter(task=>prepAvailable(task,date,requirement.portions*portions) &&
       (task.targets ? task.recipeId===requirement.recipeId && (dependencies.length || task.instructions===evening) && task.targets.some(target=>
-        target.meal===key && target.recipeId===recipeId && target.portions>=requirement.portions*portions) :
+        target.meal===key && target.recipeId===recipeId && (!target.snapshot || target.snapshot===prepMealSnapshot(meal)) && target.portions>=requirement.portions*portions) :
         !dependencies.length && (task.plannedMeal ? task.plannedMeal===key && (!task.recipeId || task.recipeId===recipeId) :
           recipeId && !sharedRecipe && task.recipeId===recipeId)))
     .sort((a,b)=>Number(b.status==="ready")-Number(a.status==="ready"))[0]) : [];
@@ -778,8 +876,8 @@ export function recipePreference(profile, recipe, source) {
 }
 
 export function availableLeftover(task, day) {
-  return Boolean(task && task.status==="ready" && !task.targets?.length && task.location==="fridge" && task.portions>0 &&
-    task.useOn===day && task.prepOn<=day && task.deadline && task.deadline>=day);
+  return Boolean(task && task.status==="ready" && task.location==="fridge" && prepPortionBalance(task).free>0 &&
+    (task.origin==="generated" ? task.useOn<=day : task.useOn===day) && task.prepOn<=day && task.deadline && task.deadline>=day);
 }
 
 export function cookFromStock(registry, built, day, reservations) {

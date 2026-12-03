@@ -1,5 +1,5 @@
 import { renderIcon } from "./icons.js";
-import { preparedMealTask, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
+import { preparedMealTask, prepPortionBalance, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
 
 export const nav = [
   ["pulpit", "Pulpit", "layout-dashboard"], ["plan", "Jadłospis", "calendar-days"], ["zakupy", "Zakupy", "shopping-basket"],
@@ -345,7 +345,7 @@ function prep(ctx) {
     const recipe=ctx.registry.recipes.find(row=>row.id===item.recipeId) || ctx.built.find(row=>row.id===item.recipeId);
     return `<li class="list-row illustrated-recipe">${recipe ? recipeArt(recipe,ctx.built.includes(recipe)?"built":"custom") : ""}<div>
       <strong>${h(item.name)}</strong><small>${h([dayLabel(item.prepOn)+" → "+dayLabel(item.useOn),
-        item.portions+" porcji",item.minutes+" min",item.activeMinutes!=null ? item.activeMinutes+" min aktywnie" : "",
+        item.portions+" porcji",item.targets ? prepPortionBalance(item).free+" wolnych" : "",item.minutes+" min",item.activeMinutes!=null ? item.activeMinutes+" min aktywnie" : "",
         locations[item.location],item.deadline ? "termin "+dayLabel(item.deadline) : "brak terminu",
         item.origin==="generated" ? "Automatyczne" : "Ręczne"].filter(Boolean).join(" · "))}</small>
       ${item.targets ? '<small>'+h(item.targets.map(target=>target.meal.slice(0,10)+" · "+slots[Number(target.meal.at(-1))]+" · "+target.portions+" porcji").join(", "))+'</small>' : ""}

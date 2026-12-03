@@ -247,3 +247,20 @@ Starsze rekordy pozostają zgodne. Zadanie nie dodaje surowców do zakupów ani
 nie rozlicza zapasów. Nadwyżka partii wymaga osobnego sprawdzenia składników.
 Wydajność półproduktu pochodzi z bieżącej receptury, a powiązania są
 jednopoziomowe. Termin po potwierdzeniu ogranicza się do daty posiłku.
+
+### NC-003-R1 · Bilans partii i wolne porcje
+
+`meal_prep.batch_balance.ingredients` zwraca wymagania pełnej partii
+(`full`), gramaturę już ujętą w posiłkach (`covered`) oraz przyrost
+(`additional`). `batch_balance.weeks` zwraca różnice rezerwacji i zakupów
+według tygodnia przygotowania oraz koszt dodatkowy lub `null`.
+Tylko zaakceptowane zadania w statusie planned wnoszą dodatkowy popyt.
+Brak zgodnych gramatur dla jawnej zależności wyklucza propozycję i zgłasza konflikt.
+
+Partia może zapisać `batchIngredients`, `batchSnapshot` i `consumedPortions`.
+Wolna ilość to liczba porcji partii pomniejszona o przydziały oraz porównywalny
+rozchód wolnych porcji. Posiłek używający wolnej porcji jest zapisywany wraz
+z aktualizacją licznika w transakcji `commit_plan`. Historyczne rekordy used
+nie są dostępne do planowania. Snapshoty przydziałów chronią przed ponownym
+wykorzystaniem przy zmianie receptury pod tym samym identyfikatorem.
+`meal_prep.assignment_changes` przedstawia proponowane zwolnienia.

@@ -15,7 +15,41 @@ function groups(state,data) {
   return values;
 }
 const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+function reconcilePrepAssignments(week, previous, proposed, registry) {
+  const changes=[];
+  const prep=registry.prep.map(task=>{
+    if (task.origin!=="generated" || task.status==="used" || !task.targets?.length) return task;
+    const targets=task.targets.filter(target=>{
+      const date=target.meal.slice(0,10), slot=target.meal.at(-1);
+      if (date<week || date>isoAdd(week,6)) return true;
+      const day=Math.round((Date.parse(date)-Date.parse(week))/86400000);
+      const before=previous.days[day]?.[slot], after=proposed.days[day]?.[slot];
+      if (same(before,after)) return true;
+      if (after && !after.skipped && (after.customRecipeId || after.recipe)===target.recipeId &&
+        (target.snapshot ? prepMealSnapshot(after)===target.snapshot : before && prepMealSnapshot(before)===prepMealSnapshot(after))) return true;
+      changes.push({id:task.id,meal:target.meal,portions:target.portions,action:"release",ready:task.status==="ready"});
+      return false;
+    });
+    if (targets.length===task.targets.length) return task;
+    const assigned=task.targets.reduce((sum,row)=>sum+row.portions,0);
+    const retained=targets.reduce((sum,row)=>sum+row.portions,0);
+    const batchIngredients=(task.batchIngredients ?? []).map(row=>{
+      const covered=amount(row.covered*retained/assigned);
+      return {...row,covered,additional:amount(row.full-covered)};
+    });
+    const next={...task,targets,batchIngredients};
+    if (!targets.some(target=>target.meal===next.plannedMeal)) delete next.plannedMeal;
+    return next;
+  });
+  return {changes,prep};
+}
+
 async function commitChanges(db,user,week,title,plan,reg,undoId,extraStatements=[]) {
+  if (plan && !plan.recipeBackfill && !undoId && !same(plan.old.state.days,plan.state.days)) {
+    const current=reg?.old ?? await readRegistry(db,user);
+    const result=reconcilePrepAssignments(week,plan.old.state,plan.state,reg?.data ?? current.data);
+    if (result.changes.length) reg={old:current,data:{...(reg?.data ?? current.data),prep:result.prep}};
+  }
   const before = groups(plan?.old.state,reg?.old.data);
   const after = groups(plan?.state,reg?.data);
   const changes = [];
