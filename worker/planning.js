@@ -198,7 +198,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.41.1",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.41.2",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -247,7 +247,7 @@ async function planningData(db,user,name,args) {
       ? (copied.push(...copyPlanDay(proposed,registry.data,week,args.source,args.destination,copyWarnings)),[])
       : name==="simulate_move_meal"
         ? (movePlanMeal(proposed,registry.data,args),[])
-        : source || !args.changes?[]:(applyMeals(proposed,week,args.changes),[]);
+        : source || !args.changes?[]:(applyMeals(proposed,week,args.changes,registry.data),[]);
   let leftover;
   if (["simulate_plan","validate_plan"].includes(name))
     check([args.changes,args.leftover,args.custom_recipe,args.meal_prep_only].filter(Boolean).length===1 ||

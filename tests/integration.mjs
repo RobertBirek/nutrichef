@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker from "../dist/server/index.js";
 import { testDatabase } from "./database.mjs";
-import { validateMenu, validationChanges, prepPortionBalance, availableLeftover, prepMealSnapshot, plannedPurchase, scannedCatalogPackage, normalizePurchase, mealMorningTime, customRecipeMeal, plannerNotices, recipeForMeal, remainingTimerSeconds, comparePackages, analyze, isoAdd, profileDefaults, stockDeadline } from "../public/domain.js";
+import { gramsPerPiece, validateMenu, validationChanges, prepPortionBalance, availableLeftover, prepMealSnapshot, plannedPurchase, scannedCatalogPackage, normalizePurchase, mealMorningTime, customRecipeMeal, plannerNotices, recipeForMeal, remainingTimerSeconds, comparePackages, analyze, isoAdd, profileDefaults, stockDeadline } from "../public/domain.js";
 
 const week = "2026-11-30";
 const apiWeek = "/api/weeks/" + week;
@@ -2022,4 +2022,40 @@ test("NC-004-R1: odrzucone przywrócenie chroni gotową partię, drugi przydzia�
   assert.equal(before[2].records[0].quantity,75);
   assert.equal((await f.skip(false,2,5)).status,400);
   assert.deepEqual(await read(),before);
+});
+
+test("zakupy na wagę uczą wagi sztuki, zachowują koszt i zapisują stabilny przelicznik posiłku",async()=>{
+  const who="weighed_bananas";
+  const {week:current}=await tool("get_week",{},who);
+  const date=isoAdd(current,7);
+  const save=(collection, record, expected_revision)=>tool("write_registry",
+    {collection,record,expected_revision,operation:"upsert"},who);
+  const product=await save("products",{name:"Banan",aliases:["Banany"],unit:"g",kind:"fresh"},0);
+  assert.equal(product.revision,1);
+  const line={name:"Banany",productId:product.record.id,unit:"g",quantity:500,pieceCount:3,
+    total:5.70,purchase:{quantity:0.5,unit:"kg"}};
+  const receipt={shop:"Sklep testowy",date,lines:[line],alreadyCounted:false};
+  const first=await save("receipts",receipt,1);
+  assert.equal(first.revision,2,JSON.stringify(first));
+  assert.deepEqual(first.record.lines[0],line);
+  const changes=[{date,meal:"podwieczorek",name:"Banan",ingredients:[{name:"Banan",unit:"szt.",quantity:1}]}];
+  const preview=await tool("simulate_plan",{week:date,week_revision:0,expected_revision:2,changes},who);
+  assert.deepEqual(preview.data.plan.days[0][3].ingredients,[["Banan",166.667,"g"]]);
+  assert.equal((await tool("update_meals",{week:date,expected_revision:0,changes},who)).revision,1);
+  const second=await save("receipts",{...receipt,shop:"Inny sklep",lines:[{...line,quantity:300,total:3,pieceCount:1,
+    purchase:{quantity:0.3,unit:"kg"}}]},2);
+  assert.equal(second.revision,3);
+  const uncounted=await save("receipts",{...receipt,shop:"Trzeci sklep",lines:[{...line,pieceCount:undefined}]},3);
+  assert.equal(uncounted.revision,4);
+  const {records}=await tool("get_registry",{collection:"receipts"},who);
+  assert.equal(gramsPerPiece({products:[product.record],receipts:records},"Banan"),200);
+  assert.equal(gramsPerPiece({products:[product.record],receipts:records},"Jabłko"),null);
+  const later=[{...changes[0],date:isoAdd(date,1)}];
+  assert.equal((await tool("update_meals",{week:date,expected_revision:1,changes:later},who)).revision,2);
+  const {menu}=await tool("get_week",{week:date},who);
+  assert.deepEqual(menu.map(row=>row.ingredients[0]),[
+    {name:"Banan",quantity:166.667,unit:"g",piece_count:1,weight_estimated:true},
+    {name:"Banan",quantity:200,unit:"g",piece_count:1,weight_estimated:true}]);
+  const invalid=await save("receipts",{...receipt,shop:"Inny sklep",lines:[{...line,unit:"ml",productId:null,purchase:undefined}]},4);
+  assert.equal(invalid.isError,true);
 });

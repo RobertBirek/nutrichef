@@ -1061,6 +1061,46 @@ export function receiptPurchase(line) {
   return {quantity:line.quantity,unit:line.unit};
 }
 
+// Only counts confirmed on receipts contribute to the weighted average.
+export function gramsPerPiece(data, name, productId, excludedReceiptId) {
+  const product=productId ? data.products.find(row=>row.id===productId) : purchaseProduct(data.products,name);
+  if (product && product.unit!=="g") return null;
+  const labels=new Set([name,product?.name,...(product?.aliases ?? [])].filter(Boolean).map(purchaseNameKey));
+  let grams=0, pieces=0;
+  for (const receipt of data.receipts ?? []) {
+    if (excludedReceiptId && receipt.id===excludedReceiptId) continue;
+    for (const line of receipt.lines) {
+      if (line.unit!=="g" || !(line.quantity>0) || !Number.isSafeInteger(line.pieceCount) || line.pieceCount<1) continue;
+      if (line.productId && product?.id ? line.productId!==product.id : !labels.has(purchaseNameKey(line.name))) continue;
+      grams+=line.quantity;
+      pieces+=line.pieceCount;
+    }
+  }
+  return pieces ? grams/pieces : null;
+}
+
+export function weighMealIngredients(data, ingredients, prior) {
+  const pieceMeasures=[];
+  const converted=ingredients.map(({name,quantity,unit},index)=>{
+    if (unit!=="szt." || !Number.isSafeInteger(quantity) || quantity<=0 || quantity>10000) return [name,quantity,unit];
+    const saved=prior?.ingredients?.[index];
+    const recorded=prior?.meta?.pieceMeasures?.find(row=>row.index===index);
+    const average=gramsPerPiece(data,name);
+    const grams=recorded?.count===quantity && saved?.[0]===name && saved[2]==="g" ? saved[1] :
+      average==null ? null : amount(average*quantity);
+    if (!(grams>0)) return [name,quantity,unit];
+    pieceMeasures.push({index,count:quantity});
+    return [name,grams,"g"];
+  });
+  return {ingredients:converted,pieceMeasures};
+}
+
+export function mealIngredientLabel(meal,index,quantity,unit) {
+  const piece=meal.meta?.pieceMeasures?.find(row=>row.index===index);
+  const measured=String(quantity).replace(".",",")+" "+unit;
+  return piece && unit==="g" ? piece.count+" szt. (szac. "+measured+")" : measured;
+}
+
 export function lastProductPurchase(history, receipts, name, product) {
   const keys=new Set([name,product?.name,...(product?.aliases ?? [])].filter(Boolean).map(purchaseNameKey));
   const sources=history.filter(item=>keys.has(purchaseNameKey(item.name))).map(item=>({...item,purchase:readPurchase(item)}));

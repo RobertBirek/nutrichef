@@ -18,7 +18,7 @@ const nutritionShape = schema({
 const receiptLineShape = schema({
   name: string(80, 1), productId: optional(idValue), unit: unitValue, quantity: measure,
   packages: optional(integer(1, 10000)), total: moneyValue,
-  purchase:purchaseShape, receiptName:string(80,1)
+  purchase:purchaseShape, receiptName:string(80,1), pieceCount:optional(integer(1,10000))
 }, ["name", "unit", "quantity", "total"]);
 
 const menuWeightsShape=schema(Object.fromEntries(Object.keys(defaultMenuWeights).map(key=>[key,integer(0,100)])),["cost","time","stock"]);
@@ -292,6 +292,7 @@ function cleanRegistryRecord(data, collection, input, id) {
   if (collection === "receipts") {
     check(value.declaredTotal==null || cents(value.declaredTotal)===receiptLineCents(value.lines),"Suma pozycji różni się od kwoty na paragonie. Sprawdź rabaty i ceny.");
     for (const line of value.lines) {
+      check(line.pieceCount==null || line.unit==="g","Liczbę sztuk można podać dla pozycji kupowanej na wagę.");
       if (line.productId) check(productFor(data, line.productId).unit === line.unit, "Jednostka na paragonie różni się od jednostki katalogowej.");
       if (line.purchase) {
         const normalized=normalizePurchase(line.purchase);
@@ -497,6 +498,7 @@ function cleanMealMeta(meta) {
   const shape = schema({
     minutes: optional(integer(0, 1000)), activeMinutes:optional(integer(0,1000)),
     morningMinutes:optional(integer(0,1000)), eveningInstructions:optional(string(600,1)), prepDependencies:prepDependenciesShape, preparedPortion:idValue, portable: optional(bool), portions: integer(1, 20),
+    pieceMeasures:array(schema({index:integer(0,19),count:integer(1,10000)}),20),
     nutrition: optional(schema(Object.fromEntries(Object.keys(nutritionShape.properties).map(key => [key, number(0, 200000)]))))
   }, ["portions"]);
   validateShape(meta, shape, "meal.meta");

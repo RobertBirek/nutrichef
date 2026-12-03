@@ -1,5 +1,5 @@
 import { renderIcon } from "./icons.js";
-import { validateMenu, previewMealPrep, preparedMealTask, plannedPurchase, purchaseDisplayLabel, prepPortionBalance, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
+import { mealIngredientLabel, validateMenu, previewMealPrep, preparedMealTask, plannedPurchase, purchaseDisplayLabel, prepPortionBalance, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
 
 export const nav = [
   ["pulpit", "Pulpit", "layout-dashboard"], ["plan", "Jadłospis", "calendar-days"], ["zakupy", "Zakupy", "shopping-basket"],
@@ -274,7 +274,9 @@ function calendar(ctx) {
       const prepare=entry && !consumed && day.day>=ctx.today && prep?.status!=="ready" && prep?.status!=="used"
         ? action("Oznacz jako przygotowane","prepare-planned-meal",{slot:index}) : "";
       const status=(prep?.status==="ready"?" · Przygotowane":"")+(locked?" · Zablokowane":"")+(cooked?" · Ugotowane"+(cost.known_cost==null?" · koszt nieustalony":" · składniki "+pln(cost.known_cost)+(cost.unknown_lots?" + braki cen":"")):"")+(consumed?" · Zjedzone ("+consumed.portions+")":"");
-      const details = entry?.meta?.portions ? " · " + entry.meta.portions + " porcji" : "";
+      const single=entry?.ingredients?.length===1 && entry.meta?.pieceMeasures?.length===1;
+      const details=single ? " · "+mealIngredientLabel(entry,0,entry.ingredients[0][1],entry.ingredients[0][2]) :
+        entry?.meta?.portions ? " · "+entry.meta.portions+" porcji" : "";
       return row(slot, entry ? entry.name + details + status : "Do zaplanowania",
         skip + prepare + (entry ? action("Szczegóły dania","meal-recipe",{slot:index}) + (day.day<=ctx.today?action(consumed?"Cofnij spożycie":"Oznacz jako zjedzone","meal-consumption",{slot:index}):"")+(recipeForMeal(entry,ctx.built,ctx.registry.recipes) ? action("Gotuj","cooking-meal",{slot:index}) : "")+ (locked?"":action("Zamienniki","swaps",{slot:index})+(!cooked && !consumed?action("Przenieś","move-meal",{slot:index}):"")) + (day.day <= ctx.today && !ctx.registry.cooks?.some(c=>c.id===day.day+"-"+index) ? action("Ugotowane","cook",{slot:index}) : "") : "") + (entry?action(locked?"Odblokuj":"Zablokuj","meal-lock",{slot:index}):"") + (locked?"":action((entry ? "Zmień " : "Dodaj ") + slotObjects[index], "meal", { slot: index })),index);
     }), "Brak posiłków.") + nutrition) + consumedNutritionCard(ctx) + card("Reguły dnia", warnings(ctx, day.day)) + "</div>";

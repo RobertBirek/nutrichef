@@ -336,3 +336,16 @@ zachowując kontrolę rewizji, izolację i atomowość.
 - `validation_changes.changed` podaje `before`, `after` i `worsened` dla
   problemów o zachowanej tożsamości. Pogłębienie przekroczenia obowiązującego
   limitu lub nowy status blokujący wpływa na gotowość do zatwierdzenia.
+
+### Produkty ważone kupowane na sztuki
+
+- Pozycja paragonu z bazową jednostką `g` może zawierać opcjonalne
+  `pieceCount`, czyli policzoną liczbę sztuk. Przykład: `quantity:500`,
+  `unit:"g"`, `purchase:{quantity:0.5,unit:"kg"}`, `total:5.7`, `pieceCount:3`.
+- Szacunek masy sztuki to suma gramów podzielona przez sumę policzonych sztuk.
+  Zakupy bez policzonej liczby sztuk nie wpływają na średnią.
+- `update_meals` i symulacja dla własnego dania przeliczają składnik wpisany
+  w `szt.` na gramy, gdy istnieje pomiar dla produktu. `get_week` nadal zwraca
+  ilość i jednostkę używaną w bilansie, a dodatkowo `piece_count` oraz
+  `weight_estimated`. Zapisana masa jest migawką dla posiłku. Gramatura z
+  paragonu obejmuje produkt w formie zakupu i nie jest masą części jadalnej.

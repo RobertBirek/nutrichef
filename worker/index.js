@@ -165,7 +165,11 @@ function cleanMeal(entry) {
       reference.recipeStepTips = entry.recipeStepTips;
     }
   } else if (entry.manual === true) reference.manual = true;
-  return { recipe: "", ...reference, name: cleanText(entry.name, 100), ingredients: cleanMealIngredients(entry.ingredients ?? []), ...meta };
+  const ingredients=cleanMealIngredients(entry.ingredients ?? []);
+  const pieces=meta.meta?.pieceMeasures ?? [];
+  check(new Set(pieces.map(row=>row.index)).size===pieces.length && pieces.every(row=>ingredients[row.index]?.[2]==="g"),
+    "Liczba sztuk musi odpowiadać składnikowi zapisanemu w gramach.");
+  return { recipe: "", ...reference, name: cleanText(entry.name, 100), ingredients, ...meta };
 }
 
 function cleanMealIngredients(ingredients) {
@@ -299,7 +303,10 @@ function summarizeWeek(week, { revision, state }, registry) {
       }
       return { date: shiftDay(monday, Number(day)), meal: meals[slot], name: entry.name,
         recipe_id: entry.recipe || null, ...resolvedMealRecipeFields(entry, registry?.recipes),
-        ...(registry ? mealMorningTime(entry,recipesById.get(entry.recipe),registry,shiftDay(monday,Number(day)),slot,todayInPoland().toISOString().slice(0,10),entries) : {}), ...(entry.skipped ? {skipped:true} : {}), ingredients: ingredients.map(([name, quantity, unit]) => ({ name, quantity, unit })) };
+        ...(registry ? mealMorningTime(entry,recipesById.get(entry.recipe),registry,shiftDay(monday,Number(day)),slot,todayInPoland().toISOString().slice(0,10),entries) : {}), ...(entry.skipped ? {skipped:true} : {}), ingredients: ingredients.map(([name, quantity, unit],index) => {
+          const count=entry.meta?.pieceMeasures?.find(row=>row.index===index)?.count;
+          return {name,quantity,unit,...(count ? {piece_count:count,weight_estimated:true} : {})};
+        }) };
     })
   );
   return {
@@ -311,7 +318,7 @@ function summarizeWeek(week, { revision, state }, registry) {
   };
 }
 
-function applyMeals(state, week, changes) {
+function applyMeals(state, week, changes, registry) {
   check(Array.isArray(changes) && changes.length >= 1 && changes.length <= 35, "Podaj od 1 do 35 zmian posiłków.");
   const monday = weekDate(week);
   for (const change of changes) {
@@ -327,9 +334,12 @@ function applyMeals(state, week, changes) {
     const ingredients = change.ingredients ?? [];
     check(Array.isArray(ingredients) && ingredients.length <= 20 && ingredients.every(record), "Nieprawidłowe składniki.");
     const entries = state.days[day] ??= {};
+    const weighed=change.recipe_id ? {ingredients:ingredients.map(({name,quantity,unit})=>[name,quantity,unit]),pieceMeasures:[]} :
+      weighMealIngredients(registry,ingredients,entries[slot]);
     entries[slot] = cleanMeal({
       recipe: change.recipe_id, name: change.name, manual: !change.recipe_id,
-      ingredients: ingredients.map(({ name, quantity, unit }) => [name, quantity, unit])
+      ingredients:weighed.ingredients,
+      ...(weighed.pieceMeasures.length ? {meta:{portions:1,pieceMeasures:weighed.pieceMeasures}} : {})
     });
   }
 }
@@ -368,7 +378,7 @@ async function callTool(db, user, name, args) {
   if (result.revision !== args.expected_revision) {
     throw new RequestError("Tydzień zmienił się od odczytu. Pobierz aktualną wersję przez get_week.", 409);
   }
-  if (name === "update_meals") applyMeals(result.state, week, args.changes);
+  if (name === "update_meals") applyMeals(result.state, week, args.changes, (await readRegistry(db,user)).data);
   if (name === "update_shopping") applyShopping(result.state, args);
   return summarizeWeek(week, await writeWeek(db, user, week, result.revision, result.state));
 }
@@ -396,11 +406,11 @@ async function mcp(request, env, user) {
   const reply = result => json({ jsonrpc: "2.0", id, result });
   if (body.method === "server/discover") {
     return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.41.1" } });
+      serverInfo: { name: "NutriChef", version: "2.41.2" } });
   }
   if (body.method === "initialize") {
     return reply({ protocolVersion: "2026-07-28", capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.41.1" } });
+      serverInfo: { name: "NutriChef", version: "2.41.2" } });
   }
   if (body.method === "ping") return reply({});
   if (typeof body.method === "string" && body.method.startsWith("notifications/")) {
@@ -460,7 +470,7 @@ export default {
     try {
       if (url.pathname === "/mcp" && request.method === "POST") return await mcp(request, env, user);
       if (url.pathname === "/docs/mcp.json" && request.method === "GET") {
-        return user ? json({ version: "2.41.1", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
+        return user ? json({ version: "2.41.2", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
       }
       if (url.pathname.startsWith("/api/")) {
         if (!user) return json({ error: "Zaloguj się do prywatnego planera NutriChef." }, 401);

@@ -1,7 +1,7 @@
 import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, packageLabel, plannedPurchase, scannedCatalogPackage, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, mealIngredientsAfterPrep, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { gramsPerPiece, weighMealIngredients, mealIngredientLabel, lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, packageLabel, plannedPurchase, scannedCatalogPackage, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, mealIngredientsAfterPrep, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage, validationPanel } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -320,18 +320,19 @@ function ingredientRow(item = {}) {
     </fieldset>`;
 }
 
-function receiptRow(line = {}) {
+function receiptRow(line = {}, receiptId = "") {
   const product=registry.data.products.find(item=>item.id===line.productId) ?? shoppingProduct(line.name || "");
   const selected=line.purchase ? purchaseOption(line.purchase) : line.unit ?? product?.unit ?? "g";
   const options=purchaseOptions(product);
   addPurchaseOption(options,line.purchase);
   if (!options.some(([unit])=>unit===selected)) options.push([selected,selected]);
-  return `<fieldset class="field-group" data-row="receipt" data-receipt-name="${h(line.receiptName)}"><legend>Pozycja paragonu</legend>
+  return `<fieldset class="field-group" data-row="receipt" data-receipt-id="${h(receiptId)}" data-receipt-name="${h(line.receiptName)}"><legend>Pozycja paragonu</legend>
     <div class="toolbar">${action("Usuń pozycję", "remove-row")}</div>
     ${select("Powiąż z katalogiem", "receiptProduct", line.productId, [["", "Wpis ręczny"], ...productOptions()])}
     ${text("Produkt", "receiptName", line.name, 80, true)}
     ${columns(quantityInput("Ilość", "receiptQuantity", line.purchase?.quantity ?? line.quantity, true), select("Jednostka", "receiptUnit", selected, options))}
     ${line.historyHint ? "<p class='muted'>Sprawdź podpowiedzianą jednostkę i przelicznik przed zapisaniem paragonu.</p>" : ""}
+    <div data-piece-count>${countInput("Policzone sztuki (opcjonalnie)", "receiptPieces", line.pieceCount, 10000, 1)}</div>
     <output class="muted" data-receipt-measure aria-live="polite"></output>
     ${columns(countInput("Liczba opakowań (opcjonalnie)", "receiptPackages", line.packages, 10000, 1),
       moneyInput("Za całą pozycję (zł)", "receiptTotal", line.total, true))}
@@ -351,7 +352,16 @@ function updateReceiptMeasure(row, productChanged=false) {
     if (previous && unit.value!==previous) quantity.value="";
   }
   const normalized=normalizePurchase(purchaseFields(quantity.valueAsNumber,unit.value));
-  row.querySelector("[data-receipt-measure]").textContent=normalized ? "Po przeliczeniu: "+qty(normalized.baseQuantity)+" "+normalized.baseUnit : "";
+  const pieces=row.querySelector('[name="receiptPieces"]');
+  pieces.disabled=normalized?.baseUnit!=="g";
+  row.querySelector("[data-piece-count]").hidden=pieces.disabled;
+  const average=!pieces.disabled ? gramsPerPiece(registry.data,row.querySelector('[name="receiptName"]').value,
+    row.querySelector('[name="receiptProduct"]').value,row.dataset.receiptId) : null;
+  const counted=pieces.valueAsNumber;
+  const preview=!pieces.disabled && Number.isSafeInteger(counted) && counted>0 ?
+    " · Ten zakup: "+qty(Math.round(normalized.baseQuantity/counted*10)/10)+" g/szt." :
+    average ? " · Szacunkowo "+(normalized.baseQuantity<average/2 ? "mniej niż 1" : Math.round(normalized.baseQuantity/average))+" szt. (średnio "+qty(Math.round(average*10)/10)+" g/szt.)" : "";
+  row.querySelector("[data-receipt-measure]").textContent=normalized ? "Po przeliczeniu: "+qty(normalized.baseQuantity)+" "+normalized.baseUnit+preview : "";
   const packages=row.querySelector('[name="receiptPackages"]');
   packages.disabled=unit.value.startsWith("opk.:");
   unit.setCustomValidity(quantity.value && !normalized ? "Sprawdź ilość i jednostkę." : "");
@@ -430,7 +440,7 @@ function recordForm(collection, id = "", seed = null) {
     moneyInput("Kwota do zapłaty z paragonu (PLN)","declaredTotal",item.declaredTotal)+
     '<p role="status" id="receipt-balance"></p>'+
     check("Potwierdzam osobny zakup, jeśli planer wykryje podobny paragon","allowDuplicate",false)+
-    repeated("receipt", item.lines?.length ? item.lines : [{}], receiptRow, "Dodaj pozycję paragonu") + (seed?.unmatchedDiscounts?.length ? "<p role='alert'>Nie przypisano rabatu: "+h(seed.unmatchedDiscounts.map(pln).join(", "))+". Popraw kwotę odpowiedniej pozycji.</p>" : "") +
+    repeated("receipt", item.lines?.length ? item.lines : [{}], line=>receiptRow(line,id), "Dodaj pozycję paragonu") + (seed?.unmatchedDiscounts?.length ? "<p role='alert'>Nie przypisano rabatu: "+h(seed.unmatchedDiscounts.map(pln).join(", "))+". Popraw kwotę odpowiedniej pozycji.</p>" : "") +
     (seed?.text ? "<details><summary>Odczyt ze zdjęcia · sprawdź rabaty i sumę</summary><pre style='white-space:pre-wrap'>"+h(seed.text)+"</pre></details>" : "");
   if (collection === "logs") content = date("Data", "date", item.date || today, true) +
     columns(num("Masa (kg)", "weight", item.weight, 700, 1, "0.01"), countInput("Kroki", "steps", item.steps, 200000)) +
@@ -476,7 +486,7 @@ function formValues(formNode) {
       if (!measure) throw new Error("Sprawdź ilość i jednostkę na paragonie.");
       return {name:s("receiptName"),productId:s("receiptProduct") || null,quantity:measure.baseQuantity,
         unit:measure.baseUnit,packages:entered.unit==="opk." ? entered.quantity : n("receiptPackages"),total:n("receiptTotal"),
-        purchase:entered,...(row.dataset.receiptName ? {receiptName:row.dataset.receiptName} : {})};
+        purchase:entered,...(measure.baseUnit==="g" && n("receiptPieces")!=null ? {pieceCount:n("receiptPieces")} : {}),...(row.dataset.receiptName ? {receiptName:row.dataset.receiptName} : {})};
 
     })
   };
@@ -547,7 +557,10 @@ function mealForm(index) {
     ...built.map(recipe => ["built:" + recipe.id, recipe.name + " · wbudowany"])];
   const selected = entry?.recipe ? "built:" + entry.recipe : entry?.customRecipeId ? "custom:" + entry.customRecipeId : "";
   if (selected && !options.some(([value]) => value === selected)) options.push([selected, entry.name + " · zapisany posiłek"]);
-  const manual = (entry?.ingredients || []).map(([name, quantity, unit]) => ({ name, quantity, unit }));
+  const manual = (entry?.ingredients || []).map(([name,quantity,unit],index)=>{
+    const count=entry?.meta?.pieceMeasures?.find(row=>row.index===index)?.count;
+    return {name,quantity:count ?? quantity,unit:count ? "szt." : unit};
+  });
   form(slots[index] + " · " + dayLabel(isoAdd(settings.week, day)), "meal",
     select("Źródło posiłku", "source", selected, options) +
     countInput("Porcje w posiłku", "portions", entry?.meta?.portions || 1, 20, 1, true) +
@@ -579,10 +592,10 @@ function mealValues(values, prior) {
     if (!recipe) throw new Error("Przepis już nie jest dostępny.");
     return customRecipeMeal(recipe, registry.data.products, portions);
   }
-  const override = rows("ingredient").map(({ name, quantity, unit }) => [name, quantity, unit]);
+  const {ingredients:override,pieceMeasures}=weighMealIngredients(registry.data,rows("ingredient"),prior);
   const unchanged = prior?.name === s("name") && prior?.meta?.portions === portions &&
     JSON.stringify(prior?.ingredients || []) === JSON.stringify(override);
-  return { recipe: "", manual: true, name: s("name"), ingredients: override, meta: { minutes: n("minutes"), portions,
+  return { recipe: "", manual: true, name: s("name"), ingredients: override, meta: { ...(pieceMeasures.length ? {pieceMeasures} : {}), minutes: n("minutes"), portions,
     portable: s("portable") ? s("portable") === "true" : null, nutrition: unchanged ? prior.meta.nutrition ?? null : null } };
 }
 
@@ -679,7 +692,10 @@ function updateShoppingMeasure(formNode, productChanged=false) {
       (last.price!=null ? " · "+pln(last.price) : "") : "";
   }
   const value=normalizePurchase(purchaseFields(readPurchaseQuantity(purchaseQuantity.value),purchaseUnit.value));
-  formNode.querySelector("[data-purchase-preview]").textContent=value ? "Po przeliczeniu: "+qty(value.baseQuantity)+" "+value.baseUnit : "";
+  const average=value?.baseUnit==="g" ? gramsPerPiece(registry.data,name.value) : null;
+  formNode.querySelector("[data-purchase-preview]").textContent=value ?
+    "Po przeliczeniu: "+qty(value.baseQuantity)+" "+value.baseUnit+(average ?
+      " · Szacunkowo "+(value.baseQuantity<average/2 ? "mniej niż 1" : Math.round(value.baseQuantity/average))+" szt." : "") : "";
   purchaseUnit.setCustomValidity(purchaseQuantity.value && !value ? "Wybierz jednostkę i podaj prawidłową ilość." : "");
 }
 
@@ -1096,7 +1112,7 @@ document.addEventListener("input", event => {
     if (history && ["purchaseQuantity","purchaseUnit","price"].includes(field.name)) history.dirty.add(field.name);
     if (["name","purchaseQuantity","purchaseUnit"].includes(field.name)) updateShoppingMeasure(field.form,field.name==="name");
   }
-  if (["receiptName","receiptQuantity","receiptUnit"].includes(field.name))
+  if (["receiptName","receiptQuantity","receiptUnit","receiptPieces"].includes(field.name))
     updateReceiptMeasure(field.closest('[data-row="receipt"]'),field.name==="receiptName");
 });
 
@@ -1433,9 +1449,9 @@ document.addEventListener("click", event => {
     showDialog(meal.name, recipeTimeDetails(timing) +
       (timing.evening_prep_required ? "<p>Przygotowanie wieczorne · "+prepStatus[timing.evening_prep_status]+"</p>" : "") +
       `<div class="recipe-art-detail">${recipe ? recipeArt(recipe, meal.recipe ? "built" : "custom") : ""}</div>
-      <h3>Składniki</h3><ul>${ingredients.map(item => {
+      <h3>Składniki</h3><ul>${ingredients.map((item,index) => {
         const [name, quantity, unit] = Array.isArray(item) ? item : [item.name, item.quantity, item.unit];
-        return `<li>${h(name)} · ${h(qty(quantity))} ${h(unit)}</li>`;
+        return `<li>${h(name)} · ${h(mealIngredientLabel(meal,index,quantity,unit))}</li>`;
       }).join("")}</ul>
       ${recipe?.steps?.length ? '<h3>Przygotowanie</h3><ol>'+recipe.steps.map(step=>'<li>'+h(step)+'</li>').join("")+'</ol>' : ""}
       <div class="dialog-actions">${recipe?.steps?.length ? action("Tryb gotowania","cooking-meal",{slot:data.slot},"") : ""}${closeAction()}</div>`);
