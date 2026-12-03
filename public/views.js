@@ -1,5 +1,5 @@
 import { renderIcon } from "./icons.js";
-import { preparedMealTask, prepPortionBalance, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
+import { preparedMealTask, plannedPurchase, purchaseDisplayLabel, prepPortionBalance, isoAdd, locations, cents, dashboardLayout, recipeForMeal, summarizeWaste, wasteReasons, mealConsumption, consumedNutrition, mealLocked, compareShopPrices, nameKey as casedName, cookingCostSummary } from "./domain.js";
 
 export const nav = [
   ["pulpit", "Pulpit", "layout-dashboard"], ["plan", "Jadłospis", "calendar-days"], ["zakupy", "Zakupy", "shopping-basket"],
@@ -244,7 +244,7 @@ function shopping(ctx) {
       const saved = ctx.plan.items.findIndex(item => item.cycleStart === cycle.start && item.name === line.name);
       return row(line.name, [
       "Potrzeba " + qty(line.required) + " " + line.unit,
-      line.packages ? line.packages + " op. · kup " + qty(line.purchaseQuantity) + " " + line.unit : "Uzupełnij opakowanie w katalogu",
+      "Kup " + purchaseDisplayLabel(plannedPurchase(line)) + (line.packages ? " · razem "+qty(line.purchaseQuantity)+" "+line.unit : ""),
       line.reusedQuantity ? "na kolejne posiłki " + qty(line.reusedQuantity) + " " + line.unit : "",
       line.remainingPackagesQuantity ? "pozostanie " + qty(line.remainingPackagesQuantity) + " " + line.unit : "",
       line.reasons.includes("restock") ? "MIN/MAX" : "", line.cost != null ? pln(line.cost) + (line.priceSource === "receipt" ? " wg paragonu" : "") : "brak ceny"

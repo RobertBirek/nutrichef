@@ -940,13 +940,42 @@ export function purchaseProduct(products, name) {
   if (/^(orzechy|orzech)( |$)/u.test(key)) return {unit:"g"};
 }
 
+export function packageLabel(size, unit) {
+  const count=String(size).replace(".",",");
+  return unit==="szt." ? "opk"+count : "opakowanie "+count+" "+unit;
+}
+
+export function purchaseDisplayLabel(purchase) {
+  return purchase.unit==="opk." ? String(purchase.quantity)+" "+packageLabel(purchase.packageSize,purchase.baseUnit) :
+    purchaseLabel(purchase);
+}
+
+export function plannedPurchase(line) {
+  const orders=(line.packageOrders ?? []).map(order=>order.options[0]).filter(Boolean);
+  if (orders.length && orders.every(row=>row.size===orders[0].size)) {
+    const purchase={quantity:orders.reduce((sum,row)=>sum+row.count,0),unit:"opk.",
+      baseUnit:line.unit,packageSize:orders[0].size};
+    if (normalizePurchase(purchase)?.baseQuantity===line.purchaseQuantity) return purchase;
+  }
+  return {quantity:line.unit==="szt." ? Math.ceil(line.purchaseQuantity) : line.purchaseQuantity,unit:line.unit};
+}
+
+export function scannedCatalogPackage(line, product) {
+  if (!product || line.unit!=="szt" || line.unitExplicit) return null;
+  const options=purchaseOptions(product).filter(([key])=>key.startsWith("opk.:"));
+  if (options.length!==1) return null;
+  const [,baseUnit,size]=options[0][0].split(":");
+  const purchase={quantity:line.quantity,unit:"opk.",baseUnit,packageSize:Number(size)};
+  return normalizePurchase(purchase) ? purchase : null;
+}
+
 export function purchaseOptions(product) {
   const list = product ? purchaseUnits.filter(unit=>unit===product.unit || unitsPerThousand[unit]===product.unit) :
     purchaseUnits.filter(unit=>unit!=="opk.");
   const sizes=[product?.packSize,...(product?.packageVariants ?? []).map(row=>row.size)]
     .filter(size=>Number.isFinite(size) && size>0);
   return [...list.map(unit=>[unit,unit]),...[...new Set(sizes)].sort((a,b)=>a-b)
-    .map(size=>["opk.:"+product.unit+":"+size,"opk. · "+size+" "+product.unit])];
+    .map(size=>["opk.:"+product.unit+":"+size,packageLabel(size,product.unit)])];
 }
 
 export function normalizePurchase({quantity,unit,packageSize,baseUnit}) {
@@ -1011,7 +1040,7 @@ export function scannedPurchaseHint(receipts, shop, line, scanDate) {
     .flatMap(row=>[...row.lines].reverse()).find(row=>[row.receiptName,row.name].some(name=>purchaseNameKey(name)===key));
   if (!known) return null;
   const purchase=receiptPurchase(known);
-  const mapped=line.unit==="szt" && purchase.unit==="opk." && Number.isSafeInteger(line.quantity)
+  const mapped=line.unit==="szt" && !line.unitExplicit && purchase.unit==="opk." && Number.isSafeInteger(line.quantity)
     ? {...purchase,quantity:line.quantity} : null;
   return {name:known.name,productId:known.productId, purchase:mapped};
 }

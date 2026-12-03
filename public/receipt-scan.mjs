@@ -40,7 +40,7 @@ export function parseReceiptText(text) {
     if (!/[\p{L}]{2}/u.test(name) || number(price[1]) <= 0) continue;
     const quantity = detail ? number(detail[1]) : 1;
     const unit = detail?.[2]?.toLowerCase().replace(/\.$/,'') || (/\bkg\b/i.test(name) ? 'kg' : 'szt');
-    if (quantity > 0) lines.push({ name, quantity, unit, total: number(price[1]) });
+    if (quantity > 0) lines.push({ name, quantity, unit, ...(unit==="szt" && detail?.[2] ? {unitExplicit:true} : {}), total: number(price[1]) });
   }
   const unmatchedDiscounts=[];
   for (const discount of discounts) {

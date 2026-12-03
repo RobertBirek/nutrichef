@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker from "../dist/server/index.js";
 import { testDatabase } from "./database.mjs";
-import { mealMorningTime, customRecipeMeal, plannerNotices, recipeForMeal, remainingTimerSeconds, comparePackages, analyze, isoAdd, profileDefaults, stockDeadline } from "../public/domain.js";
+import { plannedPurchase, scannedCatalogPackage, normalizePurchase, mealMorningTime, customRecipeMeal, plannerNotices, recipeForMeal, remainingTimerSeconds, comparePackages, analyze, isoAdd, profileDefaults, stockDeadline } from "../public/domain.js";
 
 const week = "2026-11-30";
 const apiWeek = "/api/weeks/" + week;
@@ -173,7 +173,7 @@ test("skan, przyjęcie, gotowanie, cofnięcie i odrębna późniejsza zmiana", a
   assert.equal((await call("undo_change",{id:event.id})).isError,true);
   const {parseReceiptText}=await import("../public/receipt-scan.mjs");
   const parsed=parseReceiptText("Kaufland\n2026-11-30\nPARAGON FISKALNY\nRYZ 2 szt x 4,00 8,00A\nSUMA PLN 8,00");
-  assert.deepEqual(parsed.lines,[{name:"RYZ",unit:"szt",quantity:2,total:8}]);
+  assert.deepEqual(parsed.lines,[{name:"RYZ",unit:"szt",quantity:2,unitExplicit:true,total:8}]);
 });
 
 test("symulacja nie zapisuje tygodnia, a zatwierdzenie jest atomowe i idempotentne", async () => {
@@ -1309,6 +1309,20 @@ test("NC-003-R1: pełna partia, odrzucenie, wolna porcja i zwolnienie przydział
   assert.equal((await tool("undo_change",{id:history.events[0].id},who)).undone,history.events[0].id);
   const [restored]=(await tool("get_registry",{collection:"prep"},who)).records;
   assert.deepEqual([restored.portions,restored.consumedPortions,restored.targets.length],[3,1,2]);
+});
+
+test("Jednostki zakupów: przelicznik opk10 z katalogu, jawne sztuki z OCR i lista zakupów",async()=>{
+  const {parseReceiptText}=await import("../public/receipt-scan.mjs");
+  const scan=label=>parseReceiptText("PARAGON FISKALNY\n"+label+" x 12,99 12,99 A\nSUMA PLN 12,99").lines[0];
+  const product={unit:"szt.",packSize:10};
+  const fromReceipt=scannedCatalogPackage(scan("JAJA 1"),product);
+  const fromPlan=plannedPurchase({unit:"szt.",purchaseQuantity:10,packageOrders:[{options:[{count:1,size:10}]}]});
+  assert.deepEqual(fromPlan,fromReceipt);
+  assert.deepEqual(normalizePurchase(fromPlan),normalizePurchase({quantity:10,unit:"szt."}));
+  assert.equal(scannedCatalogPackage(scan("JAJA 1 szt."),product),null);
+  assert.equal(scannedCatalogPackage(scan("JAJA 1"),{...product,packageVariants:[{size:6}]}),null);
+  assert.deepEqual(plannedPurchase({unit:"szt.",purchaseQuantity:0.334}),{quantity:1,unit:"szt."});
+  assert.deepEqual(normalizePurchase({quantity:0.3,unit:"kg"}),normalizePurchase({quantity:300,unit:"g"}));
 });
 
 test("przekroczenie budżetu przez całe opakowanie blokuje zatwierdzenie planu", async () => {

@@ -1,7 +1,7 @@
 import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
-import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
+import { lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, packageLabel, plannedPurchase, scannedCatalogPackage, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -331,7 +331,7 @@ function receiptRow(line = {}) {
     ${select("Powiąż z katalogiem", "receiptProduct", line.productId, [["", "Wpis ręczny"], ...productOptions()])}
     ${text("Produkt", "receiptName", line.name, 80, true)}
     ${columns(quantityInput("Ilość", "receiptQuantity", line.purchase?.quantity ?? line.quantity, true), select("Jednostka", "receiptUnit", selected, options))}
-    ${line.historyHint ? "<p class='muted'>Sprawdź dopasowanie z poprzedniego paragonu tego sklepu.</p>" : ""}
+    ${line.historyHint ? "<p class='muted'>Sprawdź podpowiedzianą jednostkę i przelicznik przed zapisaniem paragonu.</p>" : ""}
     <output class="muted" data-receipt-measure aria-live="polite"></output>
     ${columns(countInput("Liczba opakowań (opcjonalnie)", "receiptPackages", line.packages, 10000, 1),
       moneyInput("Za całą pozycję (zł)", "receiptTotal", line.total, true))}
@@ -604,7 +604,7 @@ function addPurchaseOption(options,purchase) {
   if (!purchase) return;
   const key=purchaseOption(purchase);
   if (!options.some(([value])=>value===key)) options.push([key,purchase.unit==="opk."
-    ? "opk. · "+qty(purchase.packageSize)+" "+purchase.baseUnit : purchase.unit]);
+    ? packageLabel(purchase.packageSize,purchase.baseUnit) : purchase.unit]);
 }
 
 const shoppingHistory=new WeakMap();
@@ -1479,7 +1479,7 @@ document.addEventListener("click", event => {
   if (selected === "cycle-add") {
     const cycle = context().analysis.shopping[Number(data.cycle)];
     const line = cycle.lines[Number(data.line)];
-    shoppingForm(undefined, { name: line.name, purchase:{quantity:line.purchaseQuantity,unit:line.unit}, cycleStart: cycle.start,generated:true });
+    shoppingForm(undefined, { name: line.name, purchase:plannedPurchase(line), cycleStart: cycle.start,generated:true });
   }
   if (selected === "bought") void perform(() => changeWeek(state => {
     const item = state.items[Number(data.index)];
@@ -1523,8 +1523,10 @@ void load();
 
 const workflowRequest=(action,args={})=>request("/api/workflow","POST",{action,...args});
 function shoppingDiff(ctx) {
-  const planned=ctx.analysis.shopping.flatMap(c=>c.lines.map(l=>({name:l.name,amount:qty(l.purchaseQuantity)+" "+l.unit,
-    purchase:{quantity:l.purchaseQuantity,unit:l.unit},cycleStart:c.start,generated:true,bought:false,price:null})));
+  const planned=ctx.analysis.shopping.flatMap(c=>c.lines.map(l=>{
+    const purchase=plannedPurchase(l);
+    return {name:l.name,amount:purchaseLabel(purchase),purchase,cycleStart:c.start,generated:true,bought:false,price:null};
+  }));
   const matches=(a,b)=>a.name===b.name && a.cycleStart===b.cycleStart;
   const items=ctx.plan.items;
   const changes=[];
@@ -1534,7 +1536,7 @@ function shoppingDiff(ctx) {
     else if(items[index].generated && !items[index].bought) {
       const current=normalizePurchase(readPurchase(items[index]) ?? {});
       const target=normalizePurchase(item.purchase);
-      if (!current || !target || current.baseUnit!==target.baseUnit || current.baseQuantity!==target.baseQuantity)
+      if (!current || !target || current.baseUnit!==target.baseUnit || current.baseQuantity!==target.baseQuantity || purchaseOption(readPurchase(items[index]))!==purchaseOption(item.purchase))
         changes.push({label:"Zmień",index,item:{...items[index],amount:item.amount,purchase:item.purchase}});
     }
   }
@@ -1611,14 +1613,17 @@ document.addEventListener("change",async e=>{
     if(attempt!==scanAttempt || !modal.open) return;
     const lines=result.lines.map(line=>{
       const hint=scannedPurchaseHint(registry.data.receipts,result.shop,line,result.date);
-      const entered=hint?.purchase ?? {quantity:line.quantity,unit:line.unit==="szt" ? "szt." : line.unit};
+      const catalog=registry.data.products.find(item=>item.id===hint?.productId) ??
+        purchaseProduct(registry.data.products,hint?.name ?? line.name);
+      const catalogHint=catalog?.id ? scannedCatalogPackage(line,catalog) : null;
+      const entered=hint?.purchase ?? catalogHint ?? {quantity:line.quantity,unit:line.unit==="szt" ? "szt." : line.unit};
       const normalized=normalizePurchase(entered);
       const unit=normalized?.baseUnit ?? entered.unit;
       const name=hint?.name ?? line.name;
       const product=registry.data.products.find(item=>item.id===hint?.productId && item.unit===unit) ??
         matchProduct(registry.data.products,name,unit);
       return {...line,name,unit,receiptName:line.name.slice(0,80),quantity:normalized?.baseQuantity ?? line.quantity,
-        purchase:normalized ? entered : undefined,productId:product?.id,historyHint:Boolean(hint)};
+        purchase:normalized ? entered : undefined,productId:product?.id,historyHint:Boolean(hint?.purchase ?? catalogHint)};
     });
     recordForm("receipts","",{...result,lines});
   } catch(error) {if(attempt===scanAttempt && modal.open) {await openWorkflow("scan",{});dialogError(error.message);}}
