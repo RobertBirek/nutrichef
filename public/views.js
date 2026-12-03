@@ -487,7 +487,7 @@ function monitoring(ctx) {
 
 function profile(ctx) {
   const value = ctx.registry.profile;
-  return head("Profil", edit("profile", "profile", "Edytuj profil i reguły") + action("Wagi generatora","menu-weight-profile") + action("Eksport JSON","backup") + action("Eksport CSV","export-csv") + action("Odtwórz kopię","restore-backup")) + card("Reguły planowania", list([
+  return head("Profil", edit("profile", "profile", "Edytuj profil i reguły") + action("Wagi generatora","menu-weight-profile") + action("Kopie zapasowe","backup") + action("Eksport CSV","export-csv") + action("Odtwórz kopię","restore-backup")) + card("Reguły planowania", list([
     row("Nazwa", value.name || "Nie ustawiono"), row("Posiłki dziennie", value.mealsPerDay),
     row("Domyślny budżet nowego tygodnia", pln(value.weeklyBudget)),
     row("Cykle i wyprzedzenie listy", "2–3 dni · preferowany pierwszy cykl " + value.cycleDays + " dni · lista " + value.listLeadDays + " dni wcześniej"),

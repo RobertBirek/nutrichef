@@ -406,11 +406,11 @@ async function mcp(request, env, user) {
   const reply = result => json({ jsonrpc: "2.0", id, result });
   if (body.method === "server/discover") {
     return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.41.2" } });
+      serverInfo: { name: "NutriChef", version: "2.41.3" } });
   }
   if (body.method === "initialize") {
     return reply({ protocolVersion: "2026-07-28", capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.41.2" } });
+      serverInfo: { name: "NutriChef", version: "2.41.3" } });
   }
   if (body.method === "ping") return reply({});
   if (typeof body.method === "string" && body.method.startsWith("notifications/")) {
@@ -470,7 +470,7 @@ export default {
     try {
       if (url.pathname === "/mcp" && request.method === "POST") return await mcp(request, env, user);
       if (url.pathname === "/docs/mcp.json" && request.method === "GET") {
-        return user ? json({ version: "2.41.2", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
+        return user ? json({ version: "2.41.3", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
       }
       if (url.pathname.startsWith("/api/")) {
         if (!user) return json({ error: "Zaloguj się do prywatnego planera NutriChef." }, 401);
@@ -504,6 +504,17 @@ export default {
         }
         if (url.pathname === "/api/backup/restore" && request.method === "POST") {
           return json(await restoreBackup(env.DB,user,await readJson(request)));
+        }
+        if (url.pathname === "/api/backup/recovery" && request.method === "POST") {
+          const body=await readJson(request);
+          validateShape(body,schema({include_health:bool}),"backup");
+          try {
+            return json(await exportRecovery(env.DB,user,body.include_health));
+          } catch(error) {
+            if(error instanceof RequestError) throw error;
+            // Do not log errors from the recovery pipeline, including malformed stored JSON.
+            throw new RequestError("Nie udało się potwierdzić kompletności i integralności kopii.",503);
+          }
         }
         if (url.pathname === "/api/backup" && request.method === "POST") {
           const body=await readJson(request);

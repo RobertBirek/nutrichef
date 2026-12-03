@@ -912,6 +912,42 @@ document.addEventListener("submit", event => {
         "</dl><p>Ręczne zakupy przypisano według poniedziałku ich tygodnia. Gotowanie i straty są pokazane osobno.</p>");
       return "Obliczono podsumowanie miesiąca.";
     }
+    if (data.form === "recovery-create" || data.form === "recovery-verify") {
+      const {encryptRecovery,decryptRecovery}=await import("./recovery.mjs");
+      const password=formNode.querySelector('[name="recoveryPassword"]').value;
+      let manifest, evidence;
+      if(data.form==="recovery-create") {
+        const bundle=await request("/api/backup/recovery","POST",{include_health:b("includeHealth")});
+        const encrypted=await encryptRecovery(bundle,password);
+        manifest=bundle.manifest;
+        const url=URL.createObjectURL(new Blob([JSON.stringify(encrypted)],{type:"application/json"}));
+        const link=document.createElement("a");
+        link.href=url;
+        link.download="nutrichef-recovery-"+today+".json";
+        link.click();
+        setTimeout(()=>URL.revokeObjectURL(url),1000);
+      } else {
+        const file=formNode.querySelector('[name="recoveryFile"]').files[0];
+        if(!file || file.size>=16*1024*1024) throw new Error("Wybierz zaszyfrowaną kopię mniejszą niż 16 MiB.");
+        manifest=(await decryptRecovery(JSON.parse(await file.text()),password)).manifest;
+        const proof=formNode.querySelector('[name="recoveryProof"]').files[0];
+        if(proof) {
+          if(proof.size>32768) throw new Error("Raport odtworzenia przekracza limit.");
+          const receipt=JSON.parse(await proof.text());
+          if(receipt.id!==manifest.id || receipt.manifestSha256!==manifest.manifestSha256 ||
+             receipt.target!=="isolated-memory" || receipt.status!=="restore-verified" || receipt.mcp!=="passed" ||
+             Object.keys(manifest.tables).some(name=>receipt.counts?.[name]!==manifest.tables[name].count))
+            throw new Error("Raport nie odpowiada sprawdzanej kopii.");
+          evidence="Sprawdzona przez odtworzenie według dopasowanego lokalnego raportu.";
+        }
+      }
+      keepDialog=true;
+      showDialog("Manifest kopii","<p>"+(manifest.status==="logically-complete"?
+        "Kompletna logicznie w zakresie konta.":"Niekompletna do odtworzenia. Pominięto dane monitoringu i związane rekordy.")+
+        "</p><p>Sumy SHA-256 sprawdzone. "+(evidence ?? "Odtworzenie tej kopii pozostaje niezweryfikowane.")+"</p><pre>"+
+        h(JSON.stringify(manifest,null,2))+"</pre>");
+      return "Sprawdzono integralność kopii.";
+    }
     if (data.form === "backup") {
       const snapshot=await request("/api/backup","POST",{include_health:b("includeHealth")});
       const url=URL.createObjectURL(new Blob([JSON.stringify(snapshot,null,2)],{type:"application/json"}));
@@ -1299,7 +1335,20 @@ document.addEventListener("click", event => {
       check("Wróć do trybów domyślnych przy otwieraniu generatora","useDefaults",false),{data:{revision:registry.revision}});
   }
   if (selected === "backup") {
-    form("Eksport kopii JSON","backup",check("Dołącz prywatne pomiary i aktywność","includeHealth",false),
+    showDialog("Kopie zapasowe","<p>Zaszyfrowana kopia danych Twojego konta. Zachowaj hasło w bezpiecznym miejscu.</p>"+
+      action("Utwórz i pobierz","recovery-create")+action("Sprawdź kopię","recovery-verify")+
+      action("Eksport JSON do importu danych","backup-legacy"));
+  }
+  if (selected === "recovery-create" || selected === "recovery-verify") {
+    const creating=selected==="recovery-create";
+    const password='<label>Hasło szyfrowania (min. 16 znaków)<input name="recoveryPassword" type="password" minlength="16" maxlength="256" autocomplete="off" required></label>';
+    form(creating?"Utwórz zaszyfrowaną kopię":"Sprawdź zaszyfrowaną kopię",selected,password+
+      (creating ? check("Dołącz monitoring, jego historię i dane techniczne potrzebne do odtworzenia","includeHealth",false) :
+        '<label>Plik kopii<input name="recoveryFile" type="file" accept=".json,application/json" required></label><label>Raport z lokalnego odtworzenia (opcjonalny)<input name="recoveryProof" type="file" accept=".json,application/json"></label>'),
+      {submit:creating?"Utwórz i pobierz":"Sprawdź integralność"});
+  }
+  if (selected === "backup-legacy") {
+    form("Eksport JSON do importu danych","backup",check("Dołącz prywatne pomiary i aktywność","includeHealth",false),
       {submit:"Pobierz plik"});
   }
   if (selected === "auto-menu") {
