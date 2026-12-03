@@ -412,9 +412,13 @@ function recordForm(collection, id = "", seed = null) {
     countInput("Czas aktywny (min)","activeMinutes",item.activeMinutes,1000) +
     countInput("Czas rano po wykonaniu etapu wieczornego (min)","morningMinutes",item.morningMinutes,1000) +
     area("Co przygotować wieczorem i jak przechować","eveningInstructions",item.eveningInstructions,600) +
+    '<details><summary>Półprodukty przygotowywane wcześniej</summary>' +
+    customOptions().filter(([id])=>id!==item.id).map(([id,name])=>
+      countInput(name+" · porcje na jedną porcję dania","prepDep-"+id,
+        item.prepDependencies?.find(row=>row.recipeId===id)?.portions,20,1)).join("") + '</details>' +
     area("Wskazówki do kroków (jeden wiersz na krok)","stepTips",item.stepTips?.join("\n"),6019);
   if (collection === "prep") content = text("Potrawa lub zadanie", "name", item.name, 100, true) +
-    select("Przepis", "recipeId", item.recipeId, [["", "Bez powiązania"], ...customOptions()]) +
+    select("Przepis", "recipeId", item.recipeId, [["", "Bez powiązania"], ...customOptions(),...built.map(recipe=>[recipe.id,recipe.name])]) +
     columns(date("Przygotowanie", "prepOn", item.prepOn || today, true), date("Planowane zużycie", "useOn", item.useOn || today, true)) +
     columns(date("Termin bezpiecznego wykorzystania", "deadline", item.deadline), select("Przechowywanie", "location", item.location || "fridge", places)) +
     columns(countInput("Porcje", "portions", item.portions || 1, 150, 1, true), countInput("Czas pracy (min)", "minutes", item.minutes, 1000, 0, true)) +
@@ -499,7 +503,10 @@ function collectRecord(collection, values) {
   if (collection === "recipes") return {
     name: s("name"), servings: n("servings"), minutes: n("minutes"),
     activeMinutes:n("activeMinutes"), morningMinutes:n("morningMinutes"), eveningInstructions:s("eveningInstructions").trim() || null,
-    stepTips:s("stepTips").trim() ? s("stepTips").split("\n").map(line=>line.trim()) : null, portable: b("portable"), addedAlcohol: b("addedAlcohol"),
+    prepDependencies:customOptions().flatMap(([recipeId])=>{
+      const portions=n("prepDep-"+recipeId);
+      return portions ? [{recipeId,portions}] : [];
+    }), stepTips:s("stepTips").trim() ? s("stepTips").split("\n").map(line=>line.trim()) : null, portable: b("portable"), addedAlcohol: b("addedAlcohol"),
     ingredients: rows("ingredient"), steps: s("steps").split("\n").map(x => x.trim()).filter(Boolean),
     allergens: s("allergens"), notes: s("notes"), nutrition: getNutrition(values), rating: n("rating")
   };
@@ -906,7 +913,7 @@ document.addEventListener("submit", event => {
         source_week:data.source,source_revision:Number(data.revision)});
       const menu="<ul>"+result.copied.map(row=>"<li>"+h(dayLabel(row.date)+" · "+slots[row.slot]+" · "+row.name)+"</li>").join("")+"</ul>";
       const messages=[...result.conflicts,...result.warnings.map(item=>item.text)];
-      const body="<p>Posiłki do dodania: "+result.copied.length+"</p>"+menu+planChangesMarkup(result.changes)+
+      const body="<p>Posiłki do dodania: "+result.copied.length+"</p>"+menu+planChangesMarkup(result.changes)+mealPrepMarkup(result.meal_prep)+
         (messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
       keepDialog=true;
       if(result.valid) form("Podgląd kopiowania tygodnia","plan-commit",body,{
@@ -951,7 +958,7 @@ document.addEventListener("submit", event => {
       const coverageMarkup=coverage?"<p>"+h("Nowe: "+coverage.added+" · zachowane: "+coverage.kept+
         " · puste: "+coverage.missing+" / "+coverage.target)+"</p>":"";
       const body = (automatic?"<p>Priorytet · "+h(menuPriorities[proposed.priority])+"</p>":"")+coverageMarkup+weightSummary+menu+
-        planChangesMarkup(proposed.changes)+
+        planChangesMarkup(proposed.changes)+mealPrepMarkup(proposed.meal_prep)+
         (lines.length?"<ul>"+lines.map(l=>"<li>"+h(l)+"</li>").join("")+"</ul>":"");
       keepDialog = true;
       if (proposed.valid) form("Wynik symulacji","plan-commit",body,{
@@ -961,7 +968,11 @@ document.addEventListener("submit", event => {
       return;
     }
     if (data.form === "plan-commit") {
-      const saved = await callPlanning("commit_plan",{simulation_id:data.simulation,idempotency_key:data.key});
+      const meal_prep=[...formNode.querySelectorAll("[data-prep-choice]:checked")].map(input=>({
+        key:input.value,location:s("prepLocation"+input.dataset.prepChoice)
+      }));
+      const saved = await callPlanning("commit_plan",{simulation_id:data.simulation,idempotency_key:data.key,
+        ...(meal_prep.length ? {meal_prep,confirm_storage:b("confirmPrepStorage")} : {})});
       const [plan,currentRegistry]=await Promise.all([readWeek(saved.week),request("/api/registry")]);
       weeks.set(saved.week,plan);
       registry=currentRegistry;
@@ -1034,7 +1045,7 @@ document.addEventListener("submit", event => {
         ? previous.name+" · "+dayLabel(day)+" → "+dayLabel(destination)
         : dayLabel(day)+" · "+slots[slot]+": "+(previous?.name || "puste miejsce")+" → "+(replacement?.name || "posiłek poza domem"))+"</p>";
       const messages=[...proposed.conflicts,...proposed.warnings.filter(row=>!row.day || row.day===day).map(row=>row.text)];
-      const body=summary+planChangesMarkup(proposed.changes)+(messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
+      const body=summary+planChangesMarkup(proposed.changes)+mealPrepMarkup(proposed.meal_prep)+(messages.length?"<ul>"+messages.map(item=>"<li>"+h(item)+"</li>").join("")+"</ul>":"");
       keepDialog=true;
       if (proposed.simulation_id && !proposed.warnings.some(row=>(row.day===day || (move && row.day===destination)) && ["morning","portable","unknown_time"].includes(row.code))) form("Podgląd zmiany","plan-commit",body,{data:{simulation:proposed.simulation_id,key:crypto.randomUUID()},submit:"Zatwierdź zmianę"});
       else showDialog("Sprawdź zmianę planu",body);
@@ -1322,6 +1333,20 @@ document.addEventListener("click", event => {
   }
   if (selected === "recipe-links") {
     void previewRecipeLinks(settings.week).catch(error=>setStatus(error.message));
+    return;
+  }
+  if (selected === "preview-meal-prep") {
+    const week=settings.week;
+    void perform(async()=>{
+      const result=await callPlanning("simulate_plan",{week,week_revision:active().revision,
+        expected_revision:registry.revision,meal_prep_only:true});
+      const body=mealPrepMarkup(result.meal_prep);
+      keepDialog=true;
+      if (result.simulation_id && result.meal_prep.proposals.length)
+        form("Podgląd Meal prep","plan-commit",body,{data:{simulation:result.simulation_id,key:crypto.randomUUID()},submit:"Zapisz wybrane zadania"});
+      else showDialog("Podgląd Meal prep",body+closeAction());
+      return "Przeliczono przygotowania.";
+    });
     return;
   }
   if (selected === "plan-simulation") {
@@ -2016,6 +2041,26 @@ function updateReceiptBalance() {
   node.textContent="Suma pozycji: "+pln(sum/100)+(gap?" · różnica względem paragonu: "+pln(gap/100):"");
 }
 
+
+function mealPrepMarkup(preview) {
+  if (!preview) return "";
+  const proposals=preview.proposals.map(({key,id,required,surplus,task},i)=>
+    '<section class="card stacked"><label class="check"><input type="checkbox" data-prep-choice="'+i+'" value="'+h(key)+'">'+
+    h((id?"Zaktualizuj · ":"Dodaj · ")+task.name)+'</label><p>'+
+    h(task.prepOn+" → "+task.useOn+" · potrzebne "+required+" · nadwyżka "+surplus+" · "+task.minutes+" min")+
+    '</p><p>'+h(task.instructions)+'</p><p>'+h(task.targets.map(target=>target.meal+" · "+target.portions+" porcji").join(", "))+'</p>'+
+    select("Przechowywanie","prepLocation"+i,task.location,places)+'</section>').join("");
+  const lists=[...preview.reusable.map(row=>"Do wykorzystania · "+row.name+" · "+row.status),
+    ...preview.obsolete.map(row=>"Poza bieżącym planem · "+row.name+" · "+row.portions+" porcji"),
+    ...preview.conflicts.map(row=>row.name+" · "+row.reason)];
+  if (preview.proposals.length && preview.ingredients_to_check?.length)
+    lists.push("Do sprawdzenia na liście zakupów: "+preview.ingredients_to_check.map(row=>row.name+" "+row.quantity+" "+row.unit).join(", "));
+  const morning=(preview.morning ?? []).filter(row=>row.morning_conditional && row.planned_morning_minutes!=null)
+    .map(row=>row.day+" · rano "+row.planned_morning_minutes+" min po przygotowaniu");
+  return '<h3>Meal prep</h3>'+(morning.length?'<p>'+h(morning.join(" / "))+'</p>':"")+(lists.length?'<ul>'+lists.map(line=>'<li>'+h(line)+'</li>').join("")+'</ul>':"")+
+    (proposals ? proposals + check("Potwierdzam dostępność składników i bezpieczne przechowywanie do podanej daty","confirmPrepStorage",false) :
+      "<p>Brak nowych zadań do zapisu.</p>");
+}
 
 function planChangesMarkup(changes) {
   const {budget,shopping,reservations}=changes;

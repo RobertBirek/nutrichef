@@ -1170,6 +1170,66 @@ test("NC-002: get_week i get_overview zwracają spójne czasy bez zmian w Meal p
   assert.deepEqual(await tool("get_registry",{collection:"prep"},who),before);
 });
 
+test("NC-003: poniedziałkowy podgląd partii, atomowy zapis, deduplikacja, rewizje i cofnięcie",async()=>{
+  const who="nc003";
+  const {week:current}=await tool("get_week",{},who);
+  const target=isoAdd(current,7), path="/api/weeks/"+target;
+  const recipe={name:"Bułki",servings:3,minutes:40,activeMinutes:10,portable:true,addedAlcohol:false,
+    ingredients:[{name:"Owies",quantity:150,unit:"g"}],steps:["Upiecz."]};
+  const save=(record,expected_revision)=>tool("write_registry",
+    {collection:"recipes",operation:"upsert",expected_revision,record},who);
+  const batch=(await save(recipe,0)).record;
+  const breakfast=(await save({...recipe,name:"Bułka ze skyrem",servings:1,minutes:10,
+    morningMinutes:2,eveningInstructions:"Przygotuj bułki.",prepDependencies:[{recipeId:batch.id,portions:1}]},1)).record;
+  const meal=customRecipeMeal(breakfast,[],1);
+  const state={budget:400,items:[],days:{0:{0:meal,1:meal,4:{...meal,skipped:true}}}};
+  assert.equal((await request(path,"PUT",{revision:0,state},who)).status,200);
+  const before=(await request(path,"GET",undefined,who)).data;
+  const overview=async()=>await tool("get_overview",{week:target,view:"shopping"},who);
+  const shopping=await overview();
+  const simulate=(expected_revision=2)=>tool("simulate_plan",
+    {week:target,week_revision:1,expected_revision,meal_prep_only:true},who);
+  const result=await simulate();
+  assert.equal(result.success,true,JSON.stringify(result));
+  assert.deepEqual((await request(path,"GET",undefined,who)).data,before);
+  assert.equal((await tool("get_registry",{collection:"prep"},who)).total,0);
+  const [proposal]=result.data.meal_prep.proposals;
+  assert.equal(result.data.meal_prep.proposals.length,1);
+  assert.deepEqual([proposal.task.prepOn,proposal.required,proposal.task.portions,proposal.surplus],
+    [isoAdd(target,-1),2,3,1]);
+  assert.equal(proposal.task.targets.length,2);
+  const args={simulation_id:result.data.simulation_id,idempotency_key:"nc003",confirm_storage:true,meal_prep:[{key:proposal.key}]};
+  assert.equal((await tool("commit_plan",args,"nc003_other")).success,false);
+  assert.equal((await tool("commit_plan",{...args,confirm_storage:false},who)).success,false);
+  const saved=await tool("commit_plan",args,who);
+  assert.equal(saved.success,true,JSON.stringify(saved));
+  assert.deepEqual((await tool("commit_plan",args,who)).data,saved.data);
+  const prep=await tool("get_registry",{collection:"prep"},who);
+  assert.equal(prep.total,1);
+  assert.equal(prep.records[0].recipeId,batch.id);
+  assert.equal(prep.records[0].status,"planned");
+  assert.deepEqual((await overview()).shopping,shopping.shopping);
+  assert.equal((await simulate(3)).data.meal_prep.proposals.length,0);
+  const planned=(await tool("get_week",{week:target},who)).menu;
+  assert.ok(planned.filter(row=>!row.skipped).every(row=>row.effective_morning_minutes===10));
+  const {id,...record}=prep.records[0];
+  const ready=await tool("write_registry",{collection:"prep",operation:"upsert",id,expected_revision:3,
+    record:{...record,status:"ready"}},who);
+  assert.equal(ready.revision,4);
+  const linked=(await tool("get_week",{week:target},who)).menu;
+  assert.ok(linked.filter(row=>!row.skipped).every(row=>row.effective_morning_minutes===2));
+  const backup=(await request("/api/backup","POST",{include_health:false},who)).data;
+  const restore=await request("/api/backup/restore","POST",{backup,apply:true,registry_revision:0,calendar_revision:0},"nc003_backup");
+  assert.equal(restore.status,200,JSON.stringify(restore.data));
+  assert.deepEqual((await tool("get_registry",{collection:"prep"},"nc003_backup")).records[0].targets,record.targets);
+  assert.equal((await simulate(2)).error.code,"REVISION_CONFLICT");
+  const history=await tool("get_history",{},who);
+  await tool("undo_change",{id:history.events[0].id},who);
+  assert.equal((await tool("get_registry",{collection:"prep"},who)).records[0].status,"planned");
+  await tool("undo_change",{id:history.events[1].id},who);
+  assert.equal((await tool("get_registry",{collection:"prep"},who)).total,0);
+});
+
 test("przekroczenie budżetu przez całe opakowanie blokuje zatwierdzenie planu", async () => {
   const owner = "over_budget_fixture";
   const { week: current } = await tool("get_week", {}, owner);

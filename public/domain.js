@@ -346,6 +346,98 @@ export function recipeTimeMeta(recipe) {
     .filter(key=>recipe[key]!=null).map(key=>[key,recipe[key]]));
 }
 
+const mealRecipeId = meal => meal.customRecipeId || meal.recipe;
+
+function prepAvailable(task, date, portions) {
+  return task.useOn===date && task.prepOn===isoAdd(date,-1) &&
+    (task.deadline ?? task.useOn)>=date && task.portions>=portions &&
+    ["ready","planned"].includes(task.status);
+}
+
+export function previewMealPrep(week, plan, registry, built, today) {
+  const groups = new Map(), conflicts = [];
+  const recipes = new Map([...built,...(registry.recipes ?? [])].map(recipe=>[recipe.id,recipe]));
+  for (const [day, entries] of Object.entries(plan.days)) {
+    const date=isoAdd(week,Number(day));
+    if (date<today) continue;
+    for (const [slot, meal] of Object.entries(entries)) {
+      const key=date+"-"+slot, id=mealRecipeId(meal);
+      if (meal.skipped || registry.cooks?.some(row=>row.id===key) || mealConsumption(registry,date,slot,meal)) continue;
+      const base=built.find(recipe=>recipe.id===meal.recipe);
+      const timing=mealMorningTime(meal,base,registry,date,slot,today,entries);
+      const dependencies=meal.meta?.prepDependencies ?? base?.prepDependencies ?? [];
+      if (!timing.evening_prep_required && !dependencies.length) continue;
+      if (!id || (timing.time_source==="legacy_recipe_estimate" && timing.evening_prep_status!=="ready")) {
+        conflicts.push({key,name:meal.name,reason:"Potwierdź recepturę i zapisz plan z bieżącymi instrukcjami."});
+        continue;
+      }
+      const requirements=dependencies.length ? dependencies : [{recipeId:id,portions:1}];
+      for (const dependency of requirements) {
+        const shared=dependencies.length>0;
+        const recipe=recipes.get(dependency.recipeId);
+        if (!recipe || recipe.addedAlcohol || recipe.ingredients.some(value=>!ingredientAllowed(registry,
+          Array.isArray(value)?{name:value[0],unit:value[2]}:value))) {
+          conflicts.push({key,name:meal.name,reason:"Receptura przygotowania jest niedostępna lub wykluczona."});
+          continue;
+        }
+        const generationKey=shared ? "batch:"+date+":"+recipe.id : "meal:"+key+":"+id;
+        const group=groups.get(generationKey) ?? {generationKey,recipeId:recipe.id,
+          name:shared?recipe.name:meal.name, prepOn:isoAdd(date,-1),useOn:date,deadline:date,
+          minutes:(shared?recipe.minutes:timing.total_minutes) ?? 0,
+          activeMinutes:shared?recipe.activeMinutes ?? null:timing.active_minutes,
+          instructions:shared?recipe.steps.join("\n").slice(0,12000):timing.evening_instructions,
+          location:"fridge",origin:"generated",status:"planned", targets:[], yield:shared?recipe.servings ?? 1:1,
+          ...(!shared?{plannedMeal:key}:{})};
+        group.targets.push({meal:key,recipeId:id,portions:dependency.portions*(meal.meta?.portions ?? 1)});
+        groups.set(generationKey,group);
+      }
+    }
+  }
+  const proposals=[], reusable=[], obsolete=[];
+  const claimed=new Set();
+  for (const group of groups.values()) {
+    const {yield:batchYield,...task}=group;
+    const required=task.targets.reduce((sum,target)=>sum+target.portions,0);
+    const batches=Math.ceil(required/batchYield);
+    task.portions=batches*batchYield;
+    if (!task.plannedMeal) {
+      task.minutes*=batches;
+      if (task.activeMinutes!=null) task.activeMinutes*=batches;
+    }
+    const prior=registry.prep.find(row=>row.generationKey===task.generationKey && row.status!=="used");
+    const compatible=registry.prep.find(row=>!claimed.has(row.id) && row.recipeId===task.recipeId &&
+      prepAvailable(row,task.useOn,required) &&
+      (row.generationKey ? row.generationKey===task.generationKey &&
+        JSON.stringify(row.targets)===JSON.stringify(task.targets) && row.instructions===task.instructions &&
+        row.minutes===task.minutes && row.activeMinutes===task.activeMinutes :
+        task.plannedMeal && row.plannedMeal===task.plannedMeal));
+    if (compatible) {
+      claimed.add(compatible.id);
+      reusable.push({id:compatible.id,name:compatible.name,status:compatible.status,required,available:compatible.portions});
+      continue;
+    }
+    if (required>0 && task.targets.some(target=>target.portions>150)) {
+      conflicts.push({key:task.generationKey,name:task.name,reason:"Przydział przekracza limit rejestru."});
+      continue;
+    }
+    if (task.prepOn<today || task.portions>150 || task.minutes>1000 || task.activeMinutes>1000 || (prior && prior.status==="ready")) {
+      conflicts.push({key:task.generationKey,name:task.name,reason:prior?.status==="ready" ?
+        "Sprawdź istniejącą gotową partię." : task.prepOn<today ?
+        "Termin przygotowania minął. Wybierz inny termin posiłku." : "Partia przekracza limit rejestru."});
+      continue;
+    }
+    proposals.push({key:task.generationKey, id:prior?.id ?? null, required,
+      surplus:task.portions-required, batches, task});
+  }
+  for (const task of registry.prep) {
+    if (task.origin==="generated" && task.useOn>=week && task.useOn<=isoAdd(week,6) &&
+      task.status!=="used" && !groups.has(task.generationKey))
+      obsolete.push({id:task.id,name:task.name,status:task.status,portions:task.portions});
+  }
+  return {proposals,reusable,obsolete,conflicts,
+    storage_confirmation_required:proposals.length>0};
+}
+
 export function mealMorningTime(meal, base, registry, date, slot, today, siblings = {}) {
   const meta = meal.meta ?? {};
   const current = !meal.recipeSteps && meal.customRecipeId &&
@@ -356,16 +448,21 @@ export function mealMorningTime(meal, base, registry, date, slot, today, sibling
   const total = timing.minutes ?? null;
   const evening = timing.eveningInstructions ?? null;
   const planned = evening ? timing.morningMinutes ?? null : total;
-  const previous = isoAdd(date,-1);
   const portions = meta.portions ?? 1;
   const recipeId = meal.customRecipeId || meal.recipe;
   const sharedRecipe = recipeId && Object.entries(siblings).some(([index, other])=>
     String(index)!==String(slot) && !other.skipped && (other.customRecipeId || other.recipe)===recipeId);
-  const task = evening && (registry.prep ?? []).find(task=>task.useOn===date &&
-    task.prepOn===previous && (task.deadline ?? task.useOn)>=date && task.portions>=portions &&
-    (task.status==="ready" || task.status==="planned") &&
-    (task.plannedMeal ? task.plannedMeal===date+"-"+slot :
-      recipeId && !sharedRecipe && task.recipeId===recipeId));
+  const key=date+"-"+slot;
+  const dependencies=meta.prepDependencies ?? base?.prepDependencies ?? [];
+  const requirements=dependencies.length ? dependencies : [{recipeId,portions:1}];
+  const tasks=evening ? requirements.map(requirement=>(registry.prep ?? [])
+    .filter(task=>prepAvailable(task,date,requirement.portions*portions) &&
+      (task.targets ? task.recipeId===requirement.recipeId && (dependencies.length || task.instructions===evening) && task.targets.some(target=>
+        target.meal===key && target.recipeId===recipeId && target.portions>=requirement.portions*portions) :
+        !dependencies.length && (task.plannedMeal ? task.plannedMeal===key && (!task.recipeId || task.recipeId===recipeId) :
+          recipeId && !sharedRecipe && task.recipeId===recipeId)))
+    .sort((a,b)=>Number(b.status==="ready")-Number(a.status==="ready"))[0]) : [];
+  const task=tasks.every(Boolean) && tasks.length ? {status:tasks.every(row=>row.status==="ready")?"ready":"planned"} : null;
   const status = !evening ? "not_required" : task?.status==="ready" ? "ready" :
     today>=date ? "unconfirmed" : task?.status==="planned" ? "planned" : "unlinked";
   const effective = status==="ready" ? planned ?? total : total;
@@ -381,7 +478,7 @@ export function customRecipeMeal(recipe, products, portions) {
     recipe: "", customRecipeId: recipe.id, name: recipe.name,
     ingredients: recipe.ingredients.map(({name, quantity, unit}) => [name, amount(quantity * portions / recipe.servings), unit]),
     recipeSteps: recipe.steps, ...(recipe.stepTips ? {recipeStepTips: recipe.stepTips} : {}),
-    meta: {portions, ...recipeTimeMeta(recipe), portable: recipe.portable,
+    meta: {portions, ...recipeTimeMeta(recipe), ...(recipe.prepDependencies?.length ? {prepDependencies:recipe.prepDependencies} : {}), portable: recipe.portable,
       nutrition: completeRecipeNutrition(recipe, products, portions)}
   };
 }
@@ -681,7 +778,7 @@ export function recipePreference(profile, recipe, source) {
 }
 
 export function availableLeftover(task, day) {
-  return Boolean(task && task.status==="ready" && task.location==="fridge" && task.portions>0 &&
+  return Boolean(task && task.status==="ready" && !task.targets?.length && task.location==="fridge" && task.portions>0 &&
     task.useOn===day && task.prepOn<=day && task.deadline && task.deadline>=day);
 }
 
@@ -822,7 +919,7 @@ export function scannedPurchaseHint(receipts, shop, line, scanDate) {
 }
 
 export function preparedMealTask(registry, meal, date, slot) {
-  const matching=registry.prep.filter(task=>task.useOn===date && nameKey(task.name)===nameKey(meal.name));
+  const matching=registry.prep.filter(task=>task.origin!=="generated" && task.useOn===date && nameKey(task.name)===nameKey(meal.name));
   return matching.find(task=>task.plannedMeal===date+"-"+slot) ??
     matching.find(task=>!task.plannedMeal && task.status!=="used");
 }

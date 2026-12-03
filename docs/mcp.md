@@ -222,3 +222,28 @@ efektywny czas jest konserwatywnym oszacowaniem opartym na czasie całkowitym.
 Starsze posiłki z UUID i zgodnymi nazwą, gramaturami, porcjami oraz czasem
 całkowitym mogą odczytać bieżące parametry z oznaczeniem `legacy_recipe_estimate`.
 Odczyt tego oszacowania nie uzupełnia historycznych danych.
+
+### NC-003 · Propozycje Meal prep
+
+`simulate_plan` i `validate_plan` przyjmują `meal_prep_only: true` jako
+alternatywę dla zmiany posiłku. Wynik `meal_prep` obejmuje propozycje, partie
+do wykorzystania, zadania spoza bieżącego planu, konflikty i poranny bilans.
+Generator i symulacje kopiowania lub przenoszenia używają tego samego podglądu.
+`get_overview` w widoku dashboard zwraca podgląd bez tworzenia symulacji.
+
+`commit_plan` przyjmuje opcjonalne `meal_prep: [{key, location}]` i wymaga
+`confirm_storage: true` przy zapisie wybranych propozycji. Brak wyboru
+zachowuje poprzednie zachowanie zatwierdzania jadłospisu. W trybie
+`meal_prep_only` zapis dotyczy rejestru, a rewizja jadłospisu nie rośnie.
+Zapis korzysta z istniejącej transakcji, rewizji, klucza idempotencji i historii.
+Liczba narzędzi MCP pozostaje równa 46.
+
+Własna receptura może zawierać `prepDependencies: [{recipeId, portions}]`,
+gdzie porcje dotyczą jednej porcji posiłku. Posiłek zapisuje powiązania w
+metadanych. Rejestr przygotowań może zawierać `origin`, `generationKey`,
+`targets`, `instructions` i `activeMinutes`. Każdy przydział w `targets`
+wskazuje datę i slot posiłku, identyfikator jego receptury i liczbę porcji.
+Starsze rekordy pozostają zgodne. Zadanie nie dodaje surowców do zakupów ani
+nie rozlicza zapasów. Nadwyżka partii wymaga osobnego sprawdzenia składników.
+Wydajność półproduktu pochodzi z bieżącej receptury, a powiązania są
+jednopoziomowe. Termin po potwierdzeniu ogranicza się do daty posiłku.

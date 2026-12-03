@@ -339,17 +339,32 @@ function recipes() {
 }
 
 function prep(ctx) {
-  const ordered = [...ctx.registry.prep].sort((a, b) => a.prepOn.localeCompare(b.prepOn));
-  const listFor = (records, message) => list(records.map(item => row(item.name,
-    [dayLabel(item.prepOn) + " → " + dayLabel(item.useOn), item.portions + " porcji", item.minutes + " min", locations[item.location],
-      item.deadline ? "termin " + dayLabel(item.deadline) : ""].filter(Boolean).join(" · "),
-    pill(statuses[item.status]) + (item.status !== "used" && (item.deadline && (item.useOn > item.deadline || item.deadline < ctx.today)) ? pill("Sprawdź termin", "bad") : "") +
-    (item.status !== "used" && !item.deadline ? pill("Brak terminu", "warn") : "") +
-    (item.status !== "used" ? action(item.status === "planned" ? "Gotowe" : "Zużyte", "prep-status", { id: item.id }) : "") +
-    edit("prep", item.id))), message);
-  return head("Meal prep", action("Dodaj zadanie", "edit", { collection: "prep" }, "")) + `<div class="grid two">` +
-    card("Do przygotowania i zużycia", listFor(ordered.filter(item => item.status !== "used"), "Brak aktywnych zadań.")) +
-    card("Zakończone", listFor(ordered.filter(item => item.status === "used"), "Brak zakończonych zadań.")) + "</div>";
+  const ordered=[...ctx.registry.prep].sort((a,b)=>a.prepOn.localeCompare(b.prepOn));
+  const tomorrow=isoAdd(ctx.today,1);
+  const listFor=records=>list(records.map(item=>{
+    const recipe=ctx.registry.recipes.find(row=>row.id===item.recipeId) || ctx.built.find(row=>row.id===item.recipeId);
+    return `<li class="list-row illustrated-recipe">${recipe ? recipeArt(recipe,ctx.built.includes(recipe)?"built":"custom") : ""}<div>
+      <strong>${h(item.name)}</strong><small>${h([dayLabel(item.prepOn)+" → "+dayLabel(item.useOn),
+        item.portions+" porcji",item.minutes+" min",item.activeMinutes!=null ? item.activeMinutes+" min aktywnie" : "",
+        locations[item.location],item.deadline ? "termin "+dayLabel(item.deadline) : "brak terminu",
+        item.origin==="generated" ? "Automatyczne" : "Ręczne"].filter(Boolean).join(" · "))}</small>
+      ${item.targets ? '<small>'+h(item.targets.map(target=>target.meal.slice(0,10)+" · "+slots[Number(target.meal.at(-1))]+" · "+target.portions+" porcji").join(", "))+'</small>' : ""}
+      ${item.instructions ? '<details><summary>Instrukcje</summary><p>'+h(item.instructions)+'</p></details>' : ""}</div>
+      <div class="actions">${pill(statuses[item.status])}
+      ${item.status!=="used" ? action(item.status==="planned"?"Gotowe":"Zużyte","prep-status",{id:item.id}) : ""}
+      ${edit("prep",item.id)}</div></li>`;
+  }),"Brak zadań.");
+  const planned=ordered.filter(item=>item.status==="planned");
+  return head("Meal prep",action("Podgląd z jadłospisu","preview-meal-prep")+action("Dodaj zadanie","edit",{collection:"prep"},""))+
+    period(ctx)+'<div class="grid two">'+[
+      ["Do przygotowania dzisiaj",planned.filter(row=>row.prepOn===ctx.today)],
+      ["Do przygotowania jutro",planned.filter(row=>row.prepOn===tomorrow)],
+      ["Kolejne dni",planned.filter(row=>row.prepOn>tomorrow)],
+      ["Gotowe porcje",ordered.filter(row=>row.status==="ready" && (!row.deadline || row.deadline>=ctx.today))],
+      ["Wykorzystane",ordered.filter(row=>row.status==="used")],
+      ["Wymagają decyzji",ordered.filter(row=>row.status==="planned" && row.prepOn<ctx.today ||
+        row.status==="ready" && row.deadline && row.deadline<ctx.today)]
+    ].map(([label,rows])=>card(label,listFor(rows))).join("")+"</div>";
 }
 
 function receipts(ctx) {

@@ -1,5 +1,6 @@
 const planningInput = schema({
   ...motion,
+  meal_prep_only:bool,
   changes: tools.find(tool => tool.name === "update_meals").inputSchema.properties.changes,
   leftover: schema({id:idValue,date:dateValue,slot:integer(0,4)}),
   custom_recipe: schema({id:idValue,date:dateValue,slot:integer(0,4)})
@@ -59,8 +60,10 @@ const planningTools = [
   ["simulate_plan", "Przelicz proponowane zmiany bez zapisu jadłospisu", planningInput],
   ["generate_menu", "Zaproponuj jadłospis na 2–7 dni w obrębie tygodnia, zachowując istniejące posiłki", schema({...motion,start:dateValue,days:integer(2,7),priority:choice(Object.keys(menuPriorities)),weights:menuWeightsShape},[...Object.keys(motion),"start","days"])],
   ["commit_plan", "Zapisz zaakceptowaną symulację z kontrolą rewizji", schema({
-    simulation_id:idValue, idempotency_key:idValue
-  })]
+    simulation_id:idValue, idempotency_key:idValue,
+    meal_prep:array(schema({key:string(180,1),location:choice(Object.keys(locations))},["key"]),35),
+    confirm_storage:bool
+  },["simulation_id","idempotency_key"])]
 ].map(([name,description,inputSchema])=>({
   name, title:description, description,inputSchema,
   annotations:{readOnlyHint:!["apply_recipe_links","commit_plan","simulate_plan","generate_menu","log_food_waste","restore_recipe_version","record_meal_consumption","set_meal_lock","simulate_copy_day","simulate_move_meal","simulate_copy_week","transfer_stock","open_package"].includes(name),openWorldHint:false}
@@ -175,7 +178,7 @@ async function planningData(db,user,name,args) {
     const product=data.products.find(item=>normalizeBarcode(item.barcode)===code) || null;
     return {barcode:args.barcode,source:"catalog",revision,product};
   }
-  if(name==="get_capabilities") return {app_version:"2.39.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
+  if(name==="get_capabilities") return {app_version:"2.40.0",weekly_menu:true,barcode_catalog:true,api_version:"3.0",schema_version:5,validation:true,simulation:true,atomic_commit:true,pwa:true,offline_shopping:true,external_catalog:false};
   if(name==="health_check") {
     await db.prepare("SELECT count(*) AS available FROM sqlite_master WHERE name='nutrichef_plan_runs'").bind().first()
       .then(row=>check(row.available===1,"Tabela symulacji jest niedostępna."));
@@ -230,7 +233,7 @@ async function planningData(db,user,name,args) {
         : source || !args.changes?[]:(applyMeals(proposed,week,args.changes),[]);
   let leftover;
   if (["simulate_plan","validate_plan"].includes(name))
-    check([args.changes,args.leftover,args.custom_recipe].filter(Boolean).length===1,"Wybierz jedną zmianę planu.");
+    check([args.changes,args.leftover,args.custom_recipe,args.meal_prep_only].filter(Boolean).length===1,"Wybierz jedną zmianę planu.");
   const linked=args.leftover || args.custom_recipe;
   if (linked) {
     const {id,date,slot}=linked;
@@ -252,7 +255,16 @@ async function planningData(db,user,name,args) {
     }
   }
   const state=cleanWeek(proposed);
+  const mealPrep=previewMealPrep(week,state,registry.data,recipes,today);
+  const tentativePrep=registry.data.prep.filter(task=>!mealPrep.proposals.some(row=>row.id===task.id));
   const analysis=analyzeAcrossWeeks(week,state,registry.data,recipes,today,calendar);
+  mealPrep.ingredients_to_check=analysis.ingredientBalance.filter(row=>row.toBuyForMeals>0)
+    .map(({name,unit,toBuyForMeals})=>({name,unit,quantity:toBuyForMeals}));
+  const previewAnalysis=mealPrep.proposals.length ? analyzeAcrossWeeks(week,state,
+    {...registry.data,prep:[...tentativePrep,...mealPrep.proposals.map(row=>row.task)]},recipes,today,calendar) : analysis;
+  mealPrep.morning=previewAnalysis.daily.map(row=>({day:row.day,
+    effective_morning_minutes:row.effective_morning_minutes,planned_morning_minutes:row.planned_morning_minutes,
+    morning_conditional:row.morning_conditional}));
   const previous=analyzeAcrossWeeks(week,old.state,registry.data,recipes,today,calendar);
   const changes=comparePlanAnalysis(previous,analysis,registry.data);
   const conflicts=lockedMealChanges(week,old.state,state,registry.data);
@@ -261,19 +273,19 @@ async function planningData(db,user,name,args) {
     if(!(error instanceof RequestError)) throw error;
     conflicts.push(error.message);
   }
-  if(analysis.budget.actual+analysis.budget.estimatedPurchases>state.budget) conflicts.push("Znane wydatki przekraczają limit budżetu.");
+  if(!args.meal_prep_only && analysis.budget.actual+analysis.budget.estimatedPurchases>state.budget) conflicts.push("Znane wydatki przekraczają limit budżetu.");
   const warnings=[...analysis.warnings];
   if(analysis.budget.unknownCosts || analysis.budget.missingManualPrices) warnings.push({code:"unknown_prices",text:"Część zakupów nie ma znanej ceny."});
   if(unfilled.length) warnings.push({code:"unfilled",text:"Brak pasujących przepisów dla "+unfilled.length+" pozycji."});
   const coverage=name==="generate_menu"?menuCoverage(week,args.start,args.days,old.state,registry.data.profile.mealsPerDay,recommendations,unfilled):null;
-  const result={...(name==="generate_menu"?{priority,recommendations,coverage,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,...(leftover ? {leftover} : {}),valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
+  const result={...(name==="generate_menu"?{priority,recommendations,coverage,...(weights?{weights,weights_source:args.weights?"request":"profile"}:{})}:{}),...(source?{source_week:source.week,copied}:{}),changes,unfilled,meal_prep:mealPrep,...(leftover ? {leftover} : {}),valid:!conflicts.length,conflicts,warnings,week,week_revision:old.revision,registry_revision:registry.revision,plan:state,
     balance:analysis.ingredientBalance,shopping:analysis.shopping,budget:analysis.budget,daily:analysis.daily,inventory:analysis.inventory};
   if(["simulate_plan","generate_menu","simulate_copy_day","simulate_move_meal","simulate_copy_week"].includes(name) && result.valid) {
     result.simulation_id=crypto.randomUUID();
     await db.batch([
       db.prepare("DELETE FROM nutrichef_plan_runs WHERE user_id=? AND expires_at <= unixepoch()").bind(user),
       db.prepare("INSERT INTO nutrichef_plan_runs (user_id,id,week,week_revision,registry_revision,state,expires_at) VALUES (?,?,?,?,?,?,unixepoch()+3600)")
-        .bind(user,result.simulation_id,week,old.revision,registry.revision,JSON.stringify({plan:state,today,source,leftover,calendarRevision:calendar.reduce((sum,row)=>sum+row.revision,0)}))
+        .bind(user,result.simulation_id,week,old.revision,registry.revision,JSON.stringify({plan:state,today,source,leftover,mealPrep,prepOnly:args.meal_prep_only===true,calendarRevision:calendar.reduce((sum,row)=>sum+row.revision,0)}))
     ]);
   }
   return result;
@@ -285,7 +297,7 @@ async function commitSimulation(db,user,args) {
   if(!run) throw Object.assign(new RequestError("Wykonaj nową symulację."),{code:"NOT_FOUND"});
   const replay=row=>{
     if(row.commit_key!==args.idempotency_key) throw new RequestError("Symulacja została już zapisana.",409);
-    return {week:row.week,revision:row.week_revision+1,simulation_id:row.id};
+    return {week:row.week,revision:row.week_revision+Number(!JSON.parse(row.state).prepOnly),simulation_id:row.id};
   };
   if(run.commit_key) return replay(run);
   const [old,registry]=await Promise.all([readWeek(db,user,run.week),readRegistry(db,user)]);
@@ -296,15 +308,30 @@ async function commitSimulation(db,user,args) {
     const today=todayInPoland().toISOString().slice(0,10);
     if(proposal.today!==today) throw new RequestError("Wykonaj ponowną symulację dla bieżącej daty.",409);
     let reg = null;
+    const selections=args.meal_prep ?? [];
+    const data=structuredClone(registry.data);
+    if (selections.length) {
+      check(args.confirm_storage===true,"Potwierdź dostępność składników i bezpieczne przechowywanie.");
+      check(new Set(selections.map(row=>row.key)).size===selections.length,"Powtórzony wybór przygotowania.");
+      for (const selection of selections) {
+        const row=proposal.mealPrep?.proposals.find(item=>item.key===selection.key);
+        check(row,"Przygotowanie nie należy do tej symulacji.");
+        const task={...row.task,...(selection.location ? {location:selection.location} : {})};
+        editRegistry(data,"prep","upsert",row.id ?? undefined,task);
+      }
+      reg={old:registry,data};
+    }
     if (proposal.leftover) {
-      const data=structuredClone(registry.data);
       const task=data.prep.find(item=>item.id===proposal.leftover.id);
       check(availableLeftover(task,proposal.leftover.date),"Porcja meal prep jest niedostępna.");
       if (task.portions===1) task.status="used";
       else task.portions--;
       reg={old:registry,data};
     }
-    await commitChanges(db,user,run.week,"Zapis symulacji planu",{old,state:proposal.plan},reg,null,[
+    check(!proposal.prepOnly || selections.length,"Wybierz przygotowania do zapisania.");
+    await commitChanges(db,user,run.week,"Zapis symulacji planu",proposal.prepOnly ? null : {old,state:proposal.plan},reg,null,[
+      db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_weeks WHERE user_id=? AND week=?),0)=? THEN 1 ELSE json('stale revision') END")
+        .bind(user,run.week,run.week_revision),
       guardReservationCalendar(db,user,today,[{revision:proposal.calendarRevision}]),
       ...(proposal.source?[db.prepare("SELECT CASE WHEN COALESCE((SELECT revision FROM nutrichef_weeks WHERE user_id=? AND week=?),0)=? THEN 1 ELSE json('stale revision') END")
         .bind(user,proposal.source.week,proposal.source.revision)]:[]),
@@ -319,7 +346,7 @@ async function commitSimulation(db,user,args) {
     }
     throw error;
   }
-  return {week:run.week,revision:old.revision+1,simulation_id:run.id};
+  return {week:run.week,revision:old.revision+Number(!JSON.parse(run.state).prepOnly),simulation_id:run.id};
 }
 
 function fillMenu(week,plan,registry,today,calendar,start,days,priority,recommendations,weights) {

@@ -23,6 +23,8 @@ const receiptLineShape = schema({
 
 const menuWeightsShape=schema(Object.fromEntries(Object.keys(defaultMenuWeights).map(key=>[key,integer(0,100)])),["cost","time","stock"]);
 
+const prepDependenciesShape = array(schema({recipeId:idValue,portions:integer(1,20)}),10);
+const prepTargetsShape = array(schema({meal:string(12,12),recipeId:idValue,portions:integer(1,150)}),35,1);
 const formSchemas = {
   products: schema({
     name: string(80, 1), nutrition:optional(nutritionShape), barcode:optional(string(14,8)), aliases: array(string(80, 1), 12), unit: unitValue,
@@ -40,13 +42,15 @@ const formSchemas = {
     ingredients: array(ingredientShape, 20, 1), steps: array(string(600, 1), 20, 1),
     photo: optional({type:"string",maxLength:60000,pattern:"^data:image/webp;base64,UklGR[A-Za-z0-9+/]+={0,2}$"}),
     activeMinutes: optional(integer(0,1000)), morningMinutes: optional(integer(0,1000)),
-    eveningInstructions: optional(string(600,1)), stepTips: optional(array(string(300),20)),
+    eveningInstructions: optional(string(600,1)), prepDependencies:optional(prepDependenciesShape), stepTips: optional(array(string(300),20)),
     nutrition: optional(nutritionShape), rating: optional(integer(1, 5)), notes: string(800)
   }, ["name", "servings", "minutes", "portable", "addedAlcohol", "ingredients", "steps"]),
   prep: schema({
     name: string(100, 1), prepOn: dateValue, useOn: dateValue, deadline: optional(dateValue),
     portions: integer(1, 150), minutes: integer(0, 1000), location: choice(Object.keys(locations)),
-    recipeId: optional(idValue), plannedMeal:string(12,12), status: choice(["planned", "ready", "used"]), notes: string(600)
+    recipeId: optional(idValue), plannedMeal:string(12,12), origin:choice(["manual","generated"]),
+    generationKey:string(180,1), targets:prepTargetsShape, instructions:string(12000,1),
+    activeMinutes:optional(integer(0,1000)), status: choice(["planned", "ready", "used"]), notes: string(600)
   }, ["name", "prepOn", "useOn", "portions", "minutes", "location", "status"]),
   receipts: schema({
     date: dateValue, shop: string(100, 1), number: string(80), settled:bool, declaredTotal:optional(moneyValue), alreadyCounted: bool,
@@ -239,7 +243,7 @@ function cleanRegistryRecord(data, collection, input, id) {
   }
   if (collection === "recipes") {
     const old = data.recipes.find(recipe=>recipe.id===id);
-    for (const field of ["photo","activeMinutes","morningMinutes","eveningInstructions","stepTips"]) {
+    for (const field of ["photo","activeMinutes","morningMinutes","eveningInstructions","stepTips","prepDependencies"]) {
       if (old && Object.hasOwn(old,field) && !Object.hasOwn(input,field)) value[field]=old[field];
     }
     if (value.photo) {
@@ -251,15 +255,31 @@ function cleanRegistryRecord(data, collection, input, id) {
     check(value.morningMinutes == null || (value.eveningInstructions && value.morningMinutes <= value.minutes),
       "Krótszy etap poranny wymaga instrukcji przygotowania wieczorem.");
     check(!value.stepTips || value.stepTips.length<=value.steps.length,"Dopasuj wskazówki do kroków przepisu.");
+    if (value.prepDependencies) {
+      check(new Set(value.prepDependencies.map(row=>row.recipeId)).size===value.prepDependencies.length &&
+        value.prepDependencies.every(row=>row.recipeId!==id),
+        "Wybierz odrębne, istniejące receptury półproduktów.");
+    }
     check(!value.addedAlcohol && value.ingredients.every(ingredient => ingredientAllowed(data, ingredient)), "Przepis zawiera produkt z dodanym alkoholem.");
   }
   if (collection === "prep") {
     const old=data.prep.find(task=>task.id===id);
+    if (old?.origin==="generated") {
+      for (const field of ["origin","generationKey","targets","instructions","activeMinutes"]) {
+        if (!Object.hasOwn(value,field)) value[field]=old[field];
+      }
+    }
+    if (value.targets) {
+      check(new Set(value.targets.map(row=>row.meal)).size===value.targets.length &&
+        value.targets.every(row=>new RegExp("^"+value.useOn+"-[0-4]$").test(row.meal)) &&
+        value.targets.reduce((sum,row)=>sum+row.portions,0)<=value.portions,
+        "Sprawdź przydział porcji i datę wykorzystania.");
+    }
     if (!value.plannedMeal && old?.plannedMeal && old.useOn===value.useOn && old.name===value.name) value.plannedMeal=old.plannedMeal;
     if (value.plannedMeal) check(new RegExp("^"+value.useOn+"-[0-4]$").test(value.plannedMeal),"Nieprawidłowe powiązanie z posiłkiem.");
     check(value.useOn >= value.prepOn && (!value.deadline || value.deadline >= value.prepOn),
       "Sprawdź kolejność dat przygotowania, wykorzystania i terminu.");
-    check(!value.recipeId || data.recipes.some(recipe => recipe.id === value.recipeId), "Przepis nie istnieje.");
+    check(!value.recipeId || recipesById.has(value.recipeId) || data.recipes.some(recipe => recipe.id === value.recipeId), "Przepis nie istnieje.");
   }
   if (collection === "receipts") {
     check(value.declaredTotal==null || cents(value.declaredTotal)===receiptLineCents(value.lines),"Suma pozycji różni się od kwoty na paragonie. Sprawdź rabaty i ceny.");
@@ -310,6 +330,9 @@ function editRegistry(data, collection, operation, id, input, allowDuplicate=fal
   if (id) check(index >= 0, "Edytowany rekord nie istnieje.");
   check(index >= 0 || entries.length < 5000, "Osiągnięto limit rejestru.");
   const value = cleanRegistryRecord(data, collection, input, id || crypto.randomUUID());
+  if (collection==="recipes" && value.prepDependencies)
+    check(value.prepDependencies.every(row=>data.recipes.some(recipe=>recipe.id===row.recipeId)),
+      "Receptura półproduktu nie istnieje.");
   if (collection === "receipts") {
     const shop = nameKey(value.shop);
     const number = nameKey(value.number || "");
@@ -404,7 +427,8 @@ async function callRegistryTool(db, user, name, args) {
     const view = args.view ?? "dashboard";
     check(Object.hasOwn(views, view), "Nieznany zakres analizy.");
     return { week, week_revision: plan.revision, registry_revision: registry.revision,
-      ...Object.fromEntries(views[view].map(key => [key, result[key]])) };
+      ...Object.fromEntries(views[view].map(key => [key, result[key]])),
+      ...(view==="dashboard" ? {meal_prep:previewMealPrep(week,plan.state,registry.data,recipes,today)} : {}) };
   }
   if (name === "schedule_recipe") {
     const week = args.week;
@@ -427,7 +451,7 @@ async function callRegistryTool(db, user, name, args) {
 function cleanMealMeta(meta) {
   const shape = schema({
     minutes: optional(integer(0, 1000)), activeMinutes:optional(integer(0,1000)),
-    morningMinutes:optional(integer(0,1000)), eveningInstructions:optional(string(600,1)), portable: optional(bool), portions: integer(1, 20),
+    morningMinutes:optional(integer(0,1000)), eveningInstructions:optional(string(600,1)), prepDependencies:prepDependenciesShape, portable: optional(bool), portions: integer(1, 20),
     nutrition: optional(schema(Object.fromEntries(Object.keys(nutritionShape.properties).map(key => [key, number(0, 200000)]))))
   }, ["portions"]);
   validateShape(meta, shape, "meal.meta");

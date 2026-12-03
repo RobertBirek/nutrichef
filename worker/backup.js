@@ -114,6 +114,10 @@ async function restoreBackup(db,user,body) {
       additions[key]=(additions[key]||0)+1;
     }
   }
+  const recipeIds=new Set(snapshot.recipes.map(recipe=>recipe.id));
+  for (const recipe of snapshot.recipes)
+    check((recipe.prepDependencies ?? []).every(row=>recipeIds.has(row.recipeId)),
+      "Kopia zawiera nieznaną recepturę półproduktu.");
   const weeks=new Map(weekRows.results.map(row=>[row.week,JSON.parse(row.state)]));
   for(const row of backup.weeks) {
     check(record(row),"Nieprawidłowy tydzień kopii.");
