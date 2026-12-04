@@ -4,6 +4,7 @@ import { recipes as built } from "./recipes.js";
 import { gramsPerPiece, weighMealIngredients, mealIngredientLabel, lastProductPurchase, scannedPurchaseHint, purchaseProduct, purchaseOptions, packageLabel, plannedPurchase, scannedCatalogPackage, normalizePurchase, readPurchase, purchaseLabel, availableLeftover, prepPortionBalance, cookFromStock, recipePreference, analyze, isoAdd, locations, amount, unitNames, normalizeBarcode, menuPriorities, defaultMenuWeights, menuWeightLabels, estimateRecipeNutrition, completeRecipeNutrition, receiptLineCents, nameKey, dashboardWidgets, dashboardLayout, recipeForMeal, customRecipeMeal, recipeTimeMeta, mealMorningTime, mealIngredientsAfterPrep, remainingTimerSeconds, plannerNotices, noticeKinds, searchTerms, matchesSearch, wasteReasons, mealConsumption, mealLocked, analyzeAcrossWeeks, availableForMeal, matchProduct, stockDeadline } from "./domain.js";
 import { nav, slots, statuses, h, qty, pln, dayLabel, action, recipeArt, recipeBookRow, renderPage, validationPanel } from "./views.js";
 
+import { mountMedications } from "./medications.js";
 import { mountHydration } from "./hydration.js";
 
 const $ = id => document.getElementById(id);
@@ -78,8 +79,11 @@ async function request(path, method = "GET", data = null) {
 }
 
 const hydration=mountHydration({request,showDialog,modal,dialogError,setStatus,registry:()=>registry?.data});
+const medications=mountMedications(request);
 function hydrateView() {
   const page=currentPage();
+  if (page==="leki") void medications.render();
+  if (page==="pulpit") void medications.dashboard().catch(()=>{});
   if (page==="nawodnienie") void hydration.loadDashboard().then(()=>hydration.refreshHistory())
     .catch(error=>{ const node=$("hydration-screen"); if(node) node.textContent=error.message; });
   if (page==="pulpit") {

@@ -32,8 +32,10 @@ export async function restoreInMemory(bundle) {
       const names=(await readdir(dir)).filter(name=>/^000[0-4]_.*\.sql$/.test(name)).sort();
       recoveryAssert(names.length===5,"Brak zaufanego schematu 5.");
       for(const name of names) db.exec(await readFile(resolve(dir,name),"utf8"));
-      if(manifest.schemaVariant==="hydration-0005")
+      if(["hydration-0005","medications-0006"].includes(manifest.schemaVariant))
         db.exec(await readFile(resolve(project,"drizzle/0005_nutrichef_hydration.sql"),"utf8"));
+      if(manifest.schemaVariant==="medications-0006")
+        db.exec(await readFile(resolve(project,"drizzle/0006_nutrichef_medications.sql"),"utf8"));
       const schema=db.prepare("SELECT name,tbl_name,type,sql FROM sqlite_master WHERE tbl_name IN ("+
         Object.keys(definitions).map(()=>"?").join(",")+") AND sql IS NOT NULL AND type IN ('table','index') ORDER BY type,name")
         .all(...Object.keys(definitions));

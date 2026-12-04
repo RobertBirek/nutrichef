@@ -156,7 +156,7 @@ test("INFRA: wykrycie obcięcia odpowiedzi, przekroczenia limitu i brak migracji
     db.prepare("UPDATE nutrichef_registry SET state=? WHERE user_id=?").run(JSON.stringify({data:"x".repeat(1050000)}),owner);
     assert.equal((await download(env)).ok,false);
     const changes=execFileSync("git",["diff","--name-only","a8461a4b87af04b523907db75b9e5fc66ea3a689","--","drizzle"],{encoding:"utf8"});
-    assert.deepEqual(changes.trim().split("\n"),["drizzle/0005_nutrichef_hydration.sql","drizzle/meta/_journal.json"]);
+    assert.deepEqual(changes.trim().split("\n"),["drizzle/0005_nutrichef_hydration.sql","drizzle/0006_nutrichef_medications.sql","drizzle/meta/_journal.json"]);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'nutrichef_hydration%'").get().n,0);
     assert.equal(await recoveryDigest(recoveryBytes([])),"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
   } finally { db.close(); }
@@ -192,7 +192,7 @@ test("R4: pełna kopia i odtworzenie 0005 zachowują dane, historię, rewizje i 
       assert.deepEqual(limited.tables[name],[]);
     const rpc=async(method,params)=> (await (await makeRequest(env,"/mcp",{jsonrpc:"2.0",id:1,method,params})).json()).result;
     const listed=await rpc("tools/list");
-    assert.equal(listed.tools.length,56);
+    assert.equal(listed.tools.length,70);
     assert.ok(listed.tools.some(tool=>tool.name==="get_hydration_report"));
     const schema=await rpc("tools/call",{name:"get_schema_info",arguments:{}});
     assert.equal(schema.structuredContent.data.physical_schema_variant,"hydration-0005");
@@ -254,13 +254,13 @@ test("FINAL-T01–T05, T11: migracja, zapis Hydration Tracker i odtworzenie komp
       entries:[{beverage_id:"still",volume_ml:250,at:new Date().toISOString(),status:"drunk"}]});
     assert.equal(intake.revision,2);
     const archive=await (await download(env)).json();
-    assert.equal(archive.manifest.appVersion,"2.42.1");
+    assert.equal(archive.manifest.appVersion,"2.43.1");
     assert.equal(Object.keys(archive.tables).length,8);
     const restored=await restoreInMemory(archive);
     try {
       const isolated=testBinding(restored);
       const {tools}=await rpc(isolated,"tools/list");
-      assert.equal(new Set(tools.map(tool=>tool.name)).size,56);
+      assert.equal(new Set(tools.map(tool=>tool.name)).size,70);
       for(const [name,args] of [["get_hydration_settings",{}],["get_hydration_report",{start:today,end:today}]])
         assert.deepEqual(await call(isolated,name,args),await call(env,name,args));
       for(const table of ["nutrichef_hydration","nutrichef_hydration_events","nutrichef_hydration_revision"]) {

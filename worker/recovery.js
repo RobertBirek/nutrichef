@@ -57,7 +57,7 @@ async function exportRecovery(db,user,includeHealth) {
         return {...row,state:JSON.stringify(state)};
       });
       if(name==="nutrichef_history") rows=rows.filter(row=>!JSON.parse(row.changes).some(([path])=>path[0]==="logs"));
-      if(name==="nutrichef_plan_runs" || name.startsWith("nutrichef_hydration")) rows=[];
+      if(name==="nutrichef_plan_runs" || name.startsWith("nutrichef_hydration") || name.startsWith("nutrichef_medications")) rows=[];
     }
     tables[name]=rows;
     const bytes=recoveryBytes(rows);
@@ -66,14 +66,14 @@ async function exportRecovery(db,user,includeHealth) {
   }
   check(dataBytes<=recoveryLimit,"Kopia przekracza limit pliku.");
   const fields={
-    format:"nutrichef-logical-backup",formatVersion:1,schemaVersion:5,schemaVariant:variant,appVersion:"2.42.1",
+    format:"nutrichef-logical-backup",formatVersion:1,schemaVersion:5,schemaVariant:variant,appVersion:"2.43.1",
     id:crypto.randomUUID(),sourceSha:recoverySourceSha,startedAt,finishedAt:new Date().toISOString(),
     scope:"single-account",includesHealth:includeHealth,ownerSha256:await recoveryDigest(recoveryBytes(user)),
     consistency:"single-d1-batch",status:includeHealth?"logically-complete":"incomplete",
     restoreTest:"unverified",schemaSha256:hash,tables:summaries,dataBytes,
     files:await recoveryFiles(tables),
     exclusions:["other-accounts","platform-management","secrets","browser-local-cache","source-assets-by-sha",
-      ...(!includeHealth?["monitoring-and-its-history","transient-planning-runs",...(variant==="hydration-0005"?["hydration-and-its-history"]:[])]:[])]
+      ...(!includeHealth?["monitoring-and-its-history","transient-planning-runs",...(variant!=="base"?["hydration-and-its-history"]:[]),...(variant==="medications-0006"?["medications-and-their-history"]:[])]:[])]
   };
   return {owner:user,schema,tables,manifest:{...fields,manifestSha256:await recoveryDigest(recoveryBytes(fields))}};
 }

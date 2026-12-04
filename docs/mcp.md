@@ -408,3 +408,10 @@ Systemowe powiadomienia zależą od zgody przeglądarki i od otwartej aplikacji.
 Numer schematu API pozostaje 5. MCP udostępnia 56 narzędzi po wdrożeniu.
 Pełna kopia logiczna konta po migracji obejmuje osiem tabel.
 Skrypt `scripts/recovery-restore.mjs` przyjmuje również zaszyfrowane kopie 2.41.3 i 2.41.4.
+
+### NC-004B-R1 — rejestr osobisty
+
+Wariant fizyczny `medications-0006` zawiera 11 tabel. Stare warianty pozostają odtwarzalne.
+Nowe narzędzia: `list_medications`, `write_medication`, `get_medication_schedule`, `write_medication_schedule`, `record_medication_intake`, `update_medication_intake`, `get_medication_history`, `get_medication_stock`, `write_medication_stock`, `get_medication_report`, `check_medication_interactions`, `get_medication_settings`, `update_medication_settings` i `undo_medication_change`.
+
+Przed użyciem MCP właściciel włącza ten dostęp w aplikacji. Każda mutacja wymaga rewizji i klucza operacji. Potwierdzenie wymaga jawnego wystąpienia, czasu, ilości i jednostki. Reguły użytkownika mają wskazać źródło i datę weryfikacji. Wynik ogólny pozostaje niezweryfikowany. Powiadomienia lekowe są wyświetlane tylko podczas korzystania z aplikacji.

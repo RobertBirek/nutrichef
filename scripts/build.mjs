@@ -8,6 +8,7 @@ const types = {
   "offline.js":"text/javascript; charset=utf-8",
   "index.html": "text/html; charset=utf-8",
   "style.css": "text/css; charset=utf-8",
+  "medications.js":"text/javascript; charset=utf-8",
   "hydration.js": "text/javascript; charset=utf-8",
   "app.js": "text/javascript; charset=utf-8",
   "domain.js": "text/javascript; charset=utf-8",
@@ -40,4 +41,4 @@ await mkdir("dist/.openai", { recursive: true });
 await copyFile(".openai/hosting.json", "dist/.openai/hosting.json");
 const recoverySourceSha = execFileSync("git", ["rev-parse","HEAD"], {encoding:"utf8"}).trim();
 const recovery = assets["/recovery.mjs"].body.replace(/^export /gm, "");
-await writeFile("dist/server/index.js", ["const recoverySourceSha = "+JSON.stringify(recoverySourceSha)+";", recovery,"const assets = " + JSON.stringify(assets) + ";", recipes, domain, server, registry, await readFile("worker/workflows.js","utf8"), await readFile("worker/planning.js","utf8"), await readFile("worker/backup.js","utf8"), await readFile("worker/recovery.js","utf8"), await readFile("worker/hydration.js","utf8")].join("\n"));
+await writeFile("dist/server/index.js", ["const recoverySourceSha = "+JSON.stringify(recoverySourceSha)+";", recovery,"const assets = " + JSON.stringify(assets) + ";", recipes, domain, server, registry, await readFile("worker/workflows.js","utf8"), await readFile("worker/planning.js","utf8"), await readFile("worker/backup.js","utf8"), await readFile("worker/recovery.js","utf8"), await readFile("worker/hydration.js","utf8"), await readFile("worker/medications.js","utf8")].join("\n"));

@@ -43,6 +43,13 @@
       "when": 1796100000003,
       "tag": "0005_nutrichef_hydration",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796100000004,
+      "tag": "0006_nutrichef_medications",
+      "breakpoints": true
     }
   ]
 }

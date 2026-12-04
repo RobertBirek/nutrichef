@@ -5,7 +5,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "dev": "node scripts/build.mjs && node tests/preview.mjs",
-    "test": "node scripts/build.mjs && node --test tests/integration.mjs tests/recovery.mjs"
+    "test": "node scripts/build.mjs && node --test tests/integration.mjs tests/recovery.mjs tests/medications.mjs"
   },
-  "version": "2.42.1"
+  "version": "2.43.1"
 }
