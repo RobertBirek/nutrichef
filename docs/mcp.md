@@ -415,3 +415,9 @@ Wariant fizyczny `medications-0006` zawiera 11 tabel. Stare warianty pozostają 
 Nowe narzędzia: `list_medications`, `write_medication`, `get_medication_schedule`, `write_medication_schedule`, `record_medication_intake`, `update_medication_intake`, `get_medication_history`, `get_medication_stock`, `write_medication_stock`, `get_medication_report`, `check_medication_interactions`, `get_medication_settings`, `update_medication_settings` i `undo_medication_change`.
 
 Przed użyciem MCP właściciel włącza ten dostęp w aplikacji. Każda mutacja wymaga rewizji i klucza operacji. Potwierdzenie wymaga jawnego wystąpienia, czasu, ilości i jednostki. Reguły użytkownika mają wskazać źródło i datę weryfikacji. Wynik ogólny pozostaje niezweryfikowany. Powiadomienia lekowe są wyświetlane tylko podczas korzystania z aplikacji.
+
+W 2.43.2 zachowane są dotychczasowe identyfikatory wystąpień. Przesunięcie terminu w wersji rozpoczynającej się dzisiaj można potwierdzić przez `schedule.replacements` (pary `from`, `to`). `schedule.accept_new_times` oznacza świadome dodanie nowych terminów. Niejednoznaczna zmiana wymaga tej decyzji przed zapisem.
+
+`get_medication_history` obsługuje `history_type: "intakes"` (plan i przyjęcia) oraz `"operations"` (historia operacji). Bez argumentów pozostaje odczytem technicznym. Filtry `start` i `end` są domknięte, a `limit`, `offset` i `next_offset` służą do stronicowania. Filtr daty operacji pomija wcześniejsze zdarzenia bez zapisanej daty. Dziennik używa daty przyjęcia, jeśli została zapisana, lub daty planowanej.
+
+Przyjęcie może zawierać odwołania do posiłku i napoju. Zgodność porównuje zapisane rzeczywiste czasy, w tym `meal_actual_at` podane przez użytkownika. Brak danych daje `unknown`, a brak reguły `not_applicable`. Prognoza zapasów podaje horyzont w `horizon_days`. Przypomnienia są widoczne w aplikacji.

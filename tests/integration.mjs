@@ -46,7 +46,7 @@ test("migracja zachowuje dotychczasowe dane i cztery narzędzia MCP", async () =
   assert.deepEqual(result.tools.slice(0, 4).map(entry => entry.name),
     ["get_week", "list_recipes", "update_meals", "update_shopping"]);
   assert.equal(result.tools.length, 70);
-  assert.equal((await tool("get_capabilities",{})).data.app_version,"2.43.1");
+  assert.equal((await tool("get_capabilities",{})).data.app_version,"2.43.2");
   assert.equal((await tool("health_check",{})).data.database,"ok");
   const schemaInfo=(await tool("get_schema_info",{})).data;
   assert.equal(schemaInfo.schema_version,5);

@@ -408,11 +408,11 @@ async function mcp(request, env, user) {
   const reply = result => json({ jsonrpc: "2.0", id, result });
   if (body.method === "server/discover") {
     return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.43.1" } });
+      serverInfo: { name: "NutriChef", version: "2.43.2" } });
   }
   if (body.method === "initialize") {
     return reply({ protocolVersion: "2026-07-28", capabilities: { tools: {} },
-      serverInfo: { name: "NutriChef", version: "2.43.1" } });
+      serverInfo: { name: "NutriChef", version: "2.43.2" } });
   }
   if (body.method === "ping") return reply({});
   if (typeof body.method === "string" && body.method.startsWith("notifications/")) {
@@ -472,13 +472,20 @@ export default {
     try {
       if (url.pathname === "/mcp" && request.method === "POST") return await mcp(request, env, user);
       if (url.pathname === "/docs/mcp.json" && request.method === "GET") {
-        return user ? json({ version: "2.43.1", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools, ...hydrationTools,...medicationTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
+        return user ? json({ version: "2.43.2", tools: [...tools, ...registerTools, ...workflowTools, ...planningTools, ...hydrationTools,...medicationTools] }) : json({ error: "Wymagane zalogowanie." }, 401);
       }
       if (url.pathname.startsWith("/api/")) {
         if (!user) return json({ error: "Zaloguj się do prywatnego planera NutriChef." }, 401);
         if (!env.DB) return json({ error: "Baza NutriChef jest niedostępna." }, 503);
         if (request.headers.get("sec-fetch-site") === "cross-site") {
           return json({ error: "Żądanie spoza planera." }, 403);
+        }
+        if (url.pathname==="/api/medications/context" && request.method==="POST") {
+          try {return json(await medicationContext(env.DB,user,await readJson(request)));}
+          catch(error) {
+            if(error instanceof RequestError) throw error;
+            throw new RequestError("Nie udało się odczytać powiązań.",503);
+          }
         }
         if (url.pathname==="/api/medications" && request.method==="POST") {
           const {tool,args}=await readJson(request);

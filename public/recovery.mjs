@@ -104,7 +104,7 @@ export async function recoveryFiles(tables) {
 export async function verifyRecovery(bundle) {
   const m=bundle?.manifest;
   recoveryAssert(m?.format==="nutrichef-logical-backup" && m.formatVersion===1 && m.schemaVersion===5 &&
-    ["2.41.3","2.41.4","2.42.1","2.43.0","2.43.1"].includes(m.appVersion) && /^[0-9a-f]{40}$/.test(m.sourceSha) &&
+    ["2.41.3","2.41.4","2.42.1","2.43.0","2.43.1","2.43.2"].includes(m.appVersion) && /^[0-9a-f]{40}$/.test(m.sourceSha) &&
     typeof bundle.owner==="string" && bundle.owner.length>0 && Array.isArray(bundle.schema),
     "Nieobsługiwany format, schemat lub brak identyfikacji źródeł.");
   const {manifestSha256,...fields}=m;
@@ -113,7 +113,7 @@ export async function verifyRecovery(bundle) {
   recoveryAssert(await recoveryDigest(recoveryBytes(bundle.schema))===m.schemaSha256,"Niezgodna suma schematu.");
   const variant=recoverySchemaVariant(m.schemaSha256);
   recoveryAssert(m.appVersion==="2.41.3" ? variant==="base" && m.schemaVariant===undefined :
-    variant!==null && m.schemaVariant===variant && (variant!=="medications-0006" || ["2.43.0","2.43.1"].includes(m.appVersion)),"Nieznany schemat kopii.");
+    variant!==null && m.schemaVariant===variant && (variant!=="medications-0006" || ["2.43.0","2.43.1","2.43.2"].includes(m.appVersion)),"Nieznany schemat kopii.");
   const definitions=recoveryTablesFor(variant);
   recoveryAssert(Object.keys(bundle.tables??{}).sort().join()===Object.keys(definitions).sort().join() &&
     Object.keys(m.tables??{}).sort().join()===Object.keys(definitions).sort().join(),"Brak wymaganych tabel.");

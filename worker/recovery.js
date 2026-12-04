@@ -66,7 +66,7 @@ async function exportRecovery(db,user,includeHealth) {
   }
   check(dataBytes<=recoveryLimit,"Kopia przekracza limit pliku.");
   const fields={
-    format:"nutrichef-logical-backup",formatVersion:1,schemaVersion:5,schemaVariant:variant,appVersion:"2.43.1",
+    format:"nutrichef-logical-backup",formatVersion:1,schemaVersion:5,schemaVariant:variant,appVersion:"2.43.2",
     id:crypto.randomUUID(),sourceSha:recoverySourceSha,startedAt,finishedAt:new Date().toISOString(),
     scope:"single-account",includesHealth:includeHealth,ownerSha256:await recoveryDigest(recoveryBytes(user)),
     consistency:"single-d1-batch",status:includeHealth?"logically-complete":"incomplete",

@@ -10,13 +10,15 @@ const medicationProduct=schema({
   notes:string(1000),archived:bool
 },["name","category","form","unit","package_size","ingredients"]);
 const medicationTiming=schema({time:hydrationHour,amount:medicationAmount,
-  meal_relation:choice(["before","during","after","fasting","independent","unknown"]),interval_minutes:integer(0,1440)},
+  meal_relation:choice(["before","during","after","fasting","independent","unknown"]),interval_minutes:integer(0,1440),beverage_relation:choice(["before","during","after","independent","unknown"]),
+  beverage_interval_minutes:integer(0,1440)},
   ["time","amount"]);
 const medicationSchedule=schema({medication_id:idValue,start:dateValue,end:dateValue,
   weekdays:array(integer(1,7),7),repeat_days:integer(1,365),status:choice(["active","suspended","ended"]),
-  mode:choice(["scheduled","as_needed"]),times:array(medicationTiming,24)},["medication_id","start","mode","times"]);
+  mode:choice(["scheduled","as_needed"]),times:array(medicationTiming,24),
+  replacements:array(schema({from:hydrationHour,to:hydrationHour}),24),accept_new_times:bool},["medication_id","start","mode","times"]);
 const medicationIntake=schema({occurrence_id:string(250,1),medication_id:idValue,status:choice(["taken","taken_late","skipped","cancelled","unconfirmed"]),
-  at:hydrationTime,amount:medicationAmount,unit:choice(medicationUnits),notes:string(1000),meal:schema({day:dateValue,slot:integer(0,4)}),beverage_id:idValue},["occurrence_id","medication_id","status"]);
+  at:hydrationTime,amount:medicationAmount,unit:choice(medicationUnits),notes:string(1000),meal:schema({day:dateValue,slot:integer(0,4)}),beverage_id:idValue,meal_actual_at:hydrationTime},["occurrence_id","medication_id","status"]);
 const medicationLot=schema({medication_id:idValue,batch:string(100),packages:number(0,10000),
   units:number(0,100000),bought_on:dateValue,expires_on:dateValue,opened_on:dateValue,opened_until:dateValue,
   cost:number(0,100000),minimum:number(0,100000)},["medication_id","units","expires_on"]);
@@ -35,7 +37,8 @@ const medicationTools=Object.entries({
   write_medication_schedule:schema({...medicationMutation,id:idValue,schedule:medicationSchedule},[...Object.keys(medicationMutation),"schedule"]),
   record_medication_intake:schema({...medicationMutation,entries:array(medicationIntake,20,1)}),
   update_medication_intake:schema({...medicationMutation,id:string(250,1),entry:medicationIntake}),
-  get_medication_history:schema({...medicationRange,limit:integer(1,100),offset:integer(0,100000)},[]),
+  get_medication_history:schema({...medicationRange,medication_id:idValue,history_type:choice(["intakes","operations"]),
+    status:choice(["planned","taken","taken_late","skipped","cancelled","unconfirmed"]),limit:integer(1,100),offset:integer(0,100000)},[]),
   get_medication_stock:schema({},[]),
   write_medication_stock:schema({...medicationMutation,id:idValue,lot:medicationLot},[...Object.keys(medicationMutation),"lot"]),
   get_medication_report:schema(medicationRange,[]),
@@ -64,16 +67,20 @@ function medicationOccurrences(rows,start,end,now=Date.now()) {
     const eligible=versions.filter(row=>row.id===id && row.start<=day);
     const times=new Set(eligible.flatMap(plan=>plan.times.map(timing=>timing.time)));
     for(const time of [...times].sort()) {
-      const plan=eligible.filter(row=>row.start!==day || !row.cutover || row.cutover<=time).at(-1);
+      const plan=eligible.filter(row=>row.start!==day || !row.cutover || (row.cutover_inclusive===false?row.cutover<time:row.cutover<=time)).at(-1);
       const timing=plan?.times.find(row=>row.time===time);
       if(!timing || plan.mode!=="scheduled" || plan.status!=="active" || (plan.end && plan.end<day)) continue;
       const weekday=new Date(day+"T12:00:00Z").getUTCDay()||7;
       const days=(Date.parse(day)-Date.parse(plan.start))/86400000;
       if((plan.weekdays?.length && !plan.weekdays.includes(weekday)) || days%(plan.repeat_days??1)) continue;
-      const occurrenceId=[id,plan.revision,day,time].join(".");
+      const currentProduct=rows.get("product:"+plan.medication.id)?.value;
+      const local=day+"T"+time;
+      if(currentProduct?.archived && (!currentProduct.archived_local || local>currentProduct.archived_local))continue;
+      const slot=plan.slots?.[time]??{revision:plan.revision,time};
+      const occurrenceId=[id,slot.revision,day,slot.time].join(".");
+      if(occurrences.some(row=>row.id===occurrenceId))continue;
       const confirmed=rows.get("intake:"+occurrenceId)?.value;
       if(confirmed) {occurrences.push(confirmed);continue;}
-      const local=day+"T"+time;
       // Preserve the local time. A spring gap has no instant; an autumn fold uses the earlier instant.
       const nominal=Date.parse(local+"Z");
       const at=[2,1].map(offset=>nominal-offset*3600000).find(ms=>hydrationClock.format(new Date(ms)).replace(" ","T")===local);
@@ -84,6 +91,70 @@ function medicationOccurrences(rows,start,end,now=Date.now()) {
   }
   const known=new Set(occurrences.map(row=>row.id));
   return [...occurrences,...list("intake").filter(row=>row.day>=start&&row.day<=end&&!known.has(row.id))];
+}
+
+function medicationEventChanges(value) {
+  const payload=JSON.parse(value);
+  return payload.changes??payload;
+}
+
+function medicationScheduleSlots(rows,previous,plan,cutover) {
+  const active=previous.filter(row=>row.start<=plan.start).sort((a,b)=>a.start.localeCompare(b.start)||a.revision-b.revision).at(-1);
+  if(!active)return {};
+  const old=Object.fromEntries(active.times.map(timing=>[timing.time,active.slots?.[timing.time]??{time:timing.time,revision:active.revision}]));
+  const slots=Object.fromEntries(plan.times.filter(row=>old[row.time]).map(row=>[row.time,old[row.time]]));
+  const unassignedFrom=new Set(Object.keys(old).filter(time=>!slots[time]));
+  const unassignedTo=new Set(plan.times.filter(row=>!slots[row.time]).map(row=>row.time));
+  for(const {from,to} of plan.replacements??[]) {
+    check(unassignedFrom.has(from)&&unassignedTo.has(to),"Wskaż różne istniejące terminy źródłowe i nowe godziny.");
+    slots[to]=old[from];unassignedFrom.delete(from);unassignedTo.delete(to);
+  }
+  if(unassignedTo.size && unassignedFrom.size && plan.status!=="ended" && plan.status!=="suspended") {
+    const detected=[...rows.values()].some(row=>row.kind==="intake" && row.value.day>=plan.start &&
+      [...unassignedFrom].some(time=>{
+        const slot=old[time];
+        return row.id===[active.id,slot.revision,row.value.day,slot.time].join(".");
+      }));
+    check(!detected && !cutover || plan.accept_new_times,
+      "Rozstrzygnij przesunięcie terminu albo potwierdź, że dodajesz nową dawkę.");
+  }
+  return slots;
+}
+
+function medicationAdherence(at,relatedAt,relation,interval=0) {
+  if(!relation || relation==="independent")return "not_applicable";
+  if(!at||!relatedAt||relation==="unknown"||relation==="fasting")return "unknown";
+  const delta=(Date.parse(at)-Date.parse(relatedAt))/60000;
+  if(!Number.isFinite(delta))return "unknown";
+  if(relation==="during")return delta===0?"compliant":"unknown";
+  return (relation==="before"?-delta:delta)>=interval && delta!==0?"compliant":"noncompliant";
+}
+
+function medicationInventory(rows,lots,products,today) {
+  const through=isoAdd(today,30);
+  const expiry=lot=>[lot.expires_on,lot.opened_until].filter(Boolean).sort()[0];
+  const available=(lot,day)=>expiry(lot)>=day&&(!lot.bought_on||lot.bought_on<=day);
+  const planned=medicationOccurrences(rows,today,through).filter(row=>row.status==="planned"&&row.scheduled_at);
+  const totals=products.filter(item=>!item.archived).map(item=>{
+    const all=lots.filter(lot=>lot.medication_id===item.id),usable=all.filter(lot=>available(lot,today));
+    const units=usable.reduce((n,lot)=>n+lot.units,0);
+    const minimum=Math.max(0,...all.map(lot=>lot.minimum??0));
+    const schedule=planned.filter(row=>row.medication.id===item.id).sort((a,b)=>a.scheduled_at.localeCompare(b.scheduled_at));
+    let first_shortage=null;
+    const supply=all.map(lot=>({...lot})).sort((a,b)=>expiry(a).localeCompare(expiry(b))||a.id.localeCompare(b.id));
+    for(const row of schedule) {
+      let missing=row.amount;
+      for(const lot of supply.filter(lot=>available(lot,row.day))) {
+        const used=Math.min(lot.units,missing);
+        lot.units-=used;missing-=used;
+        if(missing<1e-8)break;
+      }
+      if(missing>=1e-8) {first_shortage=row.day;break;}
+    }
+    return {medication_id:item.id,units,minimum,low:units<minimum,first_shortage,projected_through:schedule.at(-1)?.day??null};
+  });
+  return {lots,totals,horizon_days:30,expiring:lots.filter(lot=>lot.units>0&&available(lot,today)&&expiry(lot)<=through)
+    .map(lot=>({id:lot.id,on:expiry(lot)}))};
 }
 
 function medicationStockChanges(lots,previous,entry,day) {
@@ -134,44 +205,62 @@ async function medicationOperation(db,user,name,args,source) {
   check(start<=end && end<=isoAdd(start,90),"Zakres może obejmować do 91 dni.");
   if(name==="get_medication_settings") return {revision,settings};
   if(name==="list_medications") return {revision,medications:list("product")};
-  if(name==="get_medication_stock") {
-    const lots=list("stock"),soon=isoAdd(today,30);
-    const expiry=lot=>[lot.expires_on,lot.opened_until].filter(Boolean).sort()[0];
-    const planned=medicationOccurrences(rows,today,soon).filter(row=>row.status==="planned"&&row.scheduled_at);
-    const totals=list("product").filter(item=>!item.archived).map(item=>{
-      const all=lots.filter(lot=>lot.medication_id===item.id),usable=all.filter(lot=>expiry(lot)>=today);
-      const units=usable.reduce((n,lot)=>n+lot.units,0);
-      const minimum=Math.max(0,...all.map(lot=>lot.minimum??0));
-      const schedule=planned.filter(row=>row.medication.id===item.id).sort((a,b)=>a.scheduled_at.localeCompare(b.scheduled_at));
-      let first_shortage=null;
-      const supply=usable.map(lot=>({...lot})).sort((a,b)=>expiry(a).localeCompare(expiry(b)));
-      for(const row of schedule) {
-        let missing=row.amount;
-        for(const lot of supply.filter(lot=>expiry(lot)>=row.day)) {
-          const used=Math.min(lot.units,missing);
-          lot.units-=used;missing-=used;
-          if(missing<1e-8)break;
-        }
-        if(missing>=1e-8) {first_shortage=row.day;break;}
-      }
-      return {medication_id:item.id,units,minimum,low:units<minimum,first_shortage,
-        projected_through:schedule.at(-1)?.day??null};
-    });
-    return {revision,lots,totals,expiring:lots.filter(lot=>lot.units>0&&expiry(lot)>=today&&expiry(lot)<=soon).map(lot=>({id:lot.id,on:expiry(lot)}))};
-  }
+  if(name==="get_medication_stock")return {revision,...medicationInventory(rows,list("stock"),list("product"),today)};
   if(name==="get_medication_history") {
-    const {results}=await db.prepare("SELECT id,revision,changes,undone FROM nutrichef_medications_events WHERE user_id=? ORDER BY revision DESC LIMIT ? OFFSET ?")
-      .bind(user,args.limit??30,args.offset??0).all();
-    return {revision,events:results.map(row=>({...row,changes:JSON.parse(row.changes)}))};
+    const limit=args.limit??30,offset=args.offset??0;
+    if(args.history_type==="operations" || args.history_type===undefined && !args.start && !args.end && !args.status && !args.medication_id) {
+      const conditions=["user_id=?"], values=[user];
+      if(args.start || args.end) {
+        conditions.push("json_extract(changes,'$.day') BETWEEN ? AND ?");
+        values.push(start,end);
+      }
+      if(args.medication_id || args.status) {
+        const match=[], prefix="json_extract(change.value,";
+        if(args.medication_id) {
+          match.push("COALESCE("+prefix+"'$.after.medication.id'),"+prefix+"'$.after.medication_id'),"+
+            prefix+"'$.before.medication.id'),"+prefix+"'$.before.medication_id'),CASE WHEN "+prefix+"'$.kind')='product' THEN "+
+            prefix+"'$.id') END)=?");
+          values.push(args.medication_id);
+        }
+        if(args.status) {
+          match.push("COALESCE("+prefix+"'$.after.status'),"+prefix+"'$.before.status'))=?");
+          values.push(args.status);
+        }
+        conditions.push("EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(changes)='array' THEN changes ELSE json_extract(changes,'$.changes') END) AS change WHERE "+match.join(" AND ")+")");
+      }
+      const {results}=await db.prepare("SELECT id,revision,changes,undone FROM nutrichef_medications_events WHERE "+conditions.join(" AND ")+
+        " ORDER BY revision DESC LIMIT ? OFFSET ?").bind(...values,limit+1,offset).all();
+      return {revision,events:results.slice(0,limit).map(row=>{
+        const payload=JSON.parse(row.changes);
+        return {...row,at:payload.at??null,changes:payload.changes??payload};
+      }),next_offset:results.length>limit?offset+limit:null};
+    }
+    const byId=new Map([...medicationOccurrences(rows,start,end),...list("intake")].map(row=>[row.id,row]));
+    const relevant=[...byId.values()].filter(row=>{
+      const day=row.at?hydrationDate(row.at):row.day;
+      return day>=start && day<=end && (!args.medication_id||row.medication.id===args.medication_id) &&
+        (!args.status||row.status===args.status);
+    }).sort((a,b)=>(b.at??b.scheduled_at??b.scheduled_local??b.day).localeCompare(a.at??a.scheduled_at??a.scheduled_local??a.day)
+      ||a.id.localeCompare(b.id));
+    return {revision,entries:relevant.slice(offset,offset+limit),next_offset:relevant.length>offset+limit?offset+limit:null};
   }
   if(name==="get_medication_schedule" || name==="get_medication_report") {
     const occurrences=medicationOccurrences(rows,start,end);
     if(name==="get_medication_schedule") {
       const hour=hydrationClock.format(new Date()).slice(-5),from=settings.quiet_from,to=settings.quiet_until;
       const quiet=from&&to&&(from<to?hour>=from&&hour<to:from!==to&&(hour>=from||hour<to));
-      const reminders=!settings.reminders||quiet?[]:occurrences.filter(row=>row.day===today&&row.status==="unconfirmed")
+      const inventory=medicationInventory(rows,list("stock"),list("product"),today);
+      const next=medicationOccurrences(rows,today,isoAdd(today,30))
+        .filter(row=>row.status==="planned"&&row.scheduled_at).sort((a,b)=>a.scheduled_at.localeCompare(b.scheduled_at))[0]??null;
+      const due=occurrences.filter(row=>row.day===today&&row.status==="unconfirmed")
         .map(row=>({id:row.id,message:"Sprawdź niepotwierdzone pozycje w organizerze."}));
-      return {revision,schedules:list("schedule"),occurrences,reminders};
+      const notices=[...due,...inventory.totals.filter(row=>row.low).map(row=>({id:"low:"+row.medication_id,message:"Sprawdź niski zapas w apteczce."})),
+        ...inventory.expiring.map(row=>({id:"expiry:"+row.id,message:"Sprawdź zbliżającą się ważność partii."}))];
+      if(next?.day===today)notices.push({id:"upcoming:"+next.id,message:"Zbliża się zaplanowany termin."});
+      if(settings.refill_on&&settings.refill_on<=today)notices.push({id:"refill:"+settings.refill_on,message:"Sprawdź zapisany termin uzupełnienia zapasu lub recepty."});
+      const reminders=!settings.reminders||quiet?[]:[...new Map(notices.map(row=>[row.id,row])).values()];
+      return {revision,schedules:list("schedule"),occurrences,reminders,next,inventory:{low:inventory.totals.filter(row=>row.low),expiring:inventory.expiring}};
+
     }
     const due=occurrences.filter(row=>row.scheduled_local && row.status!=="cancelled" &&
       (row.scheduled_at ? Date.parse(row.scheduled_at)<=Date.now() : row.day<today));
@@ -212,7 +301,9 @@ async function medicationOperation(db,user,name,args,source) {
     const id=args.id??crypto.randomUUID();
     check(!args.id || get("product",id),"Nieznany preparat.");
     check(!get("product",id) || get("product",id).unit===args.medication.unit,"Jednostka istniejącego preparatu jest stała.");
-    set("product",id,{...args.medication,id});
+    const previous=get("product",id);
+    const archivedLocal=args.medication.archived?(previous?.archived_local??hydrationClock.format(new Date()).replace(" ","T")):null;
+    set("product",id,{...args.medication,id,archived_local:archivedLocal});
   } else if(name==="write_medication_schedule") {
     const plan=args.schedule,medication=get("product",plan.medication_id),id=args.id??crypto.randomUUID();
     const previous=list("schedule").filter(row=>row.id===id);
@@ -222,7 +313,9 @@ async function medicationOperation(db,user,name,args,source) {
     check(new Set(plan.times.map(time=>time.time)).size===plan.times.length,"Godziny nie mogą się powtarzać.");
     for(const time of plan.times)check(time.interval_minutes===undefined || ["before","after"].includes(time.meal_relation),"Odstęp wymaga relacji przed lub po posiłku.");
     const cutover=previous.length && plan.start===today ? hydrationClock.format(new Date()).slice(-5) : null;
-    set("schedule",id+"."+(revision+1),{status:"active",...plan,id,revision:revision+1,medication,cutover});
+    const slots=medicationScheduleSlots(rows,previous,plan,cutover);
+    const {replacements,accept_new_times,...record}=plan;
+    set("schedule",id+"."+(revision+1),{status:"active",...record,id,revision:revision+1,medication,cutover,cutover_inclusive:false,slots});
   } else if(name==="write_medication_stock") {
     const lot=args.lot,id=args.id??crypto.randomUUID(),old=get("stock",id);
     check(get("product",lot.medication_id) && (!args.id||old?.medication_id===lot.medication_id),"Nieznana partia lub preparat.");
@@ -234,7 +327,7 @@ async function medicationOperation(db,user,name,args,source) {
     const event=await db.prepare("SELECT revision,changes,undone FROM nutrichef_medications_events WHERE user_id=? AND id=?")
       .bind(user,args.event_id).first();
     check(event && !event.undone && event.revision===revision,"Można cofnąć ostatnią aktywną operację.");
-    for(const change of JSON.parse(event.changes))set(change.kind,change.id,change.before);
+    for(const change of medicationEventChanges(event.changes))set(change.kind,change.id,change.before);
     undo=args.event_id;
   } else {
     const update=name==="update_medication_intake", entries=update?[args.entry]:args.entries;
@@ -253,6 +346,9 @@ async function medicationOperation(db,user,name,args,source) {
       check(!taken || at && Date.parse(at)<=Date.now() && input.amount!==undefined && input.unit===medication.unit,
         "Potwierdzenie wymaga rzeczywistego czasu, ilości i jednostki preparatu.");
       const meal=input.meal??prior?.meal,beverageId=input.beverage_id??prior?.beverage_id;
+      const mealAt=input.meal_actual_at?hydrationInstant(input.meal_actual_at):input.meal?null:prior?.meal_actual_at??null;
+      check(!mealAt||meal&&hydrationDate(mealAt)===meal.day&&Date.parse(mealAt)<=Date.now(),"Rzeczywisty czas posiłku musi odpowiadać wskazanemu dniu.");
+      let beverageAt=prior?.beverage_actual_at??null;
       if(input.meal) {
         const date=new Date(input.meal.day+"T12:00:00Z");
         const weekday=(date.getUTCDay()+6)%7,week=isoAdd(input.meal.day,-weekday);
@@ -260,12 +356,23 @@ async function medicationOperation(db,user,name,args,source) {
         const mealState=plan && JSON.parse(plan.state).days?.[weekday]?.[input.meal.slot];
         check(mealState,"Nie znaleziono wskazanego posiłku na tym koncie.");
       }
-      if(input.beverage_id)check(await hydrationRead(db,user,"entry",input.beverage_id),"Nie znaleziono wpisu napoju na tym koncie.");
+      if(input.beverage_id) {
+        const drink=await hydrationRead(db,user,"entry",input.beverage_id);
+        check(drink,"Nie znaleziono wpisu napoju na tym koncie.");
+        beverageAt=drink.status==="drunk"&&drink.at&&Date.parse(drink.at)<=Date.now()?drink.at:null;
+      }
       const entry={id:input.occurrence_id,day:prior?.day??planned?.day??hydrationDate(at),medication,
         scheduled_local:prior?.scheduled_local??planned?.scheduled_local??null,
         scheduled_at:prior?.scheduled_at??planned?.scheduled_at??null,timing:prior?.timing??planned?.timing??null,
         ...(meal?{meal}:{}),...(beverageId?{beverage_id:beverageId}:{}),
         status:input.status,at:taken?at:null,amount:taken?input.amount:null,unit:medication.unit,notes:input.notes??""};
+      entry.planned_amount=prior?.planned_amount??planned?.timing?.amount??null;
+      entry.meal_actual_at=mealAt;
+      entry.beverage_actual_at=beverageAt;
+      entry.adherence={
+        meal:medicationAdherence(entry.at,mealAt,entry.timing?.meal_relation,entry.timing?.interval_minutes),
+        beverage:medicationAdherence(entry.at,beverageAt,entry.timing?.beverage_relation,entry.timing?.beverage_interval_minutes)
+      };
       const {lots,settlement,unsettled}=medicationStockChanges(list("stock"),prior,entry,taken?hydrationDate(at):entry.day);
       for(const lot of lots)set("stock",lot.id,lot);
       set("intake",entry.id,{...entry,settlement,unsettled});
@@ -280,7 +387,7 @@ async function medicationOperation(db,user,name,args,source) {
   }
   operations.push(db.prepare("INSERT INTO nutrichef_medications_revision(user_id,revision) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision").bind(user,revision+1),
     db.prepare("INSERT INTO nutrichef_medications_events(user_id,id,revision,request,changes) VALUES(?,?,?,?,?)")
-      .bind(user,key,revision+1,request,JSON.stringify([...changes.values()])));
+      .bind(user,key,revision+1,request,JSON.stringify({day:today,at:new Date().toISOString(),changes:[...changes.values()]})));
   if(undo)operations.push(db.prepare("UPDATE nutrichef_medications_events SET undone=1 WHERE user_id=? AND id=?").bind(user,undo));
   try {await db.batch(operations);}
   catch {
@@ -289,4 +396,22 @@ async function medicationOperation(db,user,name,args,source) {
     throw new RequestError("Nie udało się zapisać rejestru. Odśwież widok przed ponowieniem.",409);
   }
   return {revision:revision+1,event_id:key,records:[...changes.values()].map(item=>item.after).filter(Boolean)};
+}
+
+
+async function medicationContext(db,user,args) {
+  validateShape(args,schema(medicationRange),"medication_context");
+  check(args.start<=args.end && args.end<=isoAdd(args.start,30),"Zakres wyboru obejmuje do 31 dni.");
+  const monday=day=>isoAdd(day,-((new Date(day+"T12:00:00Z").getUTCDay()+6)%7));
+  const {results}=await db.prepare("SELECT week,state FROM nutrichef_weeks WHERE user_id=? AND week BETWEEN ? AND ? ORDER BY week")
+    .bind(user,monday(args.start),monday(args.end)).all();
+  const meals=[];
+  for(const row of results)for(const [index,slots] of Object.entries(JSON.parse(row.state).days??{})) {
+    const day=isoAdd(row.week,Number(index));
+    if(day<args.start||day>args.end)continue;
+    for(const [slot,meal] of Object.entries(slots))if(meal&&!meal.skipped)meals.push({day,slot:Number(slot),name:meal.name});
+  }
+  const drinks=(await hydrationRows(db,user,"entry",args.start,args.end)).filter(row=>row.status==="drunk")
+    .map(row=>({id:row.id,at:row.at,name:row.snapshot?.name??row.name??"Napój"}));
+  return {meals,drinks};
 }

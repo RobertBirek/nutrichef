@@ -44,6 +44,12 @@ test("NC-004B-R1 T01–T04, T29–T31, T37: kartoteka, jednostki, izolacja i kon
     assert.equal((await rpc()).data.result.isError,true);
     await expectOK(f.call("update_medication_settings",edit(1,"grant",{settings:{mcp_enabled:true}})));
     assert.equal((await rpc()).data.result.structuredContent.medications[0].id,item.id);
+    await expectOK(f.call("update_medication_settings",edit(2,"revoke",{settings:{mcp_enabled:false}})));
+    assert.equal((await rpc()).data.result.isError,true);
+    const denied=await f.request("/mcp",{jsonrpc:"2.0",id:2,method:"tools/call",
+      params:{name:"write_medication",arguments:edit(3,"denied",{medication:product})}});
+    assert.equal(denied.data.result.isError,true);
+    assert.equal((await expectOK(f.call("list_medications"))).revision,3);
     const tools=await f.request("/mcp",{jsonrpc:"2.0",method:"tools/list"});
     assert.equal(new Set(tools.data.result.tools.map(tool=>tool.name)).size,70);
     const overview=await f.request("/mcp",{jsonrpc:"2.0",method:"tools/call",params:{name:"get_overview",arguments:{}}});
@@ -82,7 +88,14 @@ test("NC-004B-R1 T05–T07, T11–T20, T22, T32–T36: potwierdzenie grupowe, ro
       at:new Date().toISOString(),amount:2,unit:"tablet"};
     const payload=edit(5,"taken",{entries:[entry,{occurrence_id:second.id,medication_id:item.id,status:"skipped"}]});
     f.db.exec("CREATE TRIGGER synthetic_abort BEFORE INSERT ON nutrichef_medications_events BEGIN SELECT RAISE(ABORT,'synthetic private data'); END");
-    const failure=await f.call("record_medication_intake",payload);
+    const logs=[], log=console.error;
+    let failure;
+    try {
+      console.error=(...args)=>logs.push(args.join(" "));
+      failure=await f.call("record_medication_intake",payload);
+    } finally {console.error=log;}
+    assert.ok(!JSON.stringify(logs).includes("synthetic private data"));
+    assert.ok(!JSON.stringify(logs).includes(product.name));
     assert.equal(failure.status,409);
     assert.ok(!JSON.stringify(failure).includes("synthetic private data"));
     assert.deepEqual(await expectOK(f.call("get_medication_stock")),before);
@@ -175,5 +188,122 @@ test("NC-004B-R1 T21, T28, T39: prognoza, przypomnienie bez tekstu medycznego i 
     assert.ok(!JSON.stringify(view.reminders).includes(product.name));
     assert.deepEqual(await expectOK(f.call("get_medication_schedule")),view);
     assert.equal((await expectOK(f.call("get_medication_stock"))).lots[0].units,1);
+  } finally {f.db.close();}
+});
+
+test("NC-004B-R2 B01/B08: dawka potwierdzona przed terminem, jawne mapowanie i konflikt równoległy",async()=>{
+  const f=fixture();
+  try {
+    f.upgrade();
+    const item=(await expectOK(f.call("write_medication",edit(0,"item-integrity",{medication:product})))).records[0];
+    const tomorrow=new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+    const plan={medication_id:item.id,start:tomorrow,mode:"scheduled",times:[{time:"18:00",amount:1}]};
+    const saved=await expectOK(f.call("write_medication_schedule",edit(1,"initial-integrity",{schedule:plan})));
+    const id=saved.records[0].id;
+    const args={start:tomorrow,end:tomorrow};
+    const original=(await expectOK(f.call("get_medication_schedule",args))).occurrences[0];
+    const entry={occurrence_id:original.id,medication_id:item.id,status:"taken",
+      at:new Date().toISOString(),amount:1,unit:"tablet"};
+    const attempts=await Promise.all(["a","b"].map(key=>f.call("record_medication_intake",edit(2,key,{entries:[entry]}))));
+    assert.deepEqual(attempts.map(row=>row.status).sort(),[200,409]);
+    const key=attempts[0].status===200?"a":"b";
+    assert.equal((await expectOK(f.call("record_medication_intake",edit(2,key,{entries:[entry]})))).replayed,true);
+    assert.equal((await f.call("record_medication_intake",edit(2,key,{entries:[{...entry,amount:2}]}))).status,400);
+    const moved={...plan,times:[{time:"19:00",amount:2}]};
+    assert.equal((await f.call("write_medication_schedule",edit(3,"ambiguous",{id,schedule:moved}))).status,400);
+    await expectOK(f.call("write_medication_schedule",edit(3,"mapped",{id,schedule:{...moved,replacements:[{from:"18:00",to:"19:00"}]}})));
+    const result=(await expectOK(f.call("get_medication_schedule",args))).occurrences;
+    assert.equal(result.length,1);
+    assert.equal(result[0].id,original.id);
+    assert.equal(result[0].scheduled_local,tomorrow+"T18:00");
+    assert.equal(result[0].amount,1);
+    await expectOK(f.call("write_medication_schedule",edit(4,"suspend",{id,schedule:{...moved,status:"suspended"}})));
+    await expectOK(f.call("write_medication_schedule",edit(5,"finish",{id,schedule:{...moved,status:"ended"}})));
+    await expectOK(f.call("write_medication",edit(6,"archive",{id:item.id,medication:{...product,archived:true}})));
+    assert.deepEqual((await expectOK(f.call("get_medication_schedule",args))).occurrences,result);
+  } finally {f.db.close();}
+});
+
+test("NC-004B-R2 B02/B03/B06/B07: filtry, opóźniona partia i rzeczywiste czasy",async()=>{
+  const f=fixture();
+  try {
+    f.upgrade();
+    const item=(await expectOK(f.call("write_medication",edit(0,"product-audit",{medication:product})))).records[0];
+    const tomorrow=new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+    const dayAfter=new Date(Date.parse(day)+2*86400000).toISOString().slice(0,10);
+    const timing={time:"23:59",amount:2,meal_relation:"after",interval_minutes:15,beverage_relation:"before",beverage_interval_minutes:5};
+    await expectOK(f.call("write_medication_schedule",edit(1,"audit-schedule",{schedule:{medication_id:item.id,start:tomorrow,
+      mode:"scheduled",weekdays:[new Date(tomorrow+"T12:00:00Z").getUTCDay()||7],times:[timing]}})));
+    await expectOK(f.call("write_medication_stock",edit(2,"future-lot",{lot:{medication_id:item.id,
+      units:5,bought_on:dayAfter,expires_on:"2099-12-31",minimum:3}})));
+    const stock=await expectOK(f.call("get_medication_stock"));
+    assert.equal(stock.horizon_days,30);
+    assert.equal(stock.totals[0].units,0);
+    assert.equal(stock.totals[0].first_shortage,tomorrow);
+    const id=(await expectOK(f.call("get_medication_schedule",{start:tomorrow}))).occurrences[0].id;
+    const at=new Date( Date.parse(day+"T12:00:00Z")-86400000).toISOString();
+    const mealDay=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Warsaw",dateStyle:"short"}).format(new Date(at));
+    const localDate=new Date(mealDay+"T12:00:00Z"),slot=(localDate.getUTCDay()+6)%7;
+    const week=new Date(Date.parse(mealDay)-slot*86400000).toISOString().slice(0,10);
+    f.db.prepare("INSERT INTO nutrichef_weeks VALUES (?,?,?,?)").run(f.owner,week,1,JSON.stringify({days:{[slot]:{0:{name:"Syntetyczny posiłek"}}}}));
+    f.db.prepare("INSERT INTO nutrichef_hydration VALUES (?,?,?,?,?)").run(f.owner,"entry","drink-audit",mealDay,
+      JSON.stringify({id:"drink-audit",at:new Date(Date.parse(at)+1000).toISOString(),status:"drunk"}));
+    const context=await expectOK(f.request("/api/medications/context",{start:mealDay,end:mealDay}));
+    assert.equal(context.meals[0].name,"Syntetyczny posiłek");
+    assert.equal(context.drinks[0].id,"drink-audit");
+    const entry={occurrence_id:id,medication_id:item.id,status:"taken",amount:2,unit:"tablet",at,meal:{day:mealDay,slot:0},beverage_id:"drink-audit"};
+    const confirmed=(await expectOK(f.call("record_medication_intake",edit(3,"audit-intake",{entries:[entry]})))).records[0];
+    assert.deepEqual(confirmed.adherence,{meal:"unknown",beverage:"noncompliant"});
+    {
+      const updated=(await expectOK(f.call("update_medication_intake",edit(4,"audit-timing",{
+        id,entry:{...entry,meal_actual_at:new Date(Date.parse(at)-20*60000).toISOString()}
+      })))).records[0];
+      assert.equal(updated.adherence.meal,"compliant");
+    }
+    const found=await expectOK(f.call("get_medication_history",{history_type:"intakes",start:mealDay,end:mealDay,
+      medication_id:item.id,status:"taken",limit:1}));
+    assert.equal(found.entries[0].id,id);
+    assert.equal((await expectOK(f.call("get_medication_history",{history_type:"intakes",start:tomorrow,status:"taken"}))).entries.length,0);
+    const ops=await expectOK(f.call("get_medication_history",{history_type:"operations",start:day,end:day,limit:1}));
+    assert.equal(ops.events.length,1);
+    assert.equal(ops.next_offset,1);
+    assert.equal((await expectOK(f.call("get_medication_history",{history_type:"operations",start:tomorrow,end:tomorrow}))).events.length,0);
+    const report=await expectOK(f.call("get_medication_report",{start:tomorrow,end:tomorrow}));
+    assert.equal(report.regularity,null);
+  } finally {f.db.close();}
+});
+
+test("NC-004B-R2 B08: osiem niepustych tabel przed 0006, pełna kopia przy limicie i odrzucenie",async()=>{
+  const f=fixture(),u=f.owner;
+  const records=[
+    ["nutrichef_weeks",[u,day,7,"{}"]],
+    ["nutrichef_registry",[u,8,"{}"]],
+    ["nutrichef_history",[51,u,day,"synthetic","[]","2026-01-01T10:00:00Z",0]],
+    ["nutrichef_plan_runs",[u,"plan",day,7,8,"{}",876543,null]],
+    ["nutrichef_recipe_versions",[u,"recipe",3,"{}","2026-01-01T10:00:00Z"]],
+    ["nutrichef_hydration",[u,"entry","drink",day,"{}"]],
+    ["nutrichef_hydration_events",[u,"event",4,"synthetic","[]",0]],
+    ["nutrichef_hydration_revision",[u,4]]
+  ];
+  try {
+    for(const [table,values] of records)f.db.prepare("INSERT INTO "+table+" VALUES ("+values.map(()=>"?").join(",")+")").run(...values);
+    const dense=JSON.stringify({synthetic:"x".repeat(995000)});
+    for(const [table] of records.filter(([name])=>["nutrichef_weeks","nutrichef_registry","nutrichef_plan_runs",
+      "nutrichef_recipe_versions","nutrichef_hydration"].includes(name)))f.db.prepare("UPDATE "+table+" SET state=?").run(dense);
+    const backup=()=>expectOK(f.request("/api/backup/recovery",{include_health:true}));
+    const before=(await backup()).tables;
+    f.upgrade();
+    const after=await backup();
+    for(const [table] of records) {
+      assert.equal(before[table].length,1);
+      assert.deepEqual(after.tables[table],before[table],table);
+    }
+    const restored=await restoreInMemory(after);
+    try {assert.equal(restored.prepare("SELECT revision FROM nutrichef_hydration_revision").get().revision,4);}
+    finally {restored.close();}
+    f.db.prepare("UPDATE nutrichef_registry SET state=?").run(JSON.stringify({synthetic:"x".repeat(1048576)}));
+    const failure=await f.request("/api/backup/recovery",{include_health:true});
+    assert.equal(failure.status,400);
+    assert.ok(!JSON.stringify(failure.data).includes("xxxxx"));
   } finally {f.db.close();}
 });

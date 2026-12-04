@@ -1,4 +1,5 @@
 import { h } from "./views.js";
+import { isoAdd } from "./domain.js";
 
 const actions=["Dzisiaj","Harmonogram","Preparaty","Apteczka","Historia","Interakcje","Ustawienia"];
 const categories={prescription:"Na receptę",otc:"Bez recepty",supplement:"Suplement",vitamin:"Witamina",mineral:"Minerał",other:"Inne"};
@@ -11,9 +12,20 @@ const field=(label,content)=>'<label>'+label+content+'</label>';
 const num=(name,min="0.001",value="")=>'<input type="number" step="0.001" min="'+min+'" name="'+name+'" value="'+h(value)+'" required>';
 const date=()=>new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Warsaw",dateStyle:"short"}).format(new Date());
 
+const displayTime=value=>value?new Intl.DateTimeFormat("pl-PL",{timeZone:"Europe/Warsaw",dateStyle:"short",timeStyle:"short"}).format(new Date(value)):"—";
+const adherenceLabels={compliant:"Zgodne",noncompliant:"Niezgodne",unknown:"Nieustalone",not_applicable:"Nie dotyczy"};
+const localInput=value=>value?new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Warsaw",dateStyle:"short",timeStyle:"short"}).format(new Date(value)).replace(" ","T"):"";
+const inputTime=(name,value)=>'<input name="'+name+'" type="datetime-local" value="'+h(localInput(value))+'">';
+function actualInstant(value,offset) {
+  if(!value)return undefined;
+  const local=value.slice(0,16), nominal=Date.parse(local+"Z");
+  const matches=(offset?[Number(offset)]:[2,1]).map(offset=>new Date(nominal-offset*3600000)).filter(date=>localInput(date)===local);
+  if(matches.length!==1)throw Error("Wybierz jednoznaczny czas lokalny.");
+  return matches[0].toISOString();
+}
 export function mountMedications(request) {
   const call=(tool,args={})=>request("/api/medications","POST",{tool,args});
-  let tab="Dzisiaj", productEdit=null, scheduleEdit=null;
+  let tab="Dzisiaj", productEdit=null, scheduleEdit=null, lotEdit=null, intakeEdit=null, historyFilter={};
   const mutate=(tool,revision,args)=>call(tool,{...args,expected_revision:revision,idempotency_key:crypto.randomUUID()});
   const message="Sprawdź dane i odśwież widok przed ponowieniem.";
   async function render() {
@@ -30,6 +42,32 @@ export function mountMedications(request) {
     const products=Object.fromEntries(catalog.medications.filter(item=>!item.archived).map(item=>[item.id,item.name]));
     const productField=field("Preparat",select("medication_id",products));
     const status=node.querySelector("[data-medication-status]");
+    let context={meals:[],drinks:[]};
+    if(tab==="Dzisiaj" || tab==="Historia") {
+      const end=historyFilter.end&&historyFilter.end<date()?historyFilter.end:date();
+      context=await request("/api/medications/context","POST",{start:isoAdd(end,-30),end});
+    }
+    const links=(suffix,row={})=>field("Posiłek",select("meal-"+suffix,{"":"—",...Object.fromEntries(context.meals.map(meal=>[
+      meal.day+"."+meal.slot,meal.day+" · "+meal.name]))},row.meal?row.meal.day+"."+row.meal.slot:"").replace(" required",""))+
+      field("Rzeczywisty czas posiłku",inputTime("meal-time-"+suffix,row.meal_actual_at))+
+      field("Napój",select("drink-"+suffix,{"":"—",...Object.fromEntries(context.drinks.map(drink=>[drink.id,displayTime(drink.at)+" · "+drink.name]))},
+        row.beverage_id??"").replace(" required",""));
+    function intakeValues(data,suffix,row) {
+      const [mealDay,slot]=String(data.get("meal-"+suffix)??"").split(".");
+      const drink=data.get("drink-"+suffix), mealTime=actualInstant(data.get("meal-time-"+suffix));
+      const picked=data.get("status-"+suffix);
+      const at=["taken","taken_late"].includes(picked)?actualInstant(data.get("at-"+suffix),data.get("offset-"+suffix)):undefined;
+      return {occurrence_id:row.id,medication_id:row.medication.id,status:picked,...(at?{amount:Number(data.get("amount-"+suffix))}:{}),
+        unit:row.unit,notes:String(data.get("notes-"+suffix)??""),...(at?{at}:{}),
+        ...(mealDay?{meal:{day:mealDay,slot:Number(slot)}}:{}),...(mealTime?{meal_actual_at:mealTime}:{}),...(drink?{beverage_id:drink}:{})};
+    }
+    const intakeFields=(suffix,row)=>field("Ilość ("+h(units[row.unit]??row.unit)+")",num("amount-"+suffix,"0.001",row.amount??row.planned_amount).replace(" required",""))+
+      field("Status",select("status-"+suffix,{taken:"Przyjęta",taken_late:"Przyjęta później",skipped:"Pominięta",
+        cancelled:"Anulowana",unconfirmed:"Niepotwierdzona"},Object.hasOwn(row,"settlement")?row.status:undefined))+
+      field("Rzeczywisty czas przyjęcia",inputTime("at-"+suffix,row.at))+
+      field("Strefa dla powtórzonej godziny",select("offset-"+suffix,{"":"Automatycznie","2":"UTC+02:00","1":"UTC+01:00"}).replace(" required",""))+
+      field("Notatki",'<input name="notes-'+suffix+'" maxlength="1000" value="'+h(row.notes)+'">')+links(suffix,row);
+
     function form(markup,onSubmit) {
       content.insertAdjacentHTML("beforeend",'<form class="stack">'+markup+'<button class="button primary">Zapisz</button></form>');
       const element=content.querySelector("form:last-of-type");
@@ -38,7 +76,7 @@ export function mountMedications(request) {
         const submit=element.querySelector('button');
         submit.disabled=true;
         try {await onSubmit(new FormData(element));await render();}
-        catch {status.textContent=message;}
+        catch(error) {status.textContent=error.message||message;}
         finally {submit.disabled=false;}
       };
     }
@@ -48,26 +86,17 @@ export function mountMedications(request) {
       const pending=schedule.occurrences.filter(row=>["planned","unconfirmed"].includes(row.status));
       if(pending.length)form(pending.map((row,index)=>'<fieldset><legend>'+h(row.medication.name)+" · "+h(row.scheduled_local?.slice(11))+
         '</legend><label><input type="checkbox" name="confirm" value="'+index+'"> Zapisz ten wpis</label>'+
-        field("Ilość ("+h(units[row.unit]??row.unit)+")",num("amount-"+index,"0.001",row.amount))+
-        field("Status",select("status-"+index,{taken:"Przyjęta",taken_late:"Przyjęta później",skipped:"Pominięta"}))+
-        field("Dzień posiłku",'<input type="date" name="meal-day-'+index+'">')+
-        field("Pozycja posiłku (1–5)",'<input type="number" min="1" max="5" name="meal-slot-'+index+'">')+
-        field("Identyfikator wpisu napoju",'<input name="drink-'+index+'">')+'</fieldset>').join(""),data=>{
-          const entries=data.getAll("confirm").map(index=>{
-            const row=pending[Number(index)],mealDay=data.get("meal-day-"+index),mealSlot=data.get("meal-slot-"+index),drink=data.get("drink-"+index);
-            return {occurrence_id:row.id,medication_id:row.medication.id,status:data.get("status-"+index),
-              amount:Number(data.get("amount-"+index)),unit:row.unit,at:new Date().toISOString(),
-              ...(mealDay?{meal:{day:mealDay,slot:Number(mealSlot)-1}}:{}),...(drink?{beverage_id:drink}:{})};
-          });
+        intakeFields(index,row)+'</fieldset>').join(""),data=>{
+          const entries=data.getAll("confirm").map(index=>intakeValues(data,index,pending[Number(index)]));
           return mutate("record_medication_intake",schedule.revision,{entries});
         });
       const prn=Object.fromEntries(schedule.schedules.filter(item=>item.mode==="as_needed"&&item.status==="active"&&
         item.start<=date()&&(!item.end||item.end>=date())).map(row=>[row.medication.id,row.medication.name]));
       if(Object.keys(prn).length)form('<h3>Przyjęcie doraźne</h3>'+field("Preparat",select("medication_id",prn))+
-        field("Rzeczywista ilość w jednostce preparatu",num("amount")),data=>{
+        field("Rzeczywista ilość w jednostce preparatu",num("amount"))+field("Rzeczywisty czas przyjęcia",inputTime("at")),data=>{
           const item=catalog.medications.find(item=>item.id===data.get("medication_id"));
           return mutate("record_medication_intake",schedule.revision,{entries:[{occurrence_id:"prn-"+crypto.randomUUID(),
-            medication_id:item.id,status:"taken",amount:Number(data.get("amount")),unit:item.unit,at:new Date().toISOString()}]});
+            medication_id:item.id,status:"taken",amount:Number(data.get("amount")),unit:item.unit,at:actualInstant(data.get("at"))}]});
         });
       for(const reminder of schedule.reminders??[])content.insertAdjacentHTML("beforeend","<p>"+h(reminder.message)+"</p>");
     } else if(tab==="Preparaty") {
@@ -102,35 +131,86 @@ export function mountMedications(request) {
       if(Object.keys(products).length)form(field("Preparat",select("medication_id",products,plan.medication_id))+
         field("Początek wersji",'<input name="start" type="date" required value="'+date()+'">')+
         field("Koniec",'<input name="end" type="date" value="'+h(plan.end)+'">')+
-        field("Terminy po jednym na wiersz (godzina | ilość | relacja | odstęp w min)",'<textarea name="times" rows="3">'+
-          h(plan.times?.map(t=>[t.time,t.amount,t.meal_relation??"unknown",t.interval_minutes??""].join(" | ")).join("\n"))+'</textarea>')+
+        field("Terminy po jednym na wiersz (godzina | ilość | relacja posiłku | min | relacja napoju | min)",'<textarea name="times" rows="3">'+
+          h(plan.times?.map(t=>[t.time,t.amount,t.meal_relation??"unknown",t.interval_minutes??"",t.beverage_relation??"",t.beverage_interval_minutes??""].join(" | ")).join("\n"))+'</textarea>')+
         field("Dni tygodnia (1=poniedziałek, 7=niedziela)",'<input name="weekdays" value="'+h(plan.weekdays?.join(","))+'">')+
         field("Cykl co ile dni",'<input type="number" min="1" name="repeat_days" value="'+h(plan.repeat_days??1)+'">')+
+        (plan.id?field("Przesunięcia: poprzednia godzina | nowa godzina, po jednym na wiersz",'<textarea name="replacements" rows="2"></textarea>')+
+          '<label><input type="checkbox" name="accept_new_times"> Niesparowane nowe terminy to dodatkowe dawki</label>':"")+
         field("Tryb",select("mode",{scheduled:"Planowy",as_needed:"Doraźny"},plan.mode))+
         field("Stan",select("status",{active:"Aktywny",suspended:"Zawieszony",ended:"Zakończony"},plan.status)),async data=>{
         await mutate("write_medication_schedule",schedule.revision,{...(plan.id?{id:plan.id}:{}),schedule:{medication_id:data.get("medication_id"),start:data.get("start"),
           ...(data.get("end")?{end:data.get("end")}:{ }),mode:data.get("mode"),status:data.get("status"),
+          ...(plan.id?{accept_new_times:data.has("accept_new_times"),replacements:String(data.get("replacements")??"").split("\n").filter(x=>x.trim()).map(line=>{
+            const [from,to]=line.split("|").map(x=>x.trim());return {from,to};
+          })}:{}),
           repeat_days:Number(data.get("repeat_days")||1),weekdays:String(data.get("weekdays")).split(",").filter(x=>x.trim()).map(Number),
           times:data.get("mode")==="as_needed"?[]:String(data.get("times")).split("\n").filter(x=>x.trim()).map(line=>{
-            const [time,amount,meal_relation,interval]=line.split("|").map(x=>x.trim());
-            return {time,amount:Number(amount),meal_relation:meal_relation||"unknown",...(interval?{interval_minutes:Number(interval)}:{})};
+            const [time,amount,meal_relation,interval,beverage_relation,beverageInterval]=line.split("|").map(x=>x.trim());
+            return {time,amount:Number(amount),meal_relation:meal_relation||"unknown",...(interval?{interval_minutes:Number(interval)}:{}),
+              ...(beverage_relation?{beverage_relation}:{}),...(beverageInterval?{beverage_interval_minutes:Number(beverageInterval)}:{})};
           })}});
         scheduleEdit=null;
       });
     } else if(tab==="Apteczka") {
       const inventory=await call("get_medication_stock");
-      showList(inventory.lots,lot=>h(products[lot.medication_id]??"Preparat archiwalny")+" · "+h(lot.units)+" · ważność "+h(lot.expires_on));
+      const catalogById=Object.fromEntries(catalog.medications.map(item=>[item.id,item]));
+      showList(inventory.lots,lot=>h(catalogById[lot.medication_id]?.name??"Preparat archiwalny")+" · "+h(lot.units)+" "+
+        h(units[catalogById[lot.medication_id]?.unit])+" · ważność "+h(lot.expires_on)+
+        ' <button type="button" class="button" data-edit-lot="'+h(lot.id)+'">Edytuj partię</button>');
+      content.querySelectorAll("[data-edit-lot]").forEach(b=>b.onclick=()=>{lotEdit=b.dataset.editLot;void render().catch(showError);});
+      content.insertAdjacentHTML("beforeend","<p>Horyzont prognozy: "+h(inventory.horizon_days)+" dni. Brak wskazanego niedoboru dotyczy wyłącznie zaplanowanych terminów.</p>");
       for(const row of inventory.totals)if(row.low || row.first_shortage)content.insertAdjacentHTML("beforeend","<p>"+h(products[row.medication_id])+" · "+(row.low?"Niski zapas. ":"")+h(row.first_shortage??"")+"</p>");
       for(const row of inventory.expiring)content.insertAdjacentHTML("beforeend","<p>Partia traci ważność "+h(row.on)+"</p>");
-      if(Object.keys(products).length)form(productField+field("Partia",'<input name="batch">')+field("Liczba jednostek",num("units","0"))+
-        field("Termin ważności",'<input type="date" name="expires_on" required>'),data=>
-        mutate("write_medication_stock",inventory.revision,{lot:{medication_id:data.get("medication_id"),batch:data.get("batch"),
-          units:Number(data.get("units")),expires_on:data.get("expires_on")}}));
+      const lot=inventory.lots.find(row=>row.id===lotEdit)??{};
+      const input=(key,type="text",extra="")=>'<input type="'+type+'" name="'+key+'" value="'+h(lot[key])+'" '+extra+'>';
+      const allowedProducts=lot.id?{[lot.medication_id]:catalogById[lot.medication_id]?.name??"Preparat"}:products;
+      if(Object.keys(allowedProducts).length)form(field("Preparat",select("medication_id",allowedProducts,lot.medication_id))+
+        field("Numer partii",input("batch"))+field("Opakowania",input("packages","number",'min="0" step="0.001"'))+
+        field("Liczba jednostek",input("units","number",'min="0" step="0.001" required'))+field("Data zakupu",input("bought_on","date"))+
+        field("Termin ważności",input("expires_on","date","required"))+field("Data otwarcia",input("opened_on","date"))+
+        field("Ważność po otwarciu",input("opened_until","date"))+field("Koszt",input("cost","number",'min="0" step="0.01"'))+
+        field("Minimalny zapas",input("minimum","number",'min="0" step="0.001"')),async data=>{
+        const values=Object.fromEntries([...data].filter(([,v])=>v!=="").map(([key,v])=>
+          [key,["packages","units","cost","minimum"].includes(key)?Number(v):v]));
+        await mutate("write_medication_stock",inventory.revision,{...(lot.id?{id:lot.id}:{}),lot:values});
+        lotEdit=null;
+      });
     } else if(tab==="Historia") {
-      const history=await call("get_medication_history");
-      showList(history.events,event=>"Rewizja "+h(event.revision)+(event.undone?" · cofnięta":""));
-      if(history.events[0]&&!history.events[0].undone)form("<p>Cofnij ostatnią operację.</p>",()=>
-        mutate("undo_medication_change",history.revision,{event_id:history.events[0].id}));
+      const range={start:isoAdd(date(),-7),end:date(),...historyFilter};
+      const [history,operations]=await Promise.all([call("get_medication_history",{...range,history_type:"intakes"}),
+        call("get_medication_history",{history_type:"operations",limit:1})]);
+      showList(history.entries,row=>'<strong>'+h(row.medication.name)+'</strong> · '+h(statuses[row.status])+
+        '<br>Plan: '+h(row.scheduled_local??"—")+' · '+h(row.planned_amount??row.timing?.amount??(row.status==="planned"?row.amount:null)??"—")+
+        '<br>Wykonanie: '+h(displayTime(row.at))+' · '+h(row.at?row.amount:"—")+' '+h(units[row.unit]??row.unit)+
+        '<br>'+h(row.notes??"")+'<br>Rozliczone: '+h(row.settlement?.reduce((sum,item)=>sum+item.units,0)??"—")+
+        ' · nierozliczone: '+h(row.unsettled??"—")+
+        '<br>Posiłek: '+h(adherenceLabels[row.adherence?.meal]??"Nieustalone")+' · napój: '+h(adherenceLabels[row.adherence?.beverage]??"Nieustalone")+
+        ' <button type="button" class="button" data-edit-intake="'+h(row.id)+'">Uzupełnij lub skoryguj</button>');
+      content.querySelectorAll("[data-edit-intake]").forEach(b=>b.onclick=()=>{intakeEdit=b.dataset.editIntake;void render().catch(showError);});
+      const row=history.entries.find(x=>x.id===intakeEdit);
+      if(row)form(intakeFields("edit",row),async data=>{
+        const entry=intakeValues(data,"edit",row);
+        if(Object.hasOwn(row,"settlement"))await mutate("update_medication_intake",history.revision,{id:row.id,entry});
+        else await mutate("record_medication_intake",history.revision,{entries:[entry]});
+        intakeEdit=null;
+      });
+      form(field("Historia od",'<input type="date" name="start" value="'+h(range.start)+'" required>')+
+        field("Historia do",'<input type="date" name="end" value="'+h(range.end)+'" required>')+
+        field("Preparat",select("medication_id",{"":"Wszystkie",...products},range.medication_id).replace(" required",""))+
+        field("Status",select("status",{"":"Wszystkie",...statuses},range.status).replace(" required","")),async data=>{
+          historyFilter=Object.fromEntries([...data].filter(([,v])=>v!==""));
+          intakeEdit=null;
+        });
+      if(history.next_offset!==null || range.offset) {
+        content.insertAdjacentHTML("beforeend",'<button type="button" data-history-prev>Poprzednia strona</button> <button type="button" data-history-next>Następna strona</button>');
+        const previous=content.querySelector("[data-history-prev]"),next=content.querySelector("[data-history-next]");
+        previous.disabled=!range.offset;next.disabled=history.next_offset===null;
+        previous.onclick=()=>{historyFilter.offset=Math.max(0,(range.offset??0)-30);void render().catch(showError);};
+        next.onclick=()=>{historyFilter.offset=history.next_offset;void render().catch(showError);};
+      }
+      if(operations.events[0]&&!operations.events[0].undone)form("<p>Cofnij ostatnią operację.</p>",()=>
+        mutate("undo_medication_change",operations.revision,{event_id:operations.events[0].id}));
     } else if(tab==="Interakcje") {
       content.innerHTML="<p>Ocena niezweryfikowana. Wynik opiera się wyłącznie na zapisanych informacjach.</p>";
       if(Object.keys(products).length) {
@@ -151,9 +231,10 @@ export function mountMedications(request) {
       form('<label><input type="checkbox" name="mcp_enabled" '+(config.settings.mcp_enabled?'checked':'')+'> Zezwól MCP na dostęp do rejestru</label>'+
         '<label><input type="checkbox" name="reminders" '+(config.settings.reminders?'checked':'')+'> Przypomnienia w aplikacji</label>'+
         field("Godziny ciszy od",'<input type="time" name="quiet_from" value="'+h(config.settings.quiet_from)+'">')+
-        field("Godziny ciszy do",'<input type="time" name="quiet_until" value="'+h(config.settings.quiet_until)+'">'),data=>
+        field("Godziny ciszy do",'<input type="time" name="quiet_until" value="'+h(config.settings.quiet_until)+'">')+
+        field("Termin uzupełnienia zapasu lub recepty",'<input type="date" name="refill_on" value="'+h(config.settings.refill_on)+'">'),data=>
         mutate("update_medication_settings",config.revision,{settings:{mcp_enabled:data.has("mcp_enabled"),reminders:data.has("reminders"),
-          ...(data.get("quiet_from")?{quiet_from:data.get("quiet_from")}:{ }),...(data.get("quiet_until")?{quiet_until:data.get("quiet_until")}:{ })}}));
+          ...(data.get("refill_on")?{refill_on:data.get("refill_on")}:{ }),...(data.get("quiet_from")?{quiet_from:data.get("quiet_from")}:{ }),...(data.get("quiet_until")?{quiet_until:data.get("quiet_until")}:{ })}}));
     }
   }
   function showError() {
@@ -163,10 +244,11 @@ export function mountMedications(request) {
   async function dashboard() {
     const node=document.getElementById("medication-widget");
     if(!node)return;
-    const {occurrences}=await call("get_medication_schedule");
+    const {occurrences,next,inventory}=await call("get_medication_schedule");
     const count=status=>occurrences.filter(row=>status.includes(row.status)).length;
     if(node.isConnected)node.textContent="Potwierdzone "+count(["taken","taken_late"])+" · zaplanowane "+count(["planned"])+
-      " · niepotwierdzone "+count(["unconfirmed"]);
+      " · niepotwierdzone "+count(["unconfirmed"])+(next?" · następna dawka "+displayTime(next.scheduled_at):"")+
+      " · niski zapas: "+inventory.low.length+" · wygasające partie: "+inventory.expiring.length;
   }
   return {render:()=>render().catch(showError),dashboard};
 }
