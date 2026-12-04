@@ -307,3 +307,176 @@ test("NC-004B-R2 B08: osiem niepustych tabel przed 0006, pełna kopia przy limic
     assert.ok(!JSON.stringify(failure.data).includes("xxxxx"));
   } finally {f.db.close();}
 });
+
+async function withMedicationClock(t,run) {
+  t.mock.timers.enable({apis:["Date"],now:new Date("2026-12-04T08:59:00Z")});
+  const f=fixture();
+  const today="2026-12-04";
+  let revision=0;
+  try {
+    f.upgrade();
+    const write=async(tool,key,values)=>{
+      const result=await expectOK(f.call(tool,edit(revision,key,values)));
+      revision=result.revision;
+      return result.records[0];
+    };
+    const med=await write("write_medication","synthetic-product",{medication:product});
+    const clock=time=>t.mock.timers.setTime(Date.parse(today+"T"+time+":00Z"));
+    await run({f,today,write,med,clock,revision:()=>revision});
+  } finally {f.db.close();}
+}
+
+test("R3-T01–T03: minuta cutover, oba przesunięcia i zachowanie historii",async t=>{
+  await withMedicationClock(t,async({f,today,write,med,clock,revision})=>{
+    const plan={medication_id:med.id,start:today,mode:"scheduled",
+      times:["08:00","10:00","12:00","14:00"].map(time=>({time,amount:1}))};
+    const schedule=await write("write_medication_schedule","r3-plan",{schedule:plan});
+    const id=schedule.id;
+    const entries=async(start=today)=>(await expectOK(f.call("get_medication_schedule",{start}))).occurrences;
+    const original=await entries();
+    const early=original.find(row=>row.scheduled_local.endsWith("10:00"));
+    const confirmed=await write("record_medication_intake","r3-early",{entries:[{
+      occurrence_id:early.id,medication_id:med.id,status:"taken",amount:1,unit:"tablet",at:new Date().toISOString()
+    }]});
+    clock("09:00");
+    const changed={...plan,times:["11:00","12:00","13:00","09:30"].map(time=>({time,amount:2})),
+      replacements:[{from:"08:00",to:"11:00"},{from:"10:00",to:"13:00"},{from:"14:00",to:"09:30"}]};
+    assert.equal((await f.call("write_medication_schedule",edit(revision(),"r3-back",{id,schedule:changed}))).status,400);
+    assert.deepEqual((await entries()).map(row=>row.id),original.map(row=>row.id));
+    await write("write_medication_schedule","r3-confirm-back",{id,schedule:{...changed,accept_elapsed_replacements:true}});
+    const current=await entries();
+    assert.deepEqual(current.map(row=>row.scheduled_local.slice(-5)),["08:00","10:00","12:00"]);
+    assert.equal(current[0].status,"unconfirmed");
+    assert.equal(current[0].amount,1);
+    assert.deepEqual(current[1],confirmed);
+    assert.equal(current[2].amount,2);
+    assert.deepEqual((await entries("2026-12-05")).map(row=>row.scheduled_local.slice(-5)),["09:30","11:00","12:00","13:00"]);
+    clock("11:30");
+    await write("write_medication_schedule","r3-suspend",{id,schedule:{...changed,replacements:[],status:"suspended"}});
+    const elapsed=current.map(row=>row===current[2]?{...row,status:"unconfirmed"}:row);
+    assert.deepEqual(await entries(),elapsed);
+    clock("11:45");
+    await write("write_medication_schedule","r3-resume",{id,schedule:{...changed,replacements:[],status:"active"}});
+    assert.deepEqual(await entries(),elapsed);
+    await write("write_medication","r3-archive",{id:med.id,medication:{...product,archived:true}});
+    clock("12:30");
+    await write("write_medication","r3-unarchive",{id:med.id,medication:product});
+    assert.deepEqual((await entries()).map(row=>row.id),current.map(row=>row.id));
+  });
+});
+
+test("R3-T04: otwarty harmonogram tygodniowy uwzględnia dni aktywne i wykluczone",async t=>{
+  await withMedicationClock(t,async({f,today,write,med})=>{
+    await write("write_medication_schedule","weekly",{schedule:{medication_id:med.id,start:today,mode:"scheduled",
+      weekdays:[1,5],times:[{time:"18:00",amount:1}]}});
+    const {occurrences}=await expectOK(f.call("get_medication_schedule",{start:today,end:"2026-12-12"}));
+    assert.deepEqual(occurrences.map(row=>row.day),["2026-12-04","2026-12-07","2026-12-11"]);
+  });
+});
+
+test("R3-T05–T06: aktualna wersja doraźna, archiwizacja i korekta historyczna",async t=>{
+  await withMedicationClock(t,async({f,today,write,med,clock,revision})=>{
+    const plan={medication_id:med.id,start:today,mode:"as_needed",times:[]};
+    const {id}=await write("write_medication_schedule","prn-active",{schedule:plan});
+    const selectors=async()=>(await expectOK(f.call("get_medication_schedule"))).effective_as_needed.map(row=>row.medication.id);
+    assert.deepEqual(await selectors(),[med.id]);
+    const entry={occurrence_id:"prn-r3",medication_id:med.id,status:"taken",amount:1,unit:"tablet",at:new Date().toISOString()};
+    await write("record_medication_intake","prn-confirm",{entries:[entry]});
+    const rejected=async key=>assert.equal((await f.call("record_medication_intake",edit(revision(),key,{
+      entries:[{...entry,occurrence_id:"prn-other",at:new Date().toISOString()}]
+    }))).status,400);
+    clock("09:00");
+    for(const state of ["suspended","ended","active"]) {
+      await write("write_medication_schedule","prn-state-"+state,{id,schedule:{...plan,status:state}});
+      assert.deepEqual(await selectors(),state==="active"?[med.id]:[]);
+      if(state!=="active")await rejected("rejected-"+state);
+    }
+    await write("write_medication","prn-archive",{id:med.id,medication:{...product,archived:true}});
+    assert.deepEqual(await selectors(),[]);
+    await rejected("rejected-archive");
+    const corrected=await write("update_medication_intake","prn-history",{id:entry.occurrence_id,entry:{...entry,amount:2}});
+    assert.equal(corrected.amount,2);
+    await write("write_medication","prn-unarchive",{id:med.id,medication:product});
+    assert.deepEqual(await selectors(),[med.id]);
+  });
+});
+
+test("R3-T07: rozłączanie i ponowne przypisanie posiłku i napoju przez HTTP i MCP",async t=>{
+  await withMedicationClock(t,async({f,today,write,med,revision})=>{
+    const at=new Date().toISOString(),mealAt="2026-12-04T08:00:00Z",meal={day:today,slot:0};
+    f.db.prepare("INSERT INTO nutrichef_weeks VALUES (?,?,?,?)").run(f.owner,"2026-11-30",1,JSON.stringify({days:{4:{0:{name:"QA"}}}}));
+    f.db.prepare("INSERT INTO nutrichef_hydration VALUES (?,?,?,?,?)").run(f.owner,"entry","drink-r3",today,JSON.stringify({status:"drunk",at:mealAt}));
+    await write("write_medication_schedule","links-plan",{schedule:{medication_id:med.id,start:today,mode:"scheduled",
+      times:[{time:"10:00",amount:1,meal_relation:"after",beverage_relation:"after"}]}});
+    const row=(await expectOK(f.call("get_medication_schedule"))).occurrences[0];
+    const entry={occurrence_id:row.id,medication_id:med.id,status:"taken",amount:1,unit:"tablet",at};
+    const links={meal,meal_actual_at:mealAt,beverage_id:"drink-r3"};
+    const saved=await write("record_medication_intake","links-confirm",{entries:[{...entry,...links}]});
+    assert.deepEqual(saved.adherence,{meal:"compliant",beverage:"compliant"});
+    await write("update_medication_settings","links-mcp",{settings:{mcp_enabled:true}});
+    const changes={id:row.id,entry:{...entry,meal_actual_at:null,beverage_actual_at:null}};
+    const rpc=await f.request("/mcp",{jsonrpc:"2.0",id:1,method:"tools/call",
+      params:{name:"update_medication_intake",arguments:edit(revision(),"links-clear-times",changes)}});
+    assert.equal(rpc.data.result.isError??false,false);
+    const cleared=rpc.data.result.structuredContent.records[0];
+    assert.deepEqual(cleared.meal,meal);assert.equal(cleared.beverage_id,"drink-r3");
+    assert.deepEqual(cleared.adherence,{meal:"unknown",beverage:"unknown"});
+    assert.equal(cleared.meal_actual_at,null);assert.equal(cleared.beverage_actual_at,null);
+    const update=async(key,patch)=>{
+      const current=(await expectOK(f.call("get_medication_schedule"))).revision;
+      return (await expectOK(f.call("update_medication_intake",edit(current,key,{id:row.id,entry:{...entry,...patch}})))).records[0];
+    };
+    const detached=await update("links-detach",{meal:null,beverage_id:null});
+    assert.equal(detached.meal,undefined);assert.equal(detached.beverage_id,undefined);
+    assert.equal(detached.meal_actual_at,null);assert.equal(detached.beverage_actual_at,null);
+    assert.deepEqual((await update("links-restore",links)).adherence,saved.adherence);
+    assert.deepEqual((await update("links-preserve",{})).adherence,saved.adherence);
+  });
+});
+
+test("R3-T08/R3-T09: macierz regularności i cisza dla wszystkich przypomnień",async t=>{
+  await withMedicationClock(t,async({f,today,write,med})=>{
+    await write("write_medication_schedule","matrix",{schedule:{medication_id:med.id,start:today,mode:"scheduled",
+      times:["06:00","06:30","07:00","07:30","08:00","18:00"].map(time=>({time,amount:1}))}});
+    await write("write_medication_schedule","matrix-prn",{schedule:{medication_id:med.id,start:today,mode:"as_needed",times:[]}});
+    const schedule=async()=>expectOK(f.call("get_medication_schedule"));
+    const rows=(await schedule()).occurrences;
+    const common={medication_id:med.id,unit:"tablet",amount:1,at:new Date().toISOString()};
+    const statuses=["taken","taken_late","skipped","cancelled"];
+    await write("record_medication_intake","matrix-intakes",{entries:[
+      ...statuses.map((status,i)=>({...common,occurrence_id:rows[i].id,status})),
+      {...common,occurrence_id:"prn-matrix",status:"taken"}
+    ]});
+    await write("write_medication_stock","matrix-lot",{lot:{medication_id:med.id,units:1,minimum:4,expires_on:today}});
+    await write("update_medication_settings","matrix-remind",{settings:{reminders:true,refill_on:today}});
+    const report=await expectOK(f.call("get_medication_report"));
+    assert.deepEqual(report.occurrences.map(row=>row.status).sort(),[...statuses,"taken","planned","unconfirmed"].sort());
+    assert.equal(report.due,4);assert.equal(report.confirmed,2);assert.equal(report.regularity,0.5);
+    const reminders=(await schedule()).reminders;
+    for(const prefix of ["low:","expiry:","upcoming:","refill:"])assert.ok(reminders.some(row=>row.id.startsWith(prefix)),prefix);
+    assert.ok(reminders.some(row=>row.id===rows[4].id));
+    assert.equal(reminders.length,5);
+    await write("update_medication_settings","matrix-quiet",{settings:{quiet_from:"09:30",quiet_until:"10:30"}});
+    assert.deepEqual((await schedule()).reminders,[]);
+    await write("update_medication_settings","matrix-night",{settings:{quiet_from:"22:00",quiet_until:"10:00"}});
+    assert.deepEqual((await schedule()).reminders,[]);
+  });
+});
+
+test("R3-T11: kopia 2.43.3 i zgodność odtworzenia archiwów 2.43.x",async t=>{
+  await withMedicationClock(t,async({f,med})=>{
+    const archive=await expectOK(f.request("/api/backup/recovery",{include_health:true}));
+    assert.equal(archive.manifest.appVersion,"2.43.3");
+    assert.equal(Object.keys(archive.tables).length,11);
+    for(const version of ["2.43.0","2.43.1","2.43.2","2.43.3"]) {
+      const {manifestSha256,...fields}=archive.manifest;
+      const manifest={...fields,appVersion:version};
+      manifest.manifestSha256=await recoveryDigest(recoveryBytes(manifest));
+      const restored=await restoreInMemory({...archive,manifest});
+      try {
+        const row=restored.prepare("SELECT id,state FROM nutrichef_medications WHERE kind='product'").get();
+        assert.equal(row.id,med.id);assert.equal(JSON.parse(row.state).name,product.name);
+      } finally {restored.close();}
+    }
+  });
+});

@@ -254,7 +254,7 @@ test("FINAL-T01–T05, T11: migracja, zapis Hydration Tracker i odtworzenie komp
       entries:[{beverage_id:"still",volume_ml:250,at:new Date().toISOString(),status:"drunk"}]});
     assert.equal(intake.revision,2);
     const archive=await (await download(env)).json();
-    assert.equal(archive.manifest.appVersion,"2.43.2");
+    assert.equal(archive.manifest.appVersion,"2.43.3");
     assert.equal(Object.keys(archive.tables).length,8);
     const restored=await restoreInMemory(archive);
     try {

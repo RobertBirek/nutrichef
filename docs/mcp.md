@@ -421,3 +421,9 @@ W 2.43.2 zachowane są dotychczasowe identyfikatory wystąpień. Przesunięcie t
 `get_medication_history` obsługuje `history_type: "intakes"` (plan i przyjęcia) oraz `"operations"` (historia operacji). Bez argumentów pozostaje odczytem technicznym. Filtry `start` i `end` są domknięte, a `limit`, `offset` i `next_offset` służą do stronicowania. Filtr daty operacji pomija wcześniejsze zdarzenia bez zapisanej daty. Dziennik używa daty przyjęcia, jeśli została zapisana, lub daty planowanej.
 
 Przyjęcie może zawierać odwołania do posiłku i napoju. Zgodność porównuje zapisane rzeczywiste czasy, w tym `meal_actual_at` podane przez użytkownika. Brak danych daje `unknown`, a brak reguły `not_applicable`. Prognoza zapasów podaje horyzont w `horizon_days`. Przypomnienia są widoczne w aplikacji.
+
+W 2.43.3 `get_medication_schedule.effective_as_needed` zwraca harmonogramy doraźne obowiązujące **teraz**, z pominięciem wersji historycznych i preparatów zarchiwizowanych. W zapisie nowego przyjęcia doraźnego obowiązywanie jest sprawdzane dla chwili zapisu i podanej chwili przyjęcia w tym dniu. Korekta istniejącego zapisu pozostaje dostępna po zawieszeniu lub archiwizacji.
+
+Zmiana harmonogramu w minucie zaplanowanej dawki zachowuje dotychczasowe wystąpienie. Przy mapowaniu przesunięcia na godzinę bieżącą lub minioną `schedule.accept_elapsed_replacements: true` świadomie stosuje nową godzinę od kolejnych dni. Zapisane potwierdzenia pozostają bez zmian.
+
+W korekcie przyjęcia pominięte pola powiązań zachowują zapisane wartości. `meal: null` i `beverage_id: null` usuwają identyfikator oraz jego migawkę czasową. `meal_actual_at: null` i `beverage_actual_at: null` usuwają wyłącznie migawkę czasową. Zmiana przelicza zgodność. Rzeczywista godzina napoju pochodzi z powiązanego wpisu spożycia i może zostać ponownie pobrana przez podanie `beverage_id`.

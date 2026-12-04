@@ -47,19 +47,31 @@ export function mountMedications(request) {
       const end=historyFilter.end&&historyFilter.end<date()?historyFilter.end:date();
       context=await request("/api/medications/context","POST",{start:isoAdd(end,-30),end});
     }
-    const links=(suffix,row={})=>field("Posiłek",select("meal-"+suffix,{"":"—",...Object.fromEntries(context.meals.map(meal=>[
+    const links=(suffix,row={})=>field("Posiłek",select("meal-"+suffix,{"":"—",
+      ...(row.meal?{[row.meal.day+"."+row.meal.slot]:"Zapisany posiłek · "+row.meal.day}:{}),...Object.fromEntries(context.meals.map(meal=>[
       meal.day+"."+meal.slot,meal.day+" · "+meal.name]))},row.meal?row.meal.day+"."+row.meal.slot:"").replace(" required",""))+
       field("Rzeczywisty czas posiłku",inputTime("meal-time-"+suffix,row.meal_actual_at))+
-      field("Napój",select("drink-"+suffix,{"":"—",...Object.fromEntries(context.drinks.map(drink=>[drink.id,displayTime(drink.at)+" · "+drink.name]))},
-        row.beverage_id??"").replace(" required",""));
+      field("Napój",select("drink-"+suffix,{"":"—",...(row.beverage_id?{[row.beverage_id]:"Zapisany napój"}:{}),...Object.fromEntries(context.drinks.map(drink=>[drink.id,displayTime(drink.at)+" · "+drink.name]))},
+        row.beverage_id??"").replace(" required",""))+
+      (row.beverage_id?'<label><input type="checkbox" name="clear-drink-time-'+suffix+'"> Usuń zapisany czas napoju</label>':"");
     function intakeValues(data,suffix,row) {
       const [mealDay,slot]=String(data.get("meal-"+suffix)??"").split(".");
-      const drink=data.get("drink-"+suffix), mealTime=actualInstant(data.get("meal-time-"+suffix));
+      const drink=data.get("drink-"+suffix);
+      const mealTime=data.get("meal-time-"+suffix);
+      const oldMeal=row.meal?row.meal.day+"."+row.meal.slot:"";
+      const mealChanged=(data.get("meal-"+suffix)??"")!==oldMeal;
+      const drinkChanged=(drink??"")!==(row.beverage_id??"");
       const picked=data.get("status-"+suffix);
-      const at=["taken","taken_late"].includes(picked)?actualInstant(data.get("at-"+suffix),data.get("offset-"+suffix)):undefined;
+      const actual=data.get("at-"+suffix),offset=data.get("offset-"+suffix);
+      const at=["taken","taken_late"].includes(picked)?
+        (!offset&&row.at&&actual===localInput(row.at)?row.at:actualInstant(actual,offset)):undefined;
+      const timeEdited=mealDay&&(mealTime??"")!==localInput(row.meal_actual_at);
       return {occurrence_id:row.id,medication_id:row.medication.id,status:picked,...(at?{amount:Number(data.get("amount-"+suffix))}:{}),
         unit:row.unit,notes:String(data.get("notes-"+suffix)??""),...(at?{at}:{}),
-        ...(mealDay?{meal:{day:mealDay,slot:Number(slot)}}:{}),...(mealTime?{meal_actual_at:mealTime}:{}),...(drink?{beverage_id:drink}:{})};
+        ...(mealChanged?{meal:mealDay?{day:mealDay,slot:Number(slot)}:null}:{}),
+        ...(timeEdited?{meal_actual_at:actualInstant(mealTime)??null}:{}),
+        ...(drinkChanged?{beverage_id:drink||null}:{}),
+        ...(data.has("clear-drink-time-"+suffix)?{beverage_actual_at:null}:{})};
     }
     const intakeFields=(suffix,row)=>field("Ilość ("+h(units[row.unit]??row.unit)+")",num("amount-"+suffix,"0.001",row.amount??row.planned_amount).replace(" required",""))+
       field("Status",select("status-"+suffix,{taken:"Przyjęta",taken_late:"Przyjęta później",skipped:"Pominięta",
@@ -90,8 +102,7 @@ export function mountMedications(request) {
           const entries=data.getAll("confirm").map(index=>intakeValues(data,index,pending[Number(index)]));
           return mutate("record_medication_intake",schedule.revision,{entries});
         });
-      const prn=Object.fromEntries(schedule.schedules.filter(item=>item.mode==="as_needed"&&item.status==="active"&&
-        item.start<=date()&&(!item.end||item.end>=date())).map(row=>[row.medication.id,row.medication.name]));
+      const prn=Object.fromEntries(schedule.effective_as_needed.map(row=>[row.medication.id,products[row.medication.id]]));
       if(Object.keys(prn).length)form('<h3>Przyjęcie doraźne</h3>'+field("Preparat",select("medication_id",prn))+
         field("Rzeczywista ilość w jednostce preparatu",num("amount"))+field("Rzeczywisty czas przyjęcia",inputTime("at")),data=>{
           const item=catalog.medications.find(item=>item.id===data.get("medication_id"));
@@ -136,12 +147,13 @@ export function mountMedications(request) {
         field("Dni tygodnia (1=poniedziałek, 7=niedziela)",'<input name="weekdays" value="'+h(plan.weekdays?.join(","))+'">')+
         field("Cykl co ile dni",'<input type="number" min="1" name="repeat_days" value="'+h(plan.repeat_days??1)+'">')+
         (plan.id?field("Przesunięcia: poprzednia godzina | nowa godzina, po jednym na wiersz",'<textarea name="replacements" rows="2"></textarea>')+
-          '<label><input type="checkbox" name="accept_new_times"> Niesparowane nowe terminy to dodatkowe dawki</label>':"")+
+          '<label><input type="checkbox" name="accept_new_times"> Niesparowane nowe terminy to dodatkowe dawki</label>'+
+          '<label><input type="checkbox" name="accept_elapsed_replacements"> Minione przesunięcia od następnego dnia</label>':"")+
         field("Tryb",select("mode",{scheduled:"Planowy",as_needed:"Doraźny"},plan.mode))+
         field("Stan",select("status",{active:"Aktywny",suspended:"Zawieszony",ended:"Zakończony"},plan.status)),async data=>{
         await mutate("write_medication_schedule",schedule.revision,{...(plan.id?{id:plan.id}:{}),schedule:{medication_id:data.get("medication_id"),start:data.get("start"),
           ...(data.get("end")?{end:data.get("end")}:{ }),mode:data.get("mode"),status:data.get("status"),
-          ...(plan.id?{accept_new_times:data.has("accept_new_times"),replacements:String(data.get("replacements")??"").split("\n").filter(x=>x.trim()).map(line=>{
+          ...(plan.id?{accept_new_times:data.has("accept_new_times"),accept_elapsed_replacements:data.has("accept_elapsed_replacements"),replacements:String(data.get("replacements")??"").split("\n").filter(x=>x.trim()).map(line=>{
             const [from,to]=line.split("|").map(x=>x.trim());return {from,to};
           })}:{}),
           repeat_days:Number(data.get("repeat_days")||1),weekdays:String(data.get("weekdays")).split(",").filter(x=>x.trim()).map(Number),
