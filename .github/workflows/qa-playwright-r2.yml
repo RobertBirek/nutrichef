@@ -1,0 +1,47 @@
+name: NC-INFRA-002 R2A dependency bootstrap
+on:
+  push:
+    branches:
+      - infra/qa-playwright-r2
+    paths:
+      - '.github/workflows/qa-playwright-r2.yml'
+permissions:
+  contents: read
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 0458911a8eb836619258b1333562adc93c5ac730
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Generate exact public dependency lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd qa
+          npm view @playwright/test@1.65.2 version engines --json --registry=https://registry.npmjs.org/
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { createHash } from 'node:crypto';
+          const raw=readFileSync('package-lock.json');
+          const m=JSON.parse(raw);
+          assert.equal(m.packages[''].devDependencies['@playwright/test'],'1.65.2');
+          assert.equal(m.packages['node_modules/@playwright/test'].version,'1.65.2');
+          assert.equal(m.packages['node_modules/playwright'].version,'1.65.2');
+          assert.equal(m.packages['node_modules/playwright-core'].version,'1.65.2');
+          for(const [path,p] of Object.entries(m.packages)) {
+            if(!path) continue;
+            assert.match(path,/^node_modules\/(?:@playwright\/test|playwright|playwright-core|fsevents)$/);
+            assert.ok(p.resolved.startsWith('https://registry.npmjs.org/'));
+            assert.match(p.integrity,/^sha512-/);
+          }
+          console.log('R2A_LOCK_SHA256='+createHash('sha256').update(raw).digest('hex'));
+          console.log('R2A_LOCK_BASE64='+raw.toString('base64'));
+          EOF
