@@ -1,0 +1,247 @@
+name: NC-INFRA-002 R2A-R3 functional touch matrix
+on:
+  push:
+    branches:
+      - infra/qa-playwright-r2a-r3
+    paths:
+      - '.github/workflows/qa-playwright-r2a-r3.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CI: 'true'
+      TZ: Europe/Warsaw
+      NO_COLOR: '1'
+      FORCE_COLOR: '0'
+      EXPECTED_SHA: 0efd51e16773b8c1b40596fd8f3d9b492ac055ba
+      EXPECTED_TREE: e5f75d3bc39fd7098e2126c4bd924188351d0b40
+    steps:
+      - name: Checkout approved QA harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 0efd51e16773b8c1b40596fd8f3d9b492ac055ba
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify source and dependency provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(node --version)" = 'v24.22.3'
+          git diff --quiet
+          git diff --cached --quiet
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "WORKFLOW_SHA=$GITHUB_SHA"
+          echo "RUN_ID=$GITHUB_RUN_ID"
+          echo "RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          node --version
+          npm --version
+          uname -srm
+          node qa/scripts/verify-source.mjs
+      - name: Install locked Playwright and official browsers
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(mktemp "$RUNNER_TEMP/nc-install.XXXXXXXX")"
+          chmod 600 "$raw"
+          trap 'rm -f -- "$raw"' EXIT
+          if ! npm ci --prefix qa --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=DEPENDENCY_FAILURE'; exit 1
+          fi
+          test "$(node -p "require('./qa/node_modules/@playwright/test/package.json').version")" = '1.65.2'
+          if ! node qa/node_modules/@playwright/test/cli.js install --with-deps chromium webkit firefox >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=BROWSER_OR_SYSTEM_DEPENDENCY_FAILURE'; exit 1
+          fi
+          echo 'R2A_INSTALL=PASS'
+          node qa/node_modules/@playwright/test/cli.js --version
+      - name: Execute isolated contract gates and full six-project smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/nc-r2a.XXXXXXXX")"
+          chmod 700 "$tmp"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat >"$tmp/run.sh" <<'EOF'
+          set -euo pipefail
+          if [ "$(id -u)" -eq 0 ]; then exit 90; fi
+          test "$(ip -o link show | wc -l)" -eq 1
+          test -z "$(ip route show)"
+          test -z "$(ip -6 route show default)"
+          echo 'R2A_NETWORK_NAMESPACE=LOOPBACK_ONLY'
+          if ! npm run build >"$QA_TEMP/build.log" 2>&1; then
+            echo 'R2A_BUILD=FAIL'; exit 1
+          fi
+          echo 'R2A_BUILD=PASS'
+          node --input-type=module -e 'import {createHash} from "node:crypto"; import {readFileSync} from "node:fs"; console.log("DIST_SHA256="+createHash("sha256").update(readFileSync("dist/server/index.js")).digest("hex"))'
+          set +e
+          node --test --test-reporter=tap qa/scripts/touch-contract.test.mjs >"$QA_TEMP/gate.log" 2>&1
+          gate_rc=$?
+          set -e
+          echo "R2AR3_GATE_EXIT=$gate_rc"
+          node --input-type=module <<'UNIT'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          const s=readFileSync(process.env.QA_TEMP+'/gate.log','utf8');
+          for(const [key,expected] of [['tests',22],['pass',22],['fail',0],['cancelled',0],['skipped',0],['todo',0]]){
+            const matches=[...s.matchAll(new RegExp('^# '+key+' (\\d+) --config qa/playwright.config.mjs >"$QA_TEMP/browser.log" 2>&1
+          rc=$?
+          set -e
+          echo "R2A_PLAYWRIGHT_EXIT=$rc"
+          export QA_PLAYWRIGHT_EXIT="$rc"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const projects={
+            'chromium-mobile':[390,844,3,true],'webkit-mobile':[390,844,3,true],
+            'chromium-tablet':[768,1024,2,true],'chromium-desktop':[1440,900,1,false],
+            'webkit-desktop':[1440,900,1,false],'firefox-desktop':[1440,900,1,false]
+          };
+          const safe=(v,re)=>typeof v==='string'&&re.test(v)?v:'UNKNOWN';
+          const num=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=10000?v:'UNKNOWN';
+          try{
+            const r=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
+            assert.equal(r.schemaVersion,3);assert.equal(r.suite,'R2A-R3-SMOKE');assert.equal(r.expected,6);
+            const seen=new Set();let passed=0,touchPassed=0;
+            for(const row of r.rows){
+              assert.ok(Object.hasOwn(projects,row.project));assert.ok(!seen.has(row.project));seen.add(row.project);
+              assert.ok(['PASS','FAIL','SKIP'].includes(row.status));
+              const [w,h,dpr,touch]=projects[row.project];
+              const d=row.diagnostic||{},m=d.metrics||{};
+              console.log('R2AR3_PROJECT='+row.project+' '+row.status+' engine='+safe(row.engineStatus,/^(passed|failed|timedOut|skipped|interrupted)$/)+' checkpoint='+safe(d.failure,/^(NONE|UNKNOWN|[A-Z_]{1,40})$/)+' browser='+safe(d.version,/^\d{1,5}(?:\.\d{1,6}){1,3}$/)+' viewport='+num(m.width)+'x'+num(m.height)+' dpr='+num(m.dpr)+' maxTouchPoints='+num(m.touch)+' touch='+safe(row.touchStatus,/^(POSITIVE|WEBKIT_27_2_METADATA_MISMATCH|NOT_APPLICABLE|FAIL_OR_UNKNOWN)$/)+' cleanup='+safe(d.cleanup,/^(PASS|FAIL|NOT_STARTED)$/));
+              if(row.status==='PASS'){
+                assert.equal(row.engineStatus,'passed');assert.equal(row.gate,true);
+                assert.equal(d.checkpoint,'BODY_COMPLETE');assert.equal(d.failure,'NONE');assert.equal(d.cleanup,'PASS');
+                assert.deepEqual([m.width,m.height,m.screenWidth,m.screenHeight,m.dpr],[w,h,w,h,dpr]);
+                assert.equal(m.topLevel,true);assert.equal(m.timezone,'WARSAW');assert.equal(m.language,'PL_PL');
+                assert.match(d.version,/^\d+(?:\.\d+){1,3}$/);
+                if(touch){
+                  if(row.project==='webkit-mobile'&&m.touch===0){
+                    assert.equal(d.version,'27.2');assert.equal(row.touchStatus,'WEBKIT_27_2_METADATA_MISMATCH');
+                  }else{
+                    assert.ok(m.touch>0);assert.equal(row.touchStatus,'POSITIVE');
+                  }
+                  touchPassed++;
+                }else assert.equal(row.touchStatus,'NOT_APPLICABLE');
+                passed++;
+              }
+            }
+            console.log('R2AR3_PROJECTS_EXECUTED='+seen.size);
+            console.log('R2AR3_PROJECTS_PASS='+passed);
+            console.log('R2AR3_TOUCH_PROJECTS_PASS='+touchPassed);
+            assert.equal(r.passed,passed);
+            assert.equal(seen.size,6);assert.equal(passed,6);assert.equal(touchPassed,3);assert.equal(r.status,'PASS');
+            assert.equal(Number(process.env.QA_PLAYWRIGHT_EXIT),0);
+            console.log('R2AR3_REPORT=PASS');
+          }catch{console.log('R2AR3_REPORT=FAIL_OR_MISSING');process.exitCode=1;}
+          JS
+          test "$rc" -eq 0
+          EOF
+          # GitHub-hosted runner: separate network namespace, no network interfaces except loopback.
+          # The approved local smoke executes without root privileges or inherited credentials.
+          if ! sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups -- env -i HOME="$3" PATH="$4" TZ=Europe/Warsaw CI=true NO_COLOR=1 FORCE_COLOR=0 QA_TEMP="$5" QA_REPORT_PATH="$5/report.json" QA_OUTPUT_DIR="$5/results" bash "$5/run.sh"
+          ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$tmp"; then
+            echo 'R2A_ISOLATED_RUN=FAIL_OR_BLOCKED'; exit 1
+          fi
+          echo 'R2A_ISOLATED_RUN=PASS'
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          echo 'TRACKED_SOURCE=UNCHANGED'
+,'gm'))];
+            assert.equal(matches.length,1);const value=Number(matches[0][1]);
+            console.log('R2AR3_GATE_'+key.toUpperCase()+'='+value);assert.equal(value,expected);
+          }
+          UNIT
+          test "$gate_rc" -eq 0
+          set +e
+          node qa/node_modules/@playwright/test/cli.js test --config qa/playwright.config.mjs >"$QA_TEMP/browser.log" 2>&1
+          rc=$?
+          set -e
+          echo "R2A_PLAYWRIGHT_EXIT=$rc"
+          export QA_PLAYWRIGHT_EXIT="$rc"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const projects={
+            'chromium-mobile':[390,844,3,true],'webkit-mobile':[390,844,3,true],
+            'chromium-tablet':[768,1024,2,true],'chromium-desktop':[1440,900,1,false],
+            'webkit-desktop':[1440,900,1,false],'firefox-desktop':[1440,900,1,false]
+          };
+          const safe=(v,re)=>typeof v==='string'&&re.test(v)?v:'UNKNOWN';
+          const num=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=10000?v:'UNKNOWN';
+          try{
+            const r=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
+            assert.equal(r.schemaVersion,3);assert.equal(r.suite,'R2A-R3-SMOKE');assert.equal(r.expected,6);
+            const seen=new Set();let passed=0,touchPassed=0;
+            for(const row of r.rows){
+              assert.ok(Object.hasOwn(projects,row.project));assert.ok(!seen.has(row.project));seen.add(row.project);
+              assert.ok(['PASS','FAIL','SKIP'].includes(row.status));
+              const [w,h,dpr,touch]=projects[row.project];
+              const d=row.diagnostic||{},m=d.metrics||{};
+              console.log('R2AR3_PROJECT='+row.project+' '+row.status+' engine='+safe(row.engineStatus,/^(passed|failed|timedOut|skipped|interrupted)$/)+' checkpoint='+safe(d.failure,/^(NONE|UNKNOWN|[A-Z_]{1,40})$/)+' browser='+safe(d.version,/^\d{1,5}(?:\.\d{1,6}){1,3}$/)+' viewport='+num(m.width)+'x'+num(m.height)+' dpr='+num(m.dpr)+' maxTouchPoints='+num(m.touch)+' touch='+safe(row.touchStatus,/^(POSITIVE|WEBKIT_27_2_METADATA_MISMATCH|NOT_APPLICABLE|FAIL_OR_UNKNOWN)$/)+' cleanup='+safe(d.cleanup,/^(PASS|FAIL|NOT_STARTED)$/));
+              if(row.status==='PASS'){
+                assert.equal(row.engineStatus,'passed');assert.equal(row.gate,true);
+                assert.equal(d.checkpoint,'BODY_COMPLETE');assert.equal(d.failure,'NONE');assert.equal(d.cleanup,'PASS');
+                assert.deepEqual([m.width,m.height,m.screenWidth,m.screenHeight,m.dpr],[w,h,w,h,dpr]);
+                assert.equal(m.topLevel,true);assert.equal(m.timezone,'WARSAW');assert.equal(m.language,'PL_PL');
+                assert.match(d.version,/^\d+(?:\.\d+){1,3}$/);
+                if(touch){
+                  if(row.project==='webkit-mobile'&&m.touch===0){
+                    assert.equal(d.version,'27.2');assert.equal(row.touchStatus,'WEBKIT_27_2_METADATA_MISMATCH');
+                  }else{
+                    assert.ok(m.touch>0);assert.equal(row.touchStatus,'POSITIVE');
+                  }
+                  touchPassed++;
+                }else assert.equal(row.touchStatus,'NOT_APPLICABLE');
+                passed++;
+              }
+            }
+            console.log('R2AR3_PROJECTS_EXECUTED='+seen.size);
+            console.log('R2AR3_PROJECTS_PASS='+passed);
+            console.log('R2AR3_TOUCH_PROJECTS_PASS='+touchPassed);
+            assert.equal(r.passed,passed);
+            assert.equal(seen.size,6);assert.equal(passed,6);assert.equal(touchPassed,3);assert.equal(r.status,'PASS');
+            assert.equal(Number(process.env.QA_PLAYWRIGHT_EXIT),0);
+            console.log('R2AR3_REPORT=PASS');
+          }catch{console.log('R2AR3_REPORT=FAIL_OR_MISSING');process.exitCode=1;}
+          JS
+          test "$rc" -eq 0
+          EOF
+          # GitHub-hosted runner: separate network namespace, no network interfaces except loopback.
+          # The approved local smoke executes without root privileges or inherited credentials.
+          if ! sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups -- env -i HOME="$3" PATH="$4" TZ=Europe/Warsaw CI=true NO_COLOR=1 FORCE_COLOR=0 QA_TEMP="$5" QA_REPORT_PATH="$5/report.json" QA_OUTPUT_DIR="$5/results" bash "$5/run.sh"
+          ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$tmp"; then
+            echo 'R2A_ISOLATED_RUN=FAIL_OR_BLOCKED'; exit 1
+          fi
+          echo 'R2A_ISOLATED_RUN=PASS'
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          echo 'TRACKED_SOURCE=UNCHANGED'
