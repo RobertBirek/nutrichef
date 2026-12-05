@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "sources": [
+    {
+      "issue": 2,
+      "version": "2.41.4",
+      "commit": "219a205fd89e8da1b5ded34618a1a0e4ffd21de1",
+      "tree": "23e01e65001b52a807879c6dec7d04a40a69f809",
+      "journalSha256": "a5c9b726a91c185647619fd803dc83360ddb8fd3eb698f12c01f760b63827140",
+      "entryCount": 5
+    },
+    {
+      "issue": 7,
+      "version": "2.42.1",
+      "commit": "c76f0df8b5318f8131d7ae76138ac509856c852b",
+      "tree": "79b9142cef420d6d3972edcb607763955f2bb87f",
+      "journalSha256": "65eb21a0e20be0d749720ef5e48ba118e5111d2ea979fb4bed2e2b2c6021952e",
+      "entryCount": 6
+    },
+    {
+      "issue": 8,
+      "version": "2.43.3",
+      "commit": "cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86",
+      "tree": "451847eba2bdca5a7871a24c5f7a2cd32fa1ac52",
+      "journalSha256": "5782b5bf2b68a4dfd0717bb8f276508b67507cdcad9229a759e86aa3fcad75a0",
+      "entryCount": 7
+    }
+  ],
+  "migrations": [
+    {
+      "path": "0000_nutrichef_weeks.sql",
+      "sha256": "79a3d7bae65e03e01cc7a4f643cc4d406650ad76c015bd3b2f429a3ab373326b",
+      "sourceIssue": 2
+    },
+    {
+      "path": "0001_nutrichef_registry.sql",
+      "sha256": "0a2127dee854f29f5ab6f4a11de3a74f7032b74ec2b278782fdd89d74ee4cc2c",
+      "sourceIssue": 2
+    },
+    {
+      "path": "0002_nutrichef_history.sql",
+      "sha256": "45f5e8a43d30f22eeb95787f982d7b3d8cb4167fbc88aef673d259c7e60cf614",
+      "sourceIssue": 2
+    },
+    {
+      "path": "0003_nutrichef_plan_runs.sql",
+      "sha256": "330034a77823fcc91bd6a7f450dcd474b9d9d8a85b4816588b7bd365a8b17cf0",
+      "sourceIssue": 2
+    },
+    {
+      "path": "0004_nutrichef_recipe_versions.sql",
+      "sha256": "2156f887651c933468fe3875d08ac178ed9846f0bd7b0f3d036aee635d910319",
+      "sourceIssue": 2
+    },
+    {
+      "path": "0005_nutrichef_hydration.sql",
+      "sha256": "f6edc0495fdd1cda9180d7c82899fa24ba567001f15e8d660fab97eed06cc30d",
+      "sourceIssue": 7
+    },
+    {
+      "path": "0006_nutrichef_medications.sql",
+      "sha256": "7e4a59033c31b6eff9fbe5a55a54d5ec7add64f8929b0cf8f2a38f235fc30566",
+      "sourceIssue": 8
+    }
+  ],
+  "journal": {
+    "path": "meta/_journal.json",
+    "sha256": "5782b5bf2b68a4dfd0717bb8f276508b67507cdcad9229a759e86aa3fcad75a0",
+    "value": {
+      "version": "7",
+      "dialect": "sqlite",
+      "entries": [
+        {
+          "idx": 0,
+          "version": "6",
+          "when": 1796046000000,
+          "tag": "0000_nutrichef_weeks",
+          "breakpoints": true
+        },
+        {
+          "idx": 1,
+          "version": "6",
+          "when": 1796046000001,
+          "tag": "0001_nutrichef_registry",
+          "breakpoints": true
+        },
+        {
+          "idx": 2,
+          "version": "6",
+          "when": 1796100000000,
+          "tag": "0002_nutrichef_history",
+          "breakpoints": true
+        },
+        {
+          "idx": 3,
+          "version": "6",
+          "when": 1796100000001,
+          "tag": "0003_nutrichef_plan_runs",
+          "breakpoints": true
+        },
+        {
+          "idx": 4,
+          "version": "6",
+          "when": 1796100000002,
+          "tag": "0004_nutrichef_recipe_versions",
+          "breakpoints": true
+        },
+        {
+          "idx": 5,
+          "version": "6",
+          "when": 1796100000003,
+          "tag": "0005_nutrichef_hydration",
+          "breakpoints": true
+        },
+        {
+          "idx": 6,
+          "version": "6",
+          "when": 1796100000004,
+          "tag": "0006_nutrichef_medications",
+          "breakpoints": true
+        }
+      ]
+    }
+  }
+}
