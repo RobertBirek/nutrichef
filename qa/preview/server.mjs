@@ -1,0 +1,50 @@
+// R2A only: local test adapter, not production authentication.
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { testDatabase } from '../../tests/database.mjs';
+import { verifyMigrationIntegrity } from '../../tests/migration-integrity.mjs';
+import worker from '../../dist/server/index.js';
+
+const unauthenticated=process.argv.includes('--no-auth');
+const owner='qa-synthetic-'+randomUUID();
+const sqlite=new DatabaseSync(':memory:');
+verifyMigrationIntegrity();
+const env=testDatabase(()=>{},sqlite);
+for(const name of ['0005_nutrichef_hydration.sql','0006_nutrichef_medications.sql']){
+  sqlite.exec(readFileSync(new URL('../../drizzle/'+name,import.meta.url),'utf8'));
+}
+let blockedFetches=0;
+globalThis.fetch=async()=>{blockedFetches++;throw new Error('QA_EXTERNAL_FETCH_DENIED');};
+let stopping=false;
+const server=createServer(async(req,res)=>{
+  const reply=(status,message)=>res.writeHead(status,{'content-type':'text/plain; charset=utf-8','cache-control':'no-store'}).end(message);
+  try{
+    const origin='http://127.0.0.1:'+server.address().port;
+    if(req.headers.host!=='127.0.0.1:'+server.address().port) return reply(403,'QA_HOST_DENIED');
+    if(!['GET','HEAD'].includes(req.method) && req.headers.origin && req.headers.origin!==origin) return reply(403,'QA_ORIGIN_DENIED');
+    if(!req.url?.startsWith('/')||req.url.startsWith('//')) return reply(400,'QA_PATH_DENIED');
+    if(req.url==='/__qa_ready'&&req.method==='GET'){
+      return res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'}).end(JSON.stringify({ready:true,blockedFetches}));
+    }
+    const parts=[];let size=0;
+    for await(const part of req){size+=part.length;if(size>1024*1024)return reply(413,'QA_BODY_LIMIT');parts.push(part);}
+    const headers=new Headers(req.headers);
+    headers.delete('oai-authenticated-user-id');
+    if(!unauthenticated)headers.set('oai-authenticated-user-id',owner);
+    const result=await worker.fetch(new Request(origin+req.url,{method:req.method,headers,body:parts.length?Buffer.concat(parts):undefined}),env);
+    res.writeHead(result.status,Object.fromEntries(result.headers));
+    res.end(Buffer.from(await result.arrayBuffer()));
+  }catch{if(!res.headersSent)reply(500,'QA_PREVIEW_ERROR');else res.destroy();}
+});
+server.on('error',()=>{process.exitCode=1;});
+server.listen(0,'127.0.0.1',()=>{if(process.send)process.send({type:'ready',port:server.address().port});});
+const stop=()=>{
+  if(stopping)return;stopping=true;
+  server.close(()=>{sqlite.close();process.exit(0);});
+  server.closeAllConnections();
+};
+process.on('SIGTERM',stop);
+process.on('SIGINT',stop);
+process.on('disconnect',stop);
