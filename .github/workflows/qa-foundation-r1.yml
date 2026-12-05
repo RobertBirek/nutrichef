@@ -1,0 +1,109 @@
+name: NC-INFRA-002 R1 baseline regression
+on:
+  push:
+    branches:
+      - infra/qa-foundation-r1
+    paths:
+      - '.github/workflows/qa-foundation-r1.yml'
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      TZ: Europe/Warsaw
+      NO_COLOR: '1'
+      FORCE_COLOR: '0'
+      EXPECTED_SHA: cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86
+      EXPECTED_TREE: 451847eba2bdca5a7871a24c5f7a2cd32fa1ac52
+    steps:
+      - name: Checkout approved baseline
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify source and environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(node -p "require('./package.json').version")" = '2.43.3'
+          test "$(node --version)" = 'v24.22.3'
+          git diff --quiet
+          git diff --cached --quiet
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "WORKFLOW_SHA=$GITHUB_SHA"
+          echo 'APP_VERSION=2.43.3'
+          node --version
+          npm --version
+          uname -srm
+          if git cat-file -e 'a8461a4b87af04b523907db75b9e5fc66ea3a689^{commit}' 2>/dev/null; then
+            echo 'RECOVERY_REFERENCE=AVAILABLE'
+          else
+            echo 'RECOVERY_REFERENCE=MISSING'
+          fi
+      - name: Complete original regression and sanitized counts
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(mktemp "$RUNNER_TEMP/nc-r1.XXXXXXXX")"
+          chmod 600 "$raw"
+          trap 'rm -f -- "$raw"' EXIT
+          unset NC004_REPORT_EXAMPLES NC42_EXAMPLES
+          set +e
+          npm test >"$raw" 2>&1
+          rc=$?
+          set -e
+          echo "NPM_TEST_EXIT=$rc"
+          export NC_TEST_LOG="$raw" NC_TEST_EXIT="$rc"
+          node --input-type=module <<'EOF'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          const data = readFileSync(process.env.NC_TEST_LOG, 'utf8');
+          const counts = {};
+          for (const key of ['tests','pass','fail','cancelled','skipped','todo']) {
+            const regex = new RegExp('^\\s*(?:ℹ\\s+|#\\s+)' + key + '\\s+(\\d+)\\s*$', 'gm');
+            const matches = [...data.matchAll(regex)];
+            if (matches.length !== 1) {
+              console.log('REPORT_STATUS=MISSING_OR_AMBIGUOUS');
+              process.exit(1);
+            }
+            counts[key] = Number(matches[0][1]);
+          }
+          if (Object.values(counts).some(n => !Number.isSafeInteger(n) || n < 0) ||
+              counts.tests !== counts.pass + counts.fail + counts.cancelled + counts.skipped + counts.todo) {
+            console.log('REPORT_STATUS=INCONSISTENT');
+            process.exit(1);
+          }
+          const rc = Number(process.env.NC_TEST_EXIT);
+          const result = rc === 0 && counts.tests === 124 && counts.pass === 124 &&
+            counts.fail === 0 && counts.cancelled === 0 && counts.skipped === 0 && counts.todo === 0;
+          for (const [k,v] of Object.entries(counts)) console.log('NC_' + k.toUpperCase() + '=' + v);
+          console.log('REPORT_STATUS=PARSED');
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+            '## NC-INFRA-002 R1 baseline regression\n\n' +
+            '| Metric | Value |\n|---|---:|\n' +
+            Object.entries(counts).map(([k,v]) => '| '+k+' | '+v+' |').join('\n') +
+            '\n| npm test exit | '+rc+' |\n\n' +
+            'Source: cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86 (2.43.3).\n' +
+            'Synthetic data only. Raw logs withheld.\n');
+          if (!result) process.exitCode = 1;
+          EOF
+          test "$rc" -eq 0
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          echo 'TRACKED_SOURCE=UNCHANGED'
