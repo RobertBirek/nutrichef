@@ -1,0 +1,200 @@
+name: NC-INFRA-002 R2B isolated E2E matrix
+on:
+  push:
+    branches:
+      - infra/qa-playwright-r2b
+    paths:
+      - '.github/workflows/qa-playwright-r2b.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      APP_SHA: cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86
+      APP_TREE: 451847eba2bdca5a7871a24c5f7a2cd32fa1ac52
+      CI: 'true'
+      TZ: Europe/Warsaw
+      NO_COLOR: '1'
+      FORCE_COLOR: '0'
+      EXPECTED_SHA: 47d562f25bb227a9ab13b0df058fc40455cb6a2b
+      EXPECTED_TREE: 6218d524df31f4e58333d20e6a367e3a18ffcfbb
+    steps:
+      - name: Checkout approved QA harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 47d562f25bb227a9ab13b0df058fc40455cb6a2b
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify source and dependency provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(node --version)" = 'v24.22.3'
+          git diff --quiet
+          git diff --cached --quiet
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "WORKFLOW_SHA=$GITHUB_SHA"
+          echo "RUN_ID=$GITHUB_RUN_ID"
+          echo "RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          node --version
+          npm --version
+          uname -srm
+          test "$(npm --version)" = '11.19.1'
+          test "$(git rev-parse "$APP_SHA^{tree}")" = "$APP_TREE"
+          echo "APP_SHA=$APP_SHA"
+          echo "APP_TREE=$APP_TREE"
+          QA_SUITE=R2B node qa/scripts/verify-source.mjs
+      - name: Install locked Playwright and official browsers
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(mktemp "$RUNNER_TEMP/nc-install.XXXXXXXX")"
+          chmod 600 "$raw"
+          trap 'rm -f -- "$raw"' EXIT
+          if ! npm ci --prefix qa --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=DEPENDENCY_FAILURE'; exit 1
+          fi
+          test "$(node -p "require('./qa/node_modules/@playwright/test/package.json').version")" = '1.65.2'
+          if ! node qa/node_modules/@playwright/test/cli.js install --with-deps chromium webkit firefox >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=BROWSER_OR_SYSTEM_DEPENDENCY_FAILURE'; exit 1
+          fi
+          echo 'R2A_INSTALL=PASS'
+          node qa/node_modules/@playwright/test/cli.js --version
+      - name: Run regression, browser suites and report gates in isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/nc-r2b.XXXXXXXX")"
+          chmod 700 "$tmp"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat >"$tmp/run.sh" <<'EOF'
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          test "$(ip -o link show | wc -l)" -eq 1
+          test -z "$(ip route show)"
+          test -z "$(ip -6 route show default)"
+          echo 'R2B_NETWORK_NAMESPACE=LOOPBACK_ONLY'
+          result=0
+          run_node() {
+            local label="$1" count="$2" rc=0
+            shift 2
+            "$@" >"$QA_TEMP/$label.log" 2>&1 || rc=$?
+            echo "R2B_${label}_EXIT=$rc"
+            if ! node --input-type=module - "$label" "$count" <<'COUNT'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          const [label,count]=process.argv.slice(2);
+          const input=readFileSync(process.env.QA_TEMP+'/'+label+'.log','utf8');
+          for(const [key,n] of [['tests',Number(count)],['pass',Number(count)],['fail',0],['cancelled',0],['skipped',0],['todo',0]]){
+            const matches=[...input.matchAll(new RegExp('^(?:# |ℹ )'+key+' (\\d+)$','gm'))];
+            const valid=matches.length===1;
+            console.log('R2B_'+label+'_'+key.toUpperCase()+'='+(valid?Number(matches[0][1]):'UNKNOWN'));
+            assert.ok(valid);assert.equal(Number(matches[0][1]),n);
+          }
+          COUNT
+            then result=1; fi
+            if [ "$rc" -ne 0 ]; then result=1; fi
+          }
+          run_node REGRESSION 136 npm test
+          if [ ! -f dist/server/index.js ]; then echo 'R2B_BUILD=FAIL_OR_MISSING'; exit 1; fi
+          sha256sum dist/server/index.js | awk '{print "DIST_SHA256="$1}'
+          run_node TOUCH_CONTRACT 22 node --test --test-reporter=tap qa/scripts/touch-contract.test.mjs
+          (
+          export QA_REPORT_PATH="$QA_TEMP/smoke.json"
+          set +e
+          node qa/node_modules/@playwright/test/cli.js test --config qa/playwright.config.mjs >"$QA_TEMP/browser.log" 2>&1
+          rc=$?
+          set -e
+          echo "R2A_PLAYWRIGHT_EXIT=$rc"
+          export QA_PLAYWRIGHT_EXIT="$rc"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const projects={
+            'chromium-mobile':[390,844,3,true],'webkit-mobile':[390,844,3,true],
+            'chromium-tablet':[768,1024,2,true],'chromium-desktop':[1440,900,1,false],
+            'webkit-desktop':[1440,900,1,false],'firefox-desktop':[1440,900,1,false]
+          };
+          const safe=(v,re)=>typeof v==='string'&&re.test(v)?v:'UNKNOWN';
+          const num=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=10000?v:'UNKNOWN';
+          try{
+            const r=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
+            assert.equal(r.schemaVersion,3);assert.equal(r.suite,'R2A-R3-SMOKE');assert.equal(r.expected,6);
+            const seen=new Set();let passed=0,touchPassed=0;
+            for(const row of r.rows){
+              assert.ok(Object.hasOwn(projects,row.project));assert.ok(!seen.has(row.project));seen.add(row.project);
+              assert.ok(['PASS','FAIL','SKIP'].includes(row.status));
+              const [w,h,dpr,touch]=projects[row.project];
+              const d=row.diagnostic||{},m=d.metrics||{};
+              console.log('R2AR3_PROJECT='+row.project+' '+row.status+' engine='+safe(row.engineStatus,/^(passed|failed|timedOut|skipped|interrupted)$/)+' checkpoint='+safe(d.failure,/^(NONE|UNKNOWN|[A-Z_]{1,40})$/)+' browser='+safe(d.version,/^\d{1,5}(?:\.\d{1,6}){1,3}$/)+' viewport='+num(m.width)+'x'+num(m.height)+' dpr='+num(m.dpr)+' maxTouchPoints='+num(m.touch)+' touch='+safe(row.touchStatus,/^(POSITIVE|WEBKIT_27_2_METADATA_MISMATCH|NOT_APPLICABLE|FAIL_OR_UNKNOWN)$/)+' cleanup='+safe(d.cleanup,/^(PASS|FAIL|NOT_STARTED)$/));
+              if(row.status==='PASS'){
+                assert.equal(row.engineStatus,'passed');assert.equal(row.gate,true);
+                assert.equal(d.checkpoint,'BODY_COMPLETE');assert.equal(d.failure,'NONE');assert.equal(d.cleanup,'PASS');
+                assert.deepEqual([m.width,m.height,m.screenWidth,m.screenHeight,m.dpr],[w,h,w,h,dpr]);
+                assert.equal(m.topLevel,true);assert.equal(m.timezone,'WARSAW');assert.equal(m.language,'PL_PL');
+                assert.match(d.version,/^\d+(?:\.\d+){1,3}$/);
+                if(touch){
+                  if(row.project==='webkit-mobile'&&m.touch===0){
+                    assert.equal(d.version,'27.2');assert.equal(row.touchStatus,'WEBKIT_27_2_METADATA_MISMATCH');
+                  }else{
+                    assert.ok(m.touch>0);assert.equal(row.touchStatus,'POSITIVE');
+                  }
+                  touchPassed++;
+                }else assert.equal(row.touchStatus,'NOT_APPLICABLE');
+                passed++;
+              }
+            }
+            console.log('R2AR3_PROJECTS_EXECUTED='+seen.size);
+            console.log('R2AR3_PROJECTS_PASS='+passed);
+            console.log('R2AR3_TOUCH_PROJECTS_PASS='+touchPassed);
+            assert.equal(r.passed,passed);
+            assert.equal(seen.size,6);assert.equal(passed,6);assert.equal(touchPassed,3);assert.equal(r.status,'PASS');
+            assert.equal(Number(process.env.QA_PLAYWRIGHT_EXIT),0);
+            console.log('R2AR3_REPORT=PASS');
+          }catch{console.log('R2AR3_REPORT=FAIL_OR_MISSING');process.exitCode=1;}
+          JS
+          report_rc=$?
+          test "$rc" -eq 0 && test "$report_rc" -eq 0
+          ) || result=1
+          node qa/scripts/verify-report.mjs unit >"$QA_TEMP/reporter-unit.log" 2>&1 && echo 'R2B_REPORTER_UNIT=PASS' || { echo 'R2B_REPORTER_UNIT=FAIL'; result=1; }
+          run_browser() {
+            local kind="$1" rc=0
+            shift
+            export QA_REPORT_PATH="$QA_TEMP/$kind.json"
+            QA_SUITE=R2B node qa/node_modules/@playwright/test/cli.js test --config qa/playwright.config.mjs "$@" >"$QA_TEMP/$kind.log" 2>&1 || rc=$?
+            echo "R2B_${kind}_EXIT=$rc"
+            if ! node qa/scripts/verify-report.mjs "$kind" "$rc"; then result=1; fi
+          }
+          run_browser matrix
+          export QA_FORCE_FAILURE=1
+          run_browser negative --project chromium-desktop --grep '\bF01$'
+          unset QA_FORCE_FAILURE
+          exit "$result"
+          EOF
+          if ! sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups -- env -i HOME="$3" PATH="$4" TZ=Europe/Warsaw CI=true NO_COLOR=1 FORCE_COLOR=0 QA_TEMP="$5" QA_OUTPUT_DIR="$5/results" bash "$5/run.sh"
+          ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$tmp"; then
+            echo 'R2B_ISOLATED_RUN=FAIL_OR_BLOCKED'; exit 1
+          fi
+          echo 'R2B_ISOLATED_RUN=PASS'
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          echo 'TRACKED_SOURCE=UNCHANGED'
