@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
-const allowed=new Set(['webkit-mobile']);
-const checkpoints=new Set(["NONE","UNKNOWN","ENTRY","CLEANUP","REPORTER_GATE","PREVIEW_START","ROUTE_SETUP","HOST_GUARD","ORIGIN_REQUEST","ORIGIN_GUARD","REGISTRY_REQUEST","REGISTRY_STATUS","REGISTRY_JSON","EMPTY_PRODUCTS","EMPTY_STOCKS","NAVIGATE","TITLE","LANG_ATTRIBUTE","SYNC_STATUS","VIEW_VISIBLE","API_RESPONSES","MEASURE_VIEWPORT","VIEWPORT_CONFIG","INNER_WIDTH","INNER_HEIGHT","SCREEN_WIDTH","SCREEN_HEIGHT","DPR","TOP_LEVEL","TIMEZONE","LANGUAGE","VISUAL_WIDTH","VISUAL_HEIGHT","TOUCH","DESKTOP_NAV","DESKTOP_BOTTOM_HIDDEN","MOBILE_NAV","MOBILE_SIDE_HIDDEN","NO_UNEXPECTED_NETWORK","NO_PAGE_ERRORS","NO_HTTP_ERRORS","EXTERNAL_PROBE","EXTERNAL_REJECTED","EXTERNAL_COUNT","SERVER_FETCH_COUNT","BROWSER_VERSION","VERSION_FORMAT","SUCCESS_ANNOTATION","BODY_COMPLETE"]);
+const allowed=new Set(['chromium-mobile','webkit-mobile','chromium-tablet','chromium-desktop','webkit-desktop','firefox-desktop']);
+const touchProjects=new Set(['chromium-mobile','webkit-mobile','chromium-tablet']);
+const checkpoints=new Set(["NONE","UNKNOWN","ENTRY","CLEANUP","REPORTER_GATE","PREVIEW_START","ROUTE_SETUP","HOST_GUARD","ORIGIN_REQUEST","ORIGIN_GUARD","REGISTRY_REQUEST","REGISTRY_STATUS","REGISTRY_JSON","EMPTY_PRODUCTS","EMPTY_STOCKS","NAVIGATE","TITLE","LANG_ATTRIBUTE","SYNC_STATUS","VIEW_VISIBLE","API_RESPONSES","MEASURE_VIEWPORT","VIEWPORT_CONFIG","INNER_WIDTH","INNER_HEIGHT","SCREEN_WIDTH","SCREEN_HEIGHT","DPR","TOP_LEVEL","TIMEZONE","LANGUAGE","VISUAL_WIDTH","VISUAL_HEIGHT","TOUCH","TOUCH_PROBE","UI_TOUCH_NAV","DESKTOP_NAV","DESKTOP_BOTTOM_HIDDEN","MOBILE_NAV","MOBILE_SIDE_HIDDEN","NO_UNEXPECTED_NETWORK","NO_PAGE_ERRORS","NO_HTTP_ERRORS","EXTERNAL_PROBE","EXTERNAL_REJECTED","EXTERNAL_COUNT","SERVER_FETCH_COUNT","BROWSER_VERSION","VERSION_FORMAT","SUCCESS_ANNOTATION","BODY_COMPLETE"]);
 const errorClasses=new Set(['NONE','ASSERTION','TIMEOUT','TYPE_ERROR','ERROR','UNKNOWN']);
 const statuses=new Set(['passed','failed','timedOut','skipped','interrupted']);
 const finite=(v,max=10000)=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=max?v:null;
@@ -49,16 +50,27 @@ export default class SanitizedReporter {
     }catch{}
     const d=diagnostics(annotation(test,result,'r2a-r1-diagnostic'));
     const engineStatus=select(statuses,result.status);
-    const gate=metrics!==null;
+    const p=annotation(test,result,'r2a-metrics');
+    const proof=p?.touchProof;
+    const touch=touchProjects.has(project);
+    let touchStatus='NOT_APPLICABLE';
+    let touchGateOk=!touch;
+    if(touch){
+      const positive=proof?.metadata==='POSITIVE'&&Number.isInteger(metrics?.touch)&&metrics.touch>0;
+      const mismatch=project==='webkit-mobile'&&proof?.metadata==='WEBKIT_27_2_METADATA_MISMATCH'&&metrics?.version==='27.2'&&metrics?.touch===0;
+      touchGateOk=proof?.positive===true&&proof?.negative===true&&proof?.uiTap===true&&(positive||mismatch);
+      touchStatus=touchGateOk?(mismatch?'WEBKIT_27_2_METADATA_MISMATCH':'POSITIVE'):'FAIL_OR_UNKNOWN';
+    }
+    const gate=metrics!==null&&touchGateOk;
     const complete=d.checkpoint==='BODY_COMPLETE'&&d.failure==='NONE'&&d.cleanup==='PASS';
     if(engineStatus==='passed'&&(!gate||!complete))d.failure='REPORTER_GATE';
-    this.rows.push({project,status:engineStatus==='passed'&&gate&&complete?'PASS':engineStatus==='skipped'?'SKIP':'FAIL',engineStatus,gate,diagnostic:d});
+    this.rows.push({project,status:engineStatus==='passed'&&gate&&complete?'PASS':engineStatus==='skipped'?'SKIP':'FAIL',engineStatus,gate,touchStatus,diagnostic:d});
   }
   onError(){this.bad=true;}
   onEnd(result){
     const passed=this.rows.filter(r=>r.status==='PASS').length;
-    const ok=!this.bad&&this.rows.length===1&&passed===1&&result.status==='passed';
-    const report={schemaVersion:2,suite:'R2A-R1-WEBKIT-MOBILE',status:ok?'PASS':'FAIL',expected:1,passed,rows:this.rows,runnerStatus:select(statuses,result.status),reporterError:this.bad};
+    const ok=!this.bad&&this.rows.length===6&&passed===6&&result.status==='passed';
+    const report={schemaVersion:3,suite:'R2A-R3-SMOKE',status:ok?'PASS':'FAIL',expected:6,passed,rows:this.rows,runnerStatus:select(statuses,result.status),reporterError:this.bad};
     if(process.env.QA_REPORT_PATH)writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify(report)+'\n',{mode:0o600});
     return {status:ok?'passed':'failed'};
   }
