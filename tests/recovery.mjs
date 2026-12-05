@@ -2,7 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, cp, readFile, writeFile, mkdir } from "node:fs/promises";
+import { verifyMigrationIntegrity } from "./migration-integrity.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -155,8 +156,7 @@ test("INFRA: wykrycie obcięcia odpowiedzi, przekroczenia limitu i brak migracji
     env.DB.batch=original;
     db.prepare("UPDATE nutrichef_registry SET state=? WHERE user_id=?").run(JSON.stringify({data:"x".repeat(1050000)}),owner);
     assert.equal((await download(env)).ok,false);
-    const changes=execFileSync("git",["diff","--name-only","a8461a4b87af04b523907db75b9e5fc66ea3a689","--","drizzle"],{encoding:"utf8"});
-    assert.deepEqual(changes.trim().split("\n"),["drizzle/0005_nutrichef_hydration.sql","drizzle/0006_nutrichef_medications.sql","drizzle/meta/_journal.json"]);
+    assert.deepEqual(verifyMigrationIntegrity(),{migrations:7,journalEntries:7});
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'nutrichef_hydration%'").get().n,0);
     assert.equal(await recoveryDigest(recoveryBytes([])),"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
   } finally { db.close(); }
@@ -280,3 +280,49 @@ test("FINAL-T10: diagnostyka nie ujawnia prywatnej wiadomości wyjątku",async()
   await assert.rejects(recoveryStage("odszyfrowanie",()=>{throw new Error("prywatny-wpis-lub-hasło");}),
     {message:"Błąd odtworzenia — odszyfrowanie."});
 });
+
+/* R1B: independent temporary copies; never mutate tracked migrations or the reference. */
+const integrityFixture = async (fn) => {
+  const temp = await mkdtemp(join(tmpdir(),"nc-migration-integrity-"));
+  const drizzleDir = join(temp,"drizzle");
+  const manifestPath = join(temp,"manifest.json");
+  try {
+    await cp(new URL("../drizzle/",import.meta.url),drizzleDir,{recursive:true});
+    await cp(new URL("./fixtures/migration-integrity-v1.json",import.meta.url),manifestPath);
+    await fn({drizzleDir,manifestPath});
+  } finally { await rm(temp,{recursive:true,force:true}); }
+};
+const integrityCase = (id,mutate,code) => test(id,async()=>{
+  await integrityFixture(async opts=>{
+    await mutate(opts);
+    assert.throws(()=>verifyMigrationIntegrity(opts),{code});
+  });
+});
+const mutateSql = name => async ({drizzleDir}) => {
+  const path = join(drizzleDir,name);
+  const bytes = await readFile(path);
+  bytes[0] ^= 1;
+  await writeFile(path,bytes);
+};
+const mutateJournal = fn => async ({drizzleDir}) => {
+  const path=join(drizzleDir,"meta","_journal.json");
+  const value=JSON.parse(await readFile(path,"utf8"));
+  fn(value);
+  await writeFile(path,JSON.stringify(value,null,2)+"\n");
+};
+test("R1B-M01 portable manifest with no Git metadata",async()=>{
+  await integrityFixture(async opts=>{
+    assert.deepEqual(verifyMigrationIntegrity(opts),{migrations:7,journalEntries:7});
+  });
+});
+integrityCase("R1B-M02 old SQL byte mutation",mutateSql("0000_nutrichef_weeks.sql"),"MIGRATION_HASH");
+integrityCase("R1B-M03 hydration SQL byte mutation",mutateSql("0005_nutrichef_hydration.sql"),"MIGRATION_HASH");
+integrityCase("R1B-M04 medications SQL byte mutation",mutateSql("0006_nutrichef_medications.sql"),"MIGRATION_HASH");
+integrityCase("R1B-M05 missing SQL",async ({drizzleDir})=>rm(join(drizzleDir,"0001_nutrichef_registry.sql")),"MIGRATION_FILE_SET");
+integrityCase("R1B-M06 unexpected SQL",async ({drizzleDir})=>writeFile(join(drizzleDir,"0007_unapproved.sql"),"SELECT 1;\n"),"MIGRATION_FILE_SET");
+integrityCase("R1B-M07 unexpected directory",async ({drizzleDir})=>mkdir(join(drizzleDir,"unexpected")),"MIGRATION_FILE_SET");
+integrityCase("R1B-M08 historical journal mutation",mutateJournal(j=>{j.entries[0].when++;}),"JOURNAL_ENTRIES");
+integrityCase("R1B-M09 new journal mutation",mutateJournal(j=>{j.entries[6].when++;}),"JOURNAL_ENTRIES");
+integrityCase("R1B-M10 reordered journal",mutateJournal(j=>{[j.entries[0],j.entries[1]]=[j.entries[1],j.entries[0]];}),"JOURNAL_ENTRIES");
+integrityCase("R1B-M11 missing manifest",async ({manifestPath})=>rm(manifestPath),"MANIFEST_MISSING");
+integrityCase("R1B-M12 invalid manifest",async ({manifestPath})=>writeFile(manifestPath,'{"schemaVersion":2}'),"MANIFEST_INVALID");
