@@ -10,6 +10,16 @@ const hash=data=>createHash('sha256').update(data).digest('hex');
 try{
   const paths=['.github/workflows/qa-playwright-r2.yml','qa/package.json','qa/package-lock.json','qa/playwright.config.mjs','qa/preview/server.mjs','qa/fixtures/preview.mjs','qa/e2e/foundation.spec.mjs','qa/reporters/sanitized.mjs','qa/scripts/verify-source.mjs','docs/qa/r2-runbook.md'].sort();
   assert.deepEqual(git('diff','--name-only',approved,'HEAD').toString().trim().split('\n').sort(),paths);
+  const r2a='87cb781992ddad1d65386c971d2f50567eb1e1d9';
+  const diagnostics=['qa/e2e/foundation.spec.mjs','qa/reporters/sanitized.mjs','qa/scripts/verify-source.mjs'];
+  const diff=git('diff','--name-only',r2a,'HEAD').toString().trim().split('\n').sort();
+  assert.deepEqual(diff,diagnostics.sort());
+  const original=git('show',r2a+':qa/e2e/foundation.spec.mjs').toString();
+  const actual=readFileSync('qa/e2e/foundation.spec.mjs','utf8');
+  const assertions=s=>s.split('\n').filter(l=>l.trimStart().startsWith('expect(')||l.trimStart().startsWith('await expect')||l.trimStart().startsWith('if(info.project.use.hasTouch)expect('));
+  assert.equal(assertions(original).length,33);
+  assert.deepEqual(assertions(actual),assertions(original));
+  console.log('R2AR1_ASSERTIONS_UNCHANGED=33/33');
   assert.equal(git('rev-parse',approved+'^{tree}').toString().trim(),'739f1be6c476d23d564542ef1e9b374ad9b6650f');
   assert.equal(git('rev-parse',baseline+'^{tree}').toString().trim(),'451847eba2bdca5a7871a24c5f7a2cd32fa1ac52');
   assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
