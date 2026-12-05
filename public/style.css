@@ -123,6 +123,18 @@ details summary { cursor: pointer; font-weight: 650 }
   .metrics { grid-template-columns: repeat(4,minmax(0,1fr)) }
   .metric,.card { padding: 16px }
 }
+@media (width < 1000px) {
+  /* Size the scrollport above the navigation's actual height, including its safe area. */
+  body {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  .main { width: 100%; min-width: 0; overflow: auto; padding-bottom: 20px }
+  .bottom { position: static }
+}
 @media (min-width: 1000px) {
   body { display: grid; grid-template-columns: 215px minmax(0,1fr); min-height: 100vh }
   .sidebar { display: flex; flex-direction: column; gap: 18px; position: sticky; top: 0; height: 100vh; overflow-y: auto; background: var(--paper); border-right: 1px solid var(--edge); padding: 18px 10px }
