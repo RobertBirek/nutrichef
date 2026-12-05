@@ -18,6 +18,34 @@ try{
   const reload=process.env.QA_RELOAD_SUITE==='1';
   const r1Head='bed36be51782c0ec435c840d4c847adea61c0faa';
   const ui=process.env.QA_UI_FIX==='1';
+  const sp=process.env.QA_SCROLLPORT==='1';
+  if(sp){
+    assert.ok(r2b&&!ui&&!reload&&!r1);
+    const a='35fd6af0bc977780757c73062b04fcbd64883f95';
+    const b='13b41fe53764c4ccf79c036c230a55091ac96309';
+    assert.equal(git('rev-parse',a+'^{tree}').toString().trim(),'184ae93bafca915b95d81ce0daa5052e5251db66');
+    assert.equal(git('rev-parse',b+'^{tree}').toString().trim(),'1b7609660306179e5e4ab559152850ba37f26aec');
+    assert.equal(git('rev-parse','HEAD^').toString().trim(),b);
+    const expected=[
+      'qa/e2e/scrollport.spec.mjs','qa/fixtures/scrollport.mjs','qa/acceptance/scrollport.json',
+      'qa/fixtures/preview.mjs','qa/preview/server.mjs','qa/reporters/sanitized.mjs',
+      'qa/scripts/verify-source.mjs','qa/scripts/verify-report.mjs'
+    ];
+    assert.deepEqual(git('diff','--name-only',b,'HEAD').toString().trim().split('\n').sort(),expected.sort());
+    const application=['public','worker','drizzle','scripts','package.json','tests'];
+    assert.equal(git('diff','--name-only',a,b,'--',...application).toString().trim(),'public/style.css');
+    assert.equal(git('diff','--name-only',b,'HEAD','--',...application).toString().trim(),'');
+    for(const [dir,ref,blob] of [
+      ['.qa-source-a',a,'609e88934f6c809a4fbf015e84a8189793c79127'],
+      ['.qa-source-b',b,'261b253897fc1a350a3e33c5557e928b4ded8201']
+    ]){
+      assert.equal(git('-C',dir,'rev-parse','HEAD').toString().trim(),ref);
+      assert.equal(git('-C',dir,'rev-parse','HEAD:public/style.css').toString().trim(),blob);
+      assert.equal(git('-C',dir,'status','--porcelain','--untracked-files=no').toString().trim(),'');
+      console.log('SP_CHECKOUT='+ref+' '+git('-C',dir,'rev-parse','HEAD^{tree}').toString().trim()+' '+blob);
+    }
+    console.log('SP_HARNESS_SCOPE=PASS');
+  }
   if(ui){
     assert.ok(r2b&&!reload&&!r1);
     const r2a='35fd6af0bc977780757c73062b04fcbd64883f95';
@@ -65,7 +93,7 @@ try{
     console.log('R2B_R1_HARNESS_SCOPE=PASS');
   }
   assert.deepEqual(git('diff','--name-only',parent,r2b?r2aHarness:'HEAD').toString().trim().split('\n').sort(),paths);
-  if(r2b&&!r1&&!reload&&!ui){
+  if(r2b&&!r1&&!reload&&!ui&&!sp){
     assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'5b9fcd33f902b7f32228440b3b0bab3389335d9a');
     assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
     const allowed=[
@@ -93,7 +121,7 @@ try{
   console.log('R2AR3_TOUCH_CONTRACT=V2');
   assert.equal(git('rev-parse',approved+'^{tree}').toString().trim(),'739f1be6c476d23d564542ef1e9b374ad9b6650f');
   assert.equal(git('rev-parse',baseline+'^{tree}').toString().trim(),'451847eba2bdca5a7871a24c5f7a2cd32fa1ac52');
-  if(!ui)assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
+  if(!ui&&!sp)assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
   assert.equal(JSON.parse(readFileSync('package.json','utf8')).version,'2.43.3');
   assert.equal(hash(readFileSync('qa/package-lock.json')),'2423bb463dd38ca5865b33cac7b25d4e6f48d509ce5092b03df0cc66c3da87be');
   assert.deepEqual(verifyMigrationIntegrity(),{migrations:7,journalEntries:7});

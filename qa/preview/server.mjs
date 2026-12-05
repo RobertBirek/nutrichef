@@ -7,7 +7,10 @@ import { seed, warsaw } from '../fixtures/synthetic.mjs';
 import { createServer } from 'node:http';
 import { testDatabase } from '../../tests/database.mjs';
 import { verifyMigrationIntegrity } from '../../tests/migration-integrity.mjs';
-import worker from '../../dist/server/index.js';
+const variant=process.argv.find(arg=>arg.startsWith('--scrollport='))?.slice(13);
+const sources={A:'../../.qa-source-a/dist/server/index.js',B:'../../.qa-source-b/dist/server/index.js'};
+if(variant!==undefined&&!Object.hasOwn(sources,variant))throw new Error('QA_BAD_VARIANT');
+const {default:worker}=await import(variant===undefined?'../../dist/server/index.js':sources[variant]);
 
 const unauthenticated=process.argv.includes('--no-auth');
 const clockArg=process.argv.find(arg=>arg.startsWith('--clock='));
@@ -26,6 +29,14 @@ for(const name of ['0005_nutrichef_hydration.sql','0006_nutrichef_medications.sq
   sqlite.exec(readFileSync(new URL('../../drizzle/'+name,import.meta.url),'utf8'));
 }
 if(seeded)seed(sqlite,owner,new Date());
+if(variant){
+  const recipes=Array.from({length:13},(_,index)=>({
+    id:'qa-scroll-'+String(index+1).padStart(2,'0'),name:'QA Scrollport '+(index<8?'Selekcja':'Pozostale')+' '+(index+1),
+    servings:1,minutes:5,portable:false,addedAlcohol:false,allergens:'',
+    ingredients:[{name:'QA składnik testowy',quantity:50,unit:'g'}],steps:['QA krok testowy']
+  }));
+  sqlite.prepare('INSERT INTO nutrichef_registry VALUES(?,?,?)').run(owner,1,JSON.stringify({recipes}));
+}
 let blockedFetches=0;
 globalThis.fetch=async()=>{blockedFetches++;throw new Error('QA_EXTERNAL_FETCH_DENIED');};
 let stopping=false;

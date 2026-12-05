@@ -233,8 +233,59 @@ class MobileFixReporter{
   }
 }
 
+const scrollMatrix=JSON.parse(readFileSync(new URL('../acceptance/scrollport.json',import.meta.url),'utf8'));
+export const scrollKeys=variant=>new Set(scrollMatrix.filter(row=>row.variant===variant).map(row=>key(row.project,row.id)));
+const scrollPhases=['initial','before','after','filtered','reset','empty','cleared','geometry','return'];
+const scrollFields=['windowY','mainY','documentHeight','documentClient','mainHeight','mainClient','documentOverflow','mainOverflow',
+  'width','height','dpr','mainTop','mainBottom','sentinelTop','sentinelBottom','navTop'];
+const scrollNumbers=['libraryTotal','wheel','trustedWheel','scroll','trustedScroll','clicks','trustedClicks','touch','clickRows','wheelDelta',
+  'sentinelAtScroll','deltaWindow','deltaMain','returnWindowBefore','returnMainBefore','returnWindowAfter','returnMainAfter',
+  ...scrollPhases.map(phase=>phase+'Count'),...['before','after'].flatMap(phase=>scrollFields.map(field=>phase+'_'+field))];
+const scrollBooleans=[...scrollPhases.map(phase=>phase+'Unique'),...['before','after'].flatMap(phase=>
+  ['topLevel','navVisible','navHit'].map(field=>phase+'_'+field))];
+export const scrollCheckpoints=new Set(['NONE','PREVIEW_START','INITIAL_OPEN','LIBRARY','NETWORK_GUARD','COMPLETE',
+  'SP01','SP02','SP03','SP04','SP05','SP06']);
+export function safeScrollMetrics(raw){
+  const out={};
+  if(!raw||typeof raw!=='object')return out;
+  for(const field of scrollNumbers){
+    const value=raw[field];
+    if(typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=1000000)out[field]=Math.round(value*100)/100;
+  }
+  for(const field of scrollBooleans)if(typeof raw[field]==='boolean')out[field]=raw[field];
+  const enums={
+    scrollTarget:['MAIN','DOCUMENT','NONE'],wheelTarget:['MAIN','OTHER'],inputMode:['WHEEL','TAP','CLICK'],
+    before_hit:['ACTION','NAV','OTHER','NONE'],after_hit:['ACTION','NAV','OTHER','NONE']
+  };
+  for(const [field,options] of Object.entries(enums))if(options.includes(raw[field]))out[field]=raw[field];
+  return out;
+}
+class ScrollReporter{
+  constructor(){this.variant=process.env.QA_SP_VARIANT;this.rows=[];this.bad=false;this.keys=scrollKeys(this.variant);}
+  onTestEnd(test,result){
+    const project=test.parent.project()?.name,id=test.title;
+    if(!this.keys.has(key(project,id))||this.rows.some(row=>row.project===project&&row.id===id)||result.retry!==0){
+      this.bad=true;return;
+    }
+    const proof=annotation(test,result,'scrollport-proof');
+    this.rows.push({variant:this.variant,project,id,engineStatus:select(statuses,result.status),elapsed:finite(result.duration,3600000),
+      browserVersion:version(proof?.version),checkpoint:select(scrollCheckpoints,proof?.checkpoint),
+      error:select(errorClasses,proof?.error),cleanup:proof?.cleanup===true,metrics:safeScrollMetrics(proof?.observations)});
+  }
+  onError(){this.bad=true;}
+  onEnd(result){
+    if(!process.env.QA_REPORT_PATH)return {status:'failed'};
+    const ref=process.env.QA_SP_SOURCE;
+    const source=/^[0-9a-f]{40}$/.test(ref??'')?ref:null;
+    const report={schemaVersion:1,suite:'SCROLLPORT',variant:this.variant,source,reporterError:this.bad,
+      runnerStatus:select(statuses,result.status),rows:this.rows};
+    writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify(report)+'\n',{mode:0o600});
+    if(this.bad||this.keys.size!==24||this.rows.length!==24||source===null)return {status:'failed'};
+  }
+}
+
 export default class SanitizedReporter {
-  constructor(){if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
+  constructor(){if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}

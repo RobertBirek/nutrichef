@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry } from '../reporters/sanitized.mjs';
+import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics } from '../reporters/sanitized.mjs';
 
 export function gate(report,exit,negative=false){
   const keys=expectedKeys(negative);
@@ -263,9 +263,143 @@ function mobileFixUnit(){
   assert.throws(()=>mobileFixGate(baseline,1,ref));
   console.log('R2B_R2B_VALIDATOR_UNIT='+JSON.stringify({positive:1,negative:rejected.length+1}));
 }
+const scrollSources={
+  A:'35fd6af0bc977780757c73062b04fcbd64883f95',
+  B:'13b41fe53764c4ccf79c036c230a55091ac96309'
+};
+function checkScrollRow(row,variant){
+  assert.deepEqual(Object.keys(row).sort(),[
+    'variant','project','id','engineStatus','elapsed','browserVersion','checkpoint','error','cleanup','metrics'
+  ].sort());
+  assert.equal(row.variant,variant);
+  assert.ok(scrollKeys(variant).has(row.project+':'+row.id));
+  assert.equal(row.browserVersion,diagnosticVersions[row.project.split('-')[0]]);
+  assert.ok(typeof row.elapsed==='number'&&Number.isFinite(row.elapsed)&&row.elapsed>=0&&row.elapsed<=3600000);
+  assert.ok(['passed','failed','skipped','timedOut','interrupted'].includes(row.engineStatus));
+  assert.ok(scrollCheckpoints.has(row.checkpoint)||row.checkpoint==='UNKNOWN');
+  assert.ok(['NONE','ASSERTION','TIMEOUT','ERROR','TYPE_ERROR','UNKNOWN'].includes(row.error));
+  assert.equal(typeof row.cleanup,'boolean');
+  assert.deepEqual(row.metrics,safeScrollMetrics(row.metrics));
+}
+function checkScrollProof(row){
+  const m=row.metrics;
+  assert.ok(Number.isInteger(m.libraryTotal)&&m.libraryTotal>=13);
+  assert.equal(m.initialCount,6);assert.equal(m.initialUnique,true);
+  assert.equal(row.cleanup,true);
+  if(row.engineStatus==='passed'){
+    assert.equal(row.checkpoint,'COMPLETE');assert.equal(row.error,'NONE');
+  }else{
+    assert.equal(row.checkpoint,row.id);
+    assert.ok(['ASSERTION','TIMEOUT','ERROR','TYPE_ERROR'].includes(row.error));
+  }
+  if(row.id==='SP02'||(row.id==='SP05'&&m.inputMode==='WHEEL')){
+    assert.equal(m.inputMode,'WHEEL');
+    assert.equal(m.trustedWheel,1);
+    assert.equal(m.wheelTarget,'MAIN');
+    assert.ok(m.wheelDelta>0);
+    for(const key of ['deltaWindow','deltaMain','before_windowY','after_windowY','before_mainY','after_mainY',
+      'before_documentHeight','before_documentClient','before_mainHeight','before_mainClient','before_sentinelTop',
+      'after_sentinelTop','after_documentOverflow','after_mainOverflow']){
+      assert.ok(Number.isFinite(m[key]),key);
+    }
+    assert.ok(['DOCUMENT','MAIN','NONE'].includes(m.scrollTarget));
+    if(row.engineStatus==='passed')assert.ok(m.deltaWindow>0||m.deltaMain>0);
+  }
+  if(row.id==='SP02'){
+    assert.equal(m.clicks,0);
+    assert.ok(Number.isInteger(m.afterCount)&&typeof m.afterUnique==='boolean');
+    if(row.engineStatus==='passed'){assert.equal(m.afterCount,12);assert.equal(m.afterUnique,true);}
+  }
+  if(['SP03','SP04','SP06'].includes(row.id)||row.id==='SP05'){
+    assert.ok(Number.isInteger(m.beforeCount)&&Number.isInteger(m.afterCount));
+    if(row.engineStatus==='passed'){
+      assert.equal(m.beforeCount,6);assert.equal(m.afterCount,12);
+      assert.equal(m.trustedClicks,row.id==='SP05'?0:1);
+      assert.equal(m.afterUnique,true);
+      if(row.id!=='SP05'){
+        assert.equal(m.inputMode,row.project.endsWith('-desktop')?'CLICK':'TAP');
+        if(m.inputMode==='TAP')assert.equal(m.touch,1);
+      }
+    }
+  }
+  if(row.id==='SP04'&&row.engineStatus==='passed'){
+    assert.deepEqual([m.resetCount,m.emptyCount,m.clearedCount],[6,0,6]);
+    assert.ok(m.resetUnique&&m.emptyUnique&&m.clearedUnique);
+  }
+  if(row.id==='SP05'&&row.engineStatus==='passed'){
+    assert.ok(m.after_documentOverflow<=1&&m.after_mainOverflow<=1);
+    assert.equal(m.after_hit,'ACTION');assert.equal(m.after_topLevel,true);
+  }
+  if(row.id==='SP06'&&row.engineStatus==='passed'){
+    assert.equal(m.returnCount,6);assert.equal(m.returnUnique,true);
+    for(const key of ['returnWindowBefore','returnMainBefore','returnWindowAfter','returnMainAfter'])assert.ok(Number.isFinite(m[key]));
+  }
+}
+function scrollGate(report,exit,variant,proof=true){
+  const keys=scrollKeys(variant);
+  assert.equal(keys.size,24);
+  assert.equal(report.schemaVersion,1);
+  assert.equal(report.suite,'SCROLLPORT');
+  assert.equal(report.variant,variant);
+  assert.equal(report.source,scrollSources[variant]);
+  assert.equal(report.reporterError,false);
+  assert.equal(report.rows.length,keys.size);
+  for(const row of report.rows){
+    checkScrollRow(row,variant);
+    assert.ok(keys.delete(row.project+':'+row.id));
+    assert.ok(['passed','failed'].includes(row.engineStatus));
+    if(proof)checkScrollProof(row);
+  }
+  assert.equal(keys.size,0);
+  const failed=report.rows.filter(row=>row.engineStatus==='failed').length;
+  assert.equal(report.runnerStatus,failed?'failed':'passed');
+  assert.equal(exit,failed?1:0);
+}
+function scrollUnit(){
+  const make=variant=>({schemaVersion:1,suite:'SCROLLPORT',source:scrollSources[variant],variant,
+    reporterError:false,runnerStatus:'passed',rows:[...scrollKeys(variant)].map(value=>{
+      const [project,id]=value.split(':');
+      const metrics={libraryTotal:19,initialCount:6,initialUnique:true,beforeCount:6,afterCount:12,afterUnique:true,
+        inputMode:project.endsWith('-desktop')?'CLICK':'TAP',trustedClicks:1,touch:1,
+        resetCount:6,emptyCount:0,clearedCount:6,returnCount:6,resetUnique:true,emptyUnique:true,clearedUnique:true,returnUnique:true,
+        returnWindowBefore:0,returnMainBefore:0,returnWindowAfter:0,returnMainAfter:0};
+      if(id==='SP02'||id==='SP05')Object.assign(metrics,{inputMode:'WHEEL',trustedWheel:1,clicks:0,trustedClicks:0,
+        wheelTarget:'MAIN',wheelDelta:100,deltaMain:100,deltaWindow:0,before_windowY:0,after_windowY:0,before_mainY:0,
+        after_mainY:100,before_documentHeight:844,before_documentClient:844,before_mainHeight:1000,before_mainClient:700,
+        before_sentinelTop:900,after_sentinelTop:700,after_documentOverflow:0,after_mainOverflow:0,
+        scrollTarget:'MAIN',after_hit:'ACTION',after_topLevel:true});
+      return {variant,project,id,engineStatus:'passed',elapsed:100,browserVersion:diagnosticVersions[project.split('-')[0]],
+        checkpoint:'COMPLETE',error:'NONE',cleanup:true,metrics};
+    })});
+  const base=make('A');
+  scrollGate(base,0,'A');scrollGate(make('B'),0,'B');
+  const negative=[
+    r=>r.rows.pop(),r=>r.rows[1]=r.rows[0],r=>r.rows[0].id='UNKNOWN',r=>r.rows[0].variant='B',
+    r=>r.source=scrollSources.B,r=>r.rows[0].engineStatus='skipped',r=>r.rows[0].engineStatus='timedOut',
+    r=>r.rows[0].engineStatus='interrupted',r=>r.rows[0].cleanup=false,r=>r.rows[0].metrics.initialCount=5,
+    r=>delete r.rows.find(row=>row.id==='SP02').metrics.deltaMain,r=>r.rows[0].metrics.raw='QA_RAW',
+    r=>r.rows.find(row=>row.id==='SP02').metrics.wheelTarget='OTHER',r=>r.reporterError=true
+  ];
+  for(const mutate of negative){const copy=structuredClone(base);mutate(copy);assert.throws(()=>scrollGate(copy,0,'A'));}
+  assert.throws(()=>scrollGate(base,1,'A'));
+  console.log('SP_VALIDATOR_UNIT='+JSON.stringify({positive:2,negative:negative.length+1}));
+}
 try{
   const mode=process.argv[2];
-  if(mode==='mobile-fix-unit')mobileFixUnit();
+  if(mode==='scroll-unit')scrollUnit();
+  else if(mode==='scroll'){
+    const variant=process.argv[4], exit=Number(process.argv[3]);
+    const report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
+    for(const row of Array.isArray(report.rows)?report.rows.slice(0,24):[]){
+      try{checkScrollRow(row,variant);console.log('SP_ROW='+JSON.stringify(row));}catch{}
+    }
+    scrollGate(report,exit,variant,false);
+    console.log('SP_MATRIX_RESULT='+JSON.stringify({variant,executed:report.rows.length,
+      passed:report.rows.filter(row=>row.engineStatus==='passed').length}));
+    scrollGate(report,exit,variant);
+    console.log('SP_EVIDENCE_GATE='+variant+':PASS');
+  }
+  else if(mode==='mobile-fix-unit')mobileFixUnit();
   else if(mode==='mobile-fix'){
     const report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
     for(const row of Array.isArray(report.rows)?report.rows.slice(0,2):[]){

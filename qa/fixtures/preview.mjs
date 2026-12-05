@@ -3,8 +3,8 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 const script=fileURLToPath(new URL('../preview/server.mjs',import.meta.url));
-export async function startPreview({noAuth=false,seeded=false,clock,failWrite=false}={}){
-  const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[])],{
+export async function startPreview({noAuth=false,seeded=false,clock,failWrite=false,scrollport}={}){
+  const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[]),...(scrollport?['--scrollport='+scrollport]:[])],{
     stdio:['ignore','ignore','ignore','ipc'],
     env:{PATH:process.env.PATH||'',HOME:process.env.HOME||'',TZ:'Europe/Warsaw',NODE_NO_WARNINGS:'1'}
   });
@@ -39,7 +39,8 @@ export async function withPreview(page, context, browser, info, expect, run, opt
   const marks={version:browser.version(),cleanup:false,check:'START',metadata:'NOT_APPLICABLE'};
   const reloadSuite=process.env.QA_RELOAD_SUITE==='1';
   const mobileFix=process.env.QA_UI_FIX==='1';
-  const diagnostic=process.env.QA_DIAGNOSTIC==='1'||reloadSuite||mobileFix;
+  const sp=options.scrollport;
+  const diagnostic=process.env.QA_DIAGNOSTIC==='1'||reloadSuite||mobileFix||Boolean(sp);
   const proof={checkpoint:'PREVIEW_START',lastCompleted:'NONE',error:'NONE',observations:{}};
   const mark=checkpoint=>{
     if(diagnostic){proof.lastCompleted=proof.checkpoint;proof.checkpoint=checkpoint;}
@@ -217,7 +218,7 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       try{if(preview){await preview.stop();marks.cleanup=contextClosed;}}
       finally{
         info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
-        if(diagnostic)info.annotations.push({type:mobileFix?'r2b-r2b-proof':reloadSuite?'r2b-r2a-proof':'r2b-r1-proof',description:JSON.stringify({...proof,...marks})});
+        if(diagnostic)info.annotations.push({type:sp?'scrollport-proof':mobileFix?'r2b-r2b-proof':reloadSuite?'r2b-r2a-proof':'r2b-r1-proof',description:JSON.stringify({...proof,...marks})});
       }
     }
   }
