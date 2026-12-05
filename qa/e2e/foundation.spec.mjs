@@ -12,25 +12,41 @@ function hostProbe(origin){
   });
 }
 test('R2A-SMOKE',async({browser,page,context},info)=>{
-  const preview=await startPreview();
+  // R2A-R1: observe original checkpoints; no expected value or assertion changed.
+  const diag={checkpoint:'ENTRY',lastCompleted:'NONE',failure:'NONE',errorClass:'NONE',cleanup:'NOT_STARTED',version:null,viewport:null,metrics:null};
+  const mark=id=>{diag.lastCompleted=diag.checkpoint;diag.checkpoint=id;};
+  const classify=e=>e?.name==='TimeoutError'?'TIMEOUT':e?.matcherResult||e?.name==='AssertionError'||String(e?.message||'').includes('expect(')?'ASSERTION':e?.name==='TypeError'?'TYPE_ERROR':'ERROR';
+  let preview,primary;
   try{
+    diag.version=browser.version();
+    mark('PREVIEW_START');
+    preview=await startPreview();
     const viewport=info.project.use.viewport;
     const expectedDpr=info.project.use.deviceScaleFactor;
     const errors=[],badResponses=[],blocked=[];
     page.on('pageerror',()=>errors.push('PAGE_ERROR'));
     page.on('response',r=>{if(r.status()>=400)badResponses.push(r.status());});
+    mark('ROUTE_SETUP');
     await context.route('**/*',async route=>{
       const url=new URL(route.request().url());
       if(url.origin!==preview.origin){blocked.push('EXTERNAL');await route.abort('blockedbyclient');return;}
       await route.continue();
     });
+    mark('HOST_GUARD');
     expect(await hostProbe(preview.origin)).toBe(403);
+    mark('ORIGIN_REQUEST');
     const originProbe=await fetch(preview.origin+'/api/registry',{method:'POST',headers:{Origin:'https://qa-denied.invalid','Content-Type':'application/json'},body:'{}'});
+    mark('ORIGIN_GUARD');
     expect(originProbe.status).toBe(403);
+    mark('REGISTRY_REQUEST');
     const registry=await fetch(preview.origin+'/api/registry');
+    mark('REGISTRY_STATUS');
     expect(registry.status).toBe(200);
+    mark('REGISTRY_JSON');
     const synthetic=await registry.json();
+    mark('EMPTY_PRODUCTS');
     expect(synthetic.data.products).toHaveLength(0);
+    mark('EMPTY_STOCKS');
     expect(synthetic.data.stocks).toHaveLength(0);
     const responses=new Set();
     page.on('response',r=>{
@@ -41,47 +57,107 @@ test('R2A-SMOKE',async({browser,page,context},info)=>{
         if(p==='/api/reservations')responses.add('reservations');
       }
     });
+    mark('NAVIGATE');
     await page.goto(preview.origin+'/#pulpit',{waitUntil:'domcontentloaded'});
+    mark('TITLE');
     await expect(page).toHaveTitle('NutriChef · Planer kuchni');
+    mark('LANG_ATTRIBUTE');
     await expect(page.locator('html')).toHaveAttribute('lang','pl');
+    mark('SYNC_STATUS');
     await expect(page.locator('#status')).toHaveText('Dane zsynchronizowane.');
+    mark('VIEW_VISIBLE');
     await expect(page.locator('#view')).toBeVisible();
+    mark('API_RESPONSES');
     await expect.poll(()=>responses.size).toBe(3);
+    mark('MEASURE_VIEWPORT');
     const metrics=await page.evaluate(()=>({
       width:innerWidth,height:innerHeight,screenWidth:screen.width,screenHeight:screen.height,
       dpr:devicePixelRatio,topLevel:window===window.top,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,
       lang:navigator.language,visualWidth:visualViewport?.width??null,visualHeight:visualViewport?.height??null,
       touch:navigator.maxTouchPoints
     }));
+    diag.metrics=metrics;
+    diag.viewport=page.viewportSize();
+    mark('VIEWPORT_CONFIG');
     expect(page.viewportSize()).toEqual(viewport);
+    mark('INNER_WIDTH');
     expect(metrics.width).toBe(viewport.width);
+    mark('INNER_HEIGHT');
     expect(metrics.height).toBe(viewport.height);
+    mark('SCREEN_WIDTH');
     expect(metrics.screenWidth).toBe(viewport.width);
+    mark('SCREEN_HEIGHT');
     expect(metrics.screenHeight).toBe(viewport.height);
+    mark('DPR');
     expect(metrics.dpr).toBe(expectedDpr);
+    mark('TOP_LEVEL');
     expect(metrics.topLevel).toBe(true);
+    mark('TIMEZONE');
     expect(metrics.tz).toBe('Europe/Warsaw');
+    mark('LANGUAGE');
     expect(metrics.lang).toBe('pl-PL');
+    mark('VISUAL_WIDTH');
     expect(metrics.visualWidth).toBeGreaterThan(0);
+    mark('VISUAL_HEIGHT');
     expect(metrics.visualHeight).toBeGreaterThan(0);
+    mark('TOUCH');
     if(info.project.use.hasTouch)expect(metrics.touch).toBeGreaterThan(0);
     if(viewport.width>=1000){
+      mark('DESKTOP_NAV');
       await expect(page.locator('#side-nav')).toBeVisible();
+      mark('DESKTOP_BOTTOM_HIDDEN');
       await expect(page.locator('#bottom-nav')).toBeHidden();
     }else{
+      mark('MOBILE_NAV');
       await expect(page.locator('#bottom-nav')).toBeVisible();
+      mark('MOBILE_SIDE_HIDDEN');
       await expect(page.locator('#side-nav')).toBeHidden();
     }
+    mark('NO_UNEXPECTED_NETWORK');
     expect(blocked).toHaveLength(0);
+    mark('NO_PAGE_ERRORS');
     expect(errors).toHaveLength(0);
+    mark('NO_HTTP_ERRORS');
     expect(badResponses).toHaveLength(0);
     // Explicit isolated negative probe; .invalid is reserved and never a production origin.
+    mark('EXTERNAL_PROBE');
     const rejected=await page.evaluate(async()=>{try{await fetch('https://qa-denied.invalid/r2a');return false;}catch{return true;}});
+    mark('EXTERNAL_REJECTED');
     expect(rejected).toBe(true);
+    mark('EXTERNAL_COUNT');
     expect(blocked).toHaveLength(1);
+    mark('SERVER_FETCH_COUNT');
     expect((await (await fetch(preview.origin+'/__qa_ready')).json()).blockedFetches).toBe(0);
+    mark('BROWSER_VERSION');
     const version=browser.version();
+    mark('VERSION_FORMAT');
     expect(version).toMatch(/^\d+(?:\.\d+){1,3}$/);
+    mark('SUCCESS_ANNOTATION');
     info.annotations.push({type:'r2a-metrics',description:JSON.stringify({version,viewport:page.viewportSize(),metrics,networkProbe:true,hostProbe:true,originProbe:true})});
-  }finally{await preview.stop();}
+    mark('BODY_COMPLETE');
+  }catch(error){
+    primary=error;diag.failure=diag.checkpoint;diag.errorClass=classify(error);throw error;
+  }finally{
+    try{
+      // Best-effort observation after the original failure, never an assertion replacement.
+      if(diag.viewport===null){try{diag.viewport=page.viewportSize();}catch{}}
+      if(diag.metrics===null&&!page.isClosed()){
+        let timer;
+        try{
+          diag.metrics=await Promise.race([page.evaluate(()=>({
+            width:innerWidth,height:innerHeight,screenWidth:screen.width,screenHeight:screen.height,
+            dpr:devicePixelRatio,topLevel:window===window.top,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,
+            lang:navigator.language,visualWidth:visualViewport?.width??null,visualHeight:visualViewport?.height??null,
+            touch:navigator.maxTouchPoints
+          })),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1000);})]);
+        }catch{}finally{clearTimeout(timer);}
+      }
+      if(preview){
+        try{await preview.stop();diag.cleanup='PASS';}
+        catch(error){diag.cleanup='FAIL';if(!primary){diag.failure='CLEANUP';diag.errorClass=classify(error);throw error;}}
+      }
+    }finally{
+      info.annotations.push({type:'r2a-r1-diagnostic',description:JSON.stringify(diag)});
+    }
+  }
 });
