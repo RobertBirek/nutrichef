@@ -1,0 +1,64 @@
+name: NC-INFRA-002 R0 smoke
+on:
+  push:
+    branches:
+      - infra/qa-smoke-r0
+    paths:
+      - '.github/workflows/qa-smoke-r0.yml'
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TZ: Europe/Warsaw
+    steps:
+      - name: Identify runner
+        run: |
+          uname -srm
+          cat /etc/os-release
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Synthetic SQLite smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          cd "$RUNNER_TEMP"
+          cat > nc-smoke.mjs <<'EOF'
+          import assert from 'node:assert/strict';
+          import { test } from 'node:test';
+          import { DatabaseSync } from 'node:sqlite';
+          test('SQLite in-memory write and read', () => {
+            const db = new DatabaseSync(':memory:');
+            try {
+              db.exec('CREATE TABLE fixture (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)');
+              db.prepare('INSERT INTO fixture VALUES (?, ?)').run(1, 42);
+              assert.equal(db.prepare('SELECT value FROM fixture WHERE id = ?').get(1).value, 42);
+            } finally { db.close(); }
+          });
+          test('SQLite rollback preserves prior state', () => {
+            const db = new DatabaseSync(':memory:');
+            try {
+              db.exec('CREATE TABLE fixture (value INTEGER NOT NULL); INSERT INTO fixture VALUES (42)');
+              db.exec('BEGIN; UPDATE fixture SET value = 99; ROLLBACK');
+              assert.equal(db.prepare('SELECT value FROM fixture').get().value, 42);
+            } finally { db.close(); }
+          });
+          EOF
+          node --test nc-smoke.mjs
+      - name: Diagnostic summary
+        if: always()
+        shell: bash
+        env:
+          SMOKE_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo '## NC-INFRA-002 R0 smoke'
+            echo "Job status before summary: $SMOKE_STATUS"
+            echo "Workflow commit: $GITHUB_SHA"
+            echo 'Synthetic runtime test only; no application checkout or production access.'
+          } >> "$GITHUB_STEP_SUMMARY"
