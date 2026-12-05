@@ -1,0 +1,160 @@
+name: NC-INFRA-002 R2A-R1 WebKit mobile diagnostics
+on:
+  push:
+    branches:
+      - infra/qa-playwright-r2a-r1
+    paths:
+      - '.github/workflows/qa-playwright-r2a-r1.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CI: 'true'
+      TZ: Europe/Warsaw
+      NO_COLOR: '1'
+      FORCE_COLOR: '0'
+      EXPECTED_SHA: d136fa30d699e673f030d2b666914783c5130dde
+      EXPECTED_TREE: ace60a7c3fbaf79508ff3e1d985e0d65262f6442
+    steps:
+      - name: Checkout approved QA harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: d136fa30d699e673f030d2b666914783c5130dde
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify source and dependency provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(node --version)" = 'v24.22.3'
+          git diff --quiet
+          git diff --cached --quiet
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "WORKFLOW_SHA=$GITHUB_SHA"
+          echo "RUN_ID=$GITHUB_RUN_ID"
+          echo "RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          node --version
+          npm --version
+          uname -srm
+          node qa/scripts/verify-source.mjs
+      - name: Install locked Playwright and official WebKit
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(mktemp "$RUNNER_TEMP/nc-install.XXXXXXXX")"
+          chmod 600 "$raw"
+          trap 'rm -f -- "$raw"' EXIT
+          if ! npm ci --prefix qa --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=DEPENDENCY_FAILURE'; exit 1
+          fi
+          test "$(node -p "require('./qa/node_modules/@playwright/test/package.json').version")" = '1.65.2'
+          if ! node qa/node_modules/@playwright/test/cli.js install --with-deps webkit >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=BROWSER_OR_SYSTEM_DEPENDENCY_FAILURE'; exit 1
+          fi
+          echo 'R2A_INSTALL=PASS'
+          node qa/node_modules/@playwright/test/cli.js --version
+      - name: Execute isolated WebKit mobile diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/nc-r2a.XXXXXXXX")"
+          chmod 700 "$tmp"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat >"$tmp/run.sh" <<'EOF'
+          set -euo pipefail
+          if [ "$(id -u)" -eq 0 ]; then exit 90; fi
+          test "$(ip -o link show | wc -l)" -eq 1
+          test -z "$(ip route show)"
+          test -z "$(ip -6 route show default)"
+          echo 'R2A_NETWORK_NAMESPACE=LOOPBACK_ONLY'
+          if ! npm run build >"$QA_TEMP/build.log" 2>&1; then
+            echo 'R2A_BUILD=FAIL'; exit 1
+          fi
+          echo 'R2A_BUILD=PASS'
+          node --input-type=module -e 'import {createHash} from "node:crypto"; import {readFileSync} from "node:fs"; console.log("DIST_SHA256="+createHash("sha256").update(readFileSync("dist/server/index.js")).digest("hex"))'
+          set +e
+          node qa/node_modules/@playwright/test/cli.js test --config qa/playwright.config.mjs --project=webkit-mobile >"$QA_TEMP/browser.log" 2>&1
+          rc=$?
+          set -e
+          echo "R2A_PLAYWRIGHT_EXIT=$rc"
+          export QA_PLAYWRIGHT_EXIT="$rc"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const ids=new Set(["NONE","UNKNOWN","ENTRY","CLEANUP","REPORTER_GATE","PREVIEW_START","ROUTE_SETUP","HOST_GUARD","ORIGIN_REQUEST","ORIGIN_GUARD","REGISTRY_REQUEST","REGISTRY_STATUS","REGISTRY_JSON","EMPTY_PRODUCTS","EMPTY_STOCKS","NAVIGATE","TITLE","LANG_ATTRIBUTE","SYNC_STATUS","VIEW_VISIBLE","API_RESPONSES","MEASURE_VIEWPORT","VIEWPORT_CONFIG","INNER_WIDTH","INNER_HEIGHT","SCREEN_WIDTH","SCREEN_HEIGHT","DPR","TOP_LEVEL","TIMEZONE","LANGUAGE","VISUAL_WIDTH","VISUAL_HEIGHT","TOUCH","DESKTOP_NAV","DESKTOP_BOTTOM_HIDDEN","MOBILE_NAV","MOBILE_SIDE_HIDDEN","NO_UNEXPECTED_NETWORK","NO_PAGE_ERRORS","NO_HTTP_ERRORS","EXTERNAL_PROBE","EXTERNAL_REJECTED","EXTERNAL_COUNT","SERVER_FETCH_COUNT","BROWSER_VERSION","VERSION_FORMAT","SUCCESS_ANNOTATION","BODY_COMPLETE"]);
+          const states=new Set(['passed','failed','timedOut','skipped','interrupted','UNKNOWN']);
+          const classes=new Set(['NONE','ASSERTION','TIMEOUT','TYPE_ERROR','ERROR','UNKNOWN']);
+          const pick=(set,v)=>set.has(v)?v:'UNKNOWN';
+          const n=(v,max=10000)=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=max?v:'UNKNOWN';
+          const bool=v=>typeof v==='boolean'?String(v):'UNKNOWN';
+          try{
+            const r=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
+            assert.equal(r.schemaVersion,2);assert.equal(r.suite,'R2A-R1-WEBKIT-MOBILE');assert.equal(r.expected,1);
+            assert.equal(r.rows.length,1);
+            const row=r.rows[0];assert.equal(row.project,'webkit-mobile');
+            assert.ok(['PASS','FAIL','SKIP'].includes(row.status));
+            const d=row.diagnostic||{},m=d.metrics||{};
+            console.log('R2AR1_PROJECT=webkit-mobile '+row.status);
+            console.log('R2AR1_ENGINE_STATUS='+pick(states,row.engineStatus));
+            console.log('R2AR1_REPORTER_GATE='+bool(row.gate));
+            console.log('R2AR1_CHECKPOINT='+pick(ids,d.checkpoint));
+            console.log('R2AR1_LAST_COMPLETED='+pick(ids,d.lastCompleted));
+            console.log('R2AR1_FAILURE='+pick(ids,d.failure));
+            console.log('R2AR1_ERROR_CLASS='+pick(classes,d.errorClass));
+            console.log('R2AR1_CLEANUP='+pick(new Set(['PASS','FAIL','NOT_STARTED']),d.cleanup));
+            console.log('R2AR1_BROWSER_VERSION='+(typeof d.version==='string'&&/^\d{1,5}(?:\.\d{1,6}){1,3}$/.test(d.version)?d.version:'UNKNOWN'));
+            console.log('R2AR1_VIEWPORT='+n(d.viewport?.width)+'x'+n(d.viewport?.height));
+            console.log('R2AR1_INNER='+n(m.width)+'x'+n(m.height));
+            console.log('R2AR1_SCREEN='+n(m.screenWidth)+'x'+n(m.screenHeight));
+            console.log('R2AR1_DPR='+n(m.dpr,16));
+            console.log('R2AR1_VISUAL='+n(m.visualWidth)+'x'+n(m.visualHeight));
+            console.log('R2AR1_TOUCH='+n(m.touch,100));
+            console.log('R2AR1_TOP_LEVEL='+bool(m.topLevel));
+            console.log('R2AR1_TIMEZONE='+pick(new Set(['WARSAW','OTHER','UNKNOWN']),m.timezone));
+            console.log('R2AR1_LANGUAGE='+pick(new Set(['PL_PL','OTHER','UNKNOWN']),m.language));
+            console.log('R2AR1_RUNNER_STATUS='+pick(states,r.runnerStatus));
+            console.log('R2AR1_REPORTER_ERROR='+bool(r.reporterError));
+            console.log('R2AR1_DIAGNOSTIC_REPORT=PARSED');
+            const rc=Number(process.env.QA_PLAYWRIGHT_EXIT);
+            if(row.status==='PASS'){
+              assert.equal(r.passed,1);assert.equal(r.status,'PASS');assert.equal(rc,0);
+              assert.equal(row.engineStatus,'passed');assert.equal(row.gate,true);
+              assert.deepEqual([m.width,m.height,m.screenWidth,m.screenHeight,m.dpr],[390,844,390,844,3]);
+              assert.equal(m.topLevel,true);assert.equal(m.timezone,'WARSAW');assert.equal(m.language,'PL_PL');
+            }else{
+              assert.equal(r.passed,0);assert.equal(r.status,'FAIL');assert.notEqual(rc,0);process.exitCode=1;
+            }
+          }catch{console.log('R2AR1_REPORT_VALIDATION=FAIL_OR_MISSING');process.exitCode=1;}
+          JS
+          test "$rc" -eq 0
+          EOF
+          # GitHub-hosted runner: separate network namespace, no network interfaces except loopback.
+          # The approved local smoke executes without root privileges or inherited credentials.
+          if ! sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups -- env -i HOME="$3" PATH="$4" TZ=Europe/Warsaw CI=true NO_COLOR=1 FORCE_COLOR=0 QA_TEMP="$5" QA_REPORT_PATH="$5/report.json" QA_OUTPUT_DIR="$5/results" bash "$5/run.sh"
+          ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$tmp"; then
+            echo 'R2A_ISOLATED_RUN=FAIL_OR_BLOCKED'; exit 1
+          fi
+          echo 'R2A_ISOLATED_RUN=PASS'
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          echo 'TRACKED_SOURCE=UNCHANGED'
