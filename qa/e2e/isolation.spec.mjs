@@ -32,30 +32,54 @@ isolate('F10',async(x,page,browser,info)=>{
   }finally{await second.close();}
 });
 isolate('S02',async(x,page)=>{
+  x.mark("ISOLATION_BEFORE");
   const before=await x.api(weekPath);
+  x.mark("ISOLATION_SPOOF_PUT");
   const response=await fetch(x.preview.origin+weekPath,{method:'PUT',headers:{'content-type':'application/json',
     'oai-authenticated-user-id':'qa-fake-owner'},body:JSON.stringify({revision:before.revision,
     state:{...before.state,items:[{name:marker,bought:false}]}})});
   expect(response.status).toBe(200);
-  expect((await x.api(weekPath)).state.items[0].name).toBe(marker);
+  x.mark("ISOLATION_READBACK");
+  const markerName=(await x.api(weekPath)).state.items[0].name;
+  x.observe("markerRead",markerName===marker);
+  expect(markerName).toBe(marker);
+  x.mark("ISOLATION_START_B");
   const b=await startPreview({clock,seeded:true});
   let anonymous;
   try{
+    x.mark("ISOLATION_START_ANONYMOUS");
     anonymous=await startPreview({clock,noAuth:true});
+    x.mark("ISOLATION_PROCESSES_ASSERT");
+    x.observe("separateProcess",b.pid!==x.preview.pid);
     expect(b.pid).not.toBe(x.preview.pid);
+    x.mark("ISOLATION_B_READBACK");
     const item=await (await fetch(b.origin+weekPath)).json();
+    x.observe("separateState",item.state.items[0].name===names.item);
     expect(item.state.items[0].name).toBe(names.item);
-    expect((await fetch(anonymous.origin+'/api/registry',{headers:{'oai-authenticated-user-id':'spoof'}})).status).toBe(401);
-    expect((await fetch(x.preview.origin+'/api/registry',{headers:{'sec-fetch-site':'cross-site'}})).status).toBe(403);
+    x.mark("ISOLATION_NO_AUTH");
+    const noAuth=(await fetch(anonymous.origin+'/api/registry',{headers:{'oai-authenticated-user-id':'spoof'}})).status;
+    x.observe('anonymousStatus',noAuth);
+    expect(noAuth).toBe(401);
+    x.mark("ISOLATION_CROSS_SITE");
+    const crossSite=(await fetch(x.preview.origin+'/api/registry',{headers:{'sec-fetch-site':'cross-site'}})).status;
+    x.observe('crossSiteStatus',crossSite);
+    expect(crossSite).toBe(403);
+    x.mark("ISOLATION_HOST");
     const rejected=await new Promise((resolve,reject)=>{
       const req=request(x.preview.origin+'/__qa_ready',{headers:{Host:'qa-denied.invalid'},timeout:3000},res=>{
         res.resume();resolve(res.statusCode);
       });
       req.on('timeout',()=>req.destroy(new Error('QA_HOST_TIMEOUT')));req.on('error',reject);req.end();
     });
+    x.observe('hostStatus',rejected);
     expect(rejected).toBe(403);
-    await x.open('zakupy');
-    await expect(page.getByText(marker,{exact:true})).toBeVisible();
+    try{
+      await x.open('zakupy');
+      x.mark("ISOLATION_UI_ASSERT");
+      await expect(page.getByText(marker,{exact:true})).toBeVisible();
+    }finally{
+      if(x.diagnostic)x.observe('markerVisible',await page.getByText(marker,{exact:true}).isVisible().catch(()=>null));
+    }
   }finally{await Promise.all([b.stop(),anonymous?.stop()]);}
 });
 function dates(id,points){

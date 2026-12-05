@@ -37,6 +37,12 @@ export async function startPreview({noAuth=false,seeded=false,clock,failWrite=fa
 
 export async function withPreview(page, context, browser, info, expect, run, options={}){
   const marks={version:browser.version(),cleanup:false,check:'START',metadata:'NOT_APPLICABLE'};
+  const diagnostic=process.env.QA_DIAGNOSTIC==='1';
+  const proof={checkpoint:'PREVIEW_START',lastCompleted:'NONE',error:'NONE',observations:{}};
+  const mark=checkpoint=>{
+    if(diagnostic){proof.lastCompleted=proof.checkpoint;proof.checkpoint=checkpoint;}
+  };
+  const observe=(key,value)=>{if(diagnostic)proof.observations[key]=value;};
   let preview;
   const unexpected=[];
   try{
@@ -71,8 +77,47 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       else await locator.click();
     };
     const open=async(route='pulpit')=>{
-      await page.goto(preview.origin+'/#'+route,{waitUntil:'domcontentloaded'});
-      await expect(page.locator('#status')).toHaveText('Dane zsynchronizowane.');
+      if(!diagnostic || route==='pulpit'){
+        await page.goto(preview.origin+'/#'+route,{waitUntil:'domcontentloaded'});
+        await expect(page.locator('#status')).toHaveText('Dane zsynchronizowane.');
+        return;
+      }
+      const state=()=>page.evaluate(()=>{
+        const value=document.querySelector('#status')?.textContent;
+        const status={'Dane zsynchronizowane.':'SYNC','Zapisano.':'SAVED',
+          'Zapisano zmianę nawodnienia.':'HYDRATION_SAVED','Zapisuję…':'SAVING'}[value]??'OTHER';
+        return {stamp:performance.timeOrigin,status};
+      });
+      const before=await state();
+      const seen={documents:0,loaded:0,domReady:0,registry:0,weeks:0,reservations:0};
+      const requests=req=>{
+        const url=new URL(req.url());
+        if(url.origin!==preview.origin||req.method()!=='GET')return;
+        if(req.isNavigationRequest()&&req.resourceType()==='document')seen.documents++;
+        if(url.pathname==='/api/registry')seen.registry++;
+        if(/^\/api\/weeks\/\d{4}-\d{2}-\d{2}$/.test(url.pathname))seen.weeks++;
+        if(url.pathname==='/api/reservations')seen.reservations++;
+      };
+      const loaded=()=>seen.loaded++;
+      const domReady=()=>seen.domReady++;
+      page.on('request',requests);page.on('load',loaded);page.on('domcontentloaded',domReady);
+      observe('openBefore',before.status);
+      try{
+        mark('OPEN_GOTO');
+        const response=await page.goto(preview.origin+'/#'+route,{waitUntil:'domcontentloaded'});
+        observe('openResponse',response!==null);
+        const after=await state();
+        observe('newDocument',after.stamp!==before.stamp);
+        observe('openAfterGoto',after.status);
+        observe('targetHash',new URL(page.url()).hash==='#'+route);
+        mark('OPEN_SYNC_ASSERT');
+        await expect(page.locator('#status')).toHaveText('Dane zsynchronizowane.');
+      }finally{
+        page.off('request',requests);page.off('load',loaded);page.off('domcontentloaded',domReady);
+        for(const [key,value] of Object.entries(seen))observe(key,value);
+        const after=await state().catch(()=>null);
+        if(after)observe('openAfter',after.status);
+      }
     };
     const heading=name=>page.locator('#view').getByRole('heading',{name,level:1,exact:true});
     const nav=()=>page.locator(page.viewportSize().width<1000?'#bottom-nav':'#side-nav');
@@ -86,20 +131,33 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       await expect(page).toHaveURL(new RegExp('#'+route+'$'));
       await expect(heading(title)).toBeVisible();
     };
+    mark('INITIAL_OPEN');
     await open();
     marks.check='SCENARIO';
-    await run({preview,api,activate,open,go,heading,nav,successful,marks});
+    await run({preview,api,activate,open,go,heading,nav,successful,marks,observe,mark,diagnostic});
+    mark('NETWORK_GUARD');
     const ready=await api('/__qa_ready');
     expect(ready.blockedFetches).toBe(0);
     expect(blocked).toEqual([]);
     expect(unexpected).toEqual([]);
     marks.check='COMPLETE';
+    mark('COMPLETE');
+  }catch(error){
+    if(diagnostic){
+      proof.error=error?.name==='TimeoutError'?'TIMEOUT':
+        error?.matcherResult||error?.name==='AssertionError'||String(error?.message??'').includes('expect(')?'ASSERTION':
+        error?.name==='TypeError'?'TYPE_ERROR':'ERROR';
+    }
+    throw error;
   }finally{
     let contextClosed=false;
     try{await context.close();contextClosed=true;}
     finally{
       try{if(preview){await preview.stop();marks.cleanup=contextClosed;}}
-      finally{info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});}
+      finally{
+        info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
+        if(diagnostic)info.annotations.push({type:'r2b-r1-proof',description:JSON.stringify({...proof,...marks})});
+      }
     }
   }
 }

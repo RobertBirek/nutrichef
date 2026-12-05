@@ -57,23 +57,70 @@ scenario('F03',async(page,x)=>{
 });
 scenario('F04',async(page,x,_browser,info)=>{
   const viewport=info.project.use.viewport;
+  x.mark("LAYOUT_METRICS");
   const metrics=await page.evaluate(()=>({w:innerWidth,h:innerHeight,sw:screen.width,sh:screen.height,dpr:devicePixelRatio,
     top:window===window.top,vw:visualViewport.width,vh:visualViewport.height,tz:Intl.DateTimeFormat().resolvedOptions().timeZone}));
+  for(const [key,value] of Object.entries({...metrics,tz:metrics.tz==="Europe/Warsaw"}))x.observe(key,value);
+  x.observe("configWidth",page.viewportSize()?.width);
+  x.observe("configHeight",page.viewportSize()?.height);
+  x.mark("VIEWPORT_CONFIG");
   expect(page.viewportSize()).toEqual(viewport);
+  x.mark("VIEWPORT_GEOMETRY");
   expect([metrics.w,metrics.h,metrics.sw,metrics.sh,metrics.dpr]).toEqual([viewport.width,viewport.height,viewport.width,viewport.height,info.project.use.deviceScaleFactor]);
-  expect(metrics.top).toBe(true);expect(metrics.tz).toBe('Europe/Warsaw');
-  expect(metrics.vw).toBeGreaterThan(0);expect(metrics.vh).toBeGreaterThan(0);
-  for(const [route,title] of first){await x.go(route,title);await overflow(page);}
+  x.mark("TOP_LEVEL");
+  expect(metrics.top).toBe(true);
+  x.mark("TIMEZONE");
+  expect(metrics.tz).toBe('Europe/Warsaw');
+  x.mark("VISUAL_WIDTH");
+  expect(metrics.vw).toBeGreaterThan(0);
+  x.mark("VISUAL_HEIGHT");
+  expect(metrics.vh).toBeGreaterThan(0);
+  async function measureOverflow(region){
+    if(x.diagnostic){
+      const size=await page.evaluate(()=>({delta:document.documentElement.scrollWidth-document.documentElement.clientWidth,
+        scroll:document.documentElement.scrollHeight-document.documentElement.clientHeight}));
+      x.observe('overflow_'+region,size.delta);
+      x.observe('scroll_'+region,size.scroll);
+    }
+    x.mark('OVERFLOW_'+region.toUpperCase());
+    await overflow(page);
+  }
+  for(const [route,title] of first){
+    x.mark('NAV_'+route.toUpperCase());
+    await x.go(route,title);
+    await measureOverflow(route);
+  }
   const last=page.locator('#content').getByRole('button',{name:'Odśwież'});
+  x.mark("SCROLL_LAST_ACTION");
   await last.scrollIntoViewIfNeeded();
+  if(x.diagnostic){
+    const geometry=await last.evaluate(el=>{
+      const r=el.getBoundingClientRect();
+      const nav=document.querySelector('#bottom-nav');
+      const target=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+      return {actionX:r.x+r.width/2,actionY:r.y+r.height/2,actionBottom:r.bottom,
+        navTop:nav?.getBoundingClientRect().top??null,hit:!target?'NONE':el.contains(target)?'ACTION':
+          nav?.contains(target)?'NAV':'OTHER',scrollY};
+    });
+    for(const [key,value] of Object.entries(geometry))x.observe(key,value);
+  }
+  x.mark("LAST_ACTION_HIT_ASSERT");
   expect(await last.evaluate(el=>{
     const r=el.getBoundingClientRect();
     const target=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
     return !!target&&el.contains(target);
   })).toBe(true);
+  x.mark("OPEN_SEARCH");
   await x.activate(page.getByRole('button',{name:'Szukaj',exact:true}).filter({visible:true}));
+  x.mark("SEARCH_VISIBLE_ASSERT");
+  if(x.diagnostic){
+    const dialog=page.getByRole('dialog',{name:'Szukaj w planerze'});
+    const visible=await dialog.isVisible();
+    x.observe('dialogVisible',visible);
+    if(visible)x.observe('dialogScroll',await dialog.evaluate(el=>el.scrollHeight-el.clientHeight));
+  }
   await expect(page.getByRole('dialog',{name:'Szukaj w planerze'})).toBeVisible();
-  await overflow(page);
+  await measureOverflow('dialog');
 });
 scenario('F05',async(page,x,_browser,info)=>{
   const opener=page.getByRole('button',{name:'Szukaj',exact:true}).filter({visible:true});

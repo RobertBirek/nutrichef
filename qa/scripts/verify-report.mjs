@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuiteReporter, expectedKeys } from '../reporters/sanitized.mjs';
+import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations } from '../reporters/sanitized.mjs';
 
 export function gate(report,exit,negative=false){
   const keys=expectedKeys(negative);
@@ -78,9 +78,76 @@ function negatives(){
     rmSync(temp,{recursive:true,force:true});
   }
 }
+const diagnosticVersions={chromium:'159.0.8154.6',webkit:'27.2',firefox:'159.0'};
+function validateDiagnosticRow(row){
+  assert.deepEqual(Object.keys(row).sort(),[
+    'project','id','engineStatus','elapsed','browserVersion','checkpoint','lastCompleted','error','cleanup','observations'
+  ].sort());
+  assert.ok(diagnosticKeys().has(row.project+':'+row.id));
+  assert.equal(row.browserVersion,diagnosticVersions[row.project.split('-')[0]]);
+  assert.ok(typeof row.elapsed==='number'&&Number.isFinite(row.elapsed)&&row.elapsed>=0&&row.elapsed<=3600000);
+  assert.ok(diagnosticCheckpoints.has(row.checkpoint)&&diagnosticCheckpoints.has(row.lastCompleted));
+  assert.ok(['passed','failed'].includes(row.engineStatus));
+  assert.equal(row.cleanup,true);
+  assert.deepEqual(row.observations,safeObservations(row.observations));
+  if(row.engineStatus==='passed'){
+    assert.equal(row.checkpoint,'COMPLETE');assert.equal(row.error,'NONE');
+  }else{
+    assert.notEqual(row.checkpoint,'COMPLETE');assert.ok(['ASSERTION','TIMEOUT','ERROR','TYPE_ERROR'].includes(row.error));
+  }
+}
+function diagnosticGate(report,exit){
+  const keys=diagnosticKeys();
+  assert.equal(keys.size,13);
+  assert.equal(report.schemaVersion,1);
+  assert.equal(report.suite,'R2B-R1');
+  assert.equal(report.reporterError,false);
+  assert.equal(report.rows.length,keys.size);
+  for(const row of report.rows){
+    validateDiagnosticRow(row);
+    assert.ok(keys.delete(row.project+':'+row.id));
+  }
+  assert.equal(keys.size,0);
+  const failed=report.rows.filter(row=>row.engineStatus==='failed').length;
+  assert.equal(report.runnerStatus,failed?'failed':'passed');
+  assert.equal(exit,failed?1:0);
+}
+function diagnosticUnit(){
+  const baseline={schemaVersion:1,suite:'R2B-R1',reporterError:false,runnerStatus:'failed',
+    rows:[...diagnosticKeys()].map((key,i)=>{
+      const [project,id]=key.split(':');
+      return {project,id,engineStatus:i?'passed':'failed',elapsed:10,browserVersion:diagnosticVersions[project.split('-')[0]],
+        checkpoint:i?'COMPLETE':'OPEN_SYNC_ASSERT',lastCompleted:'NETWORK_GUARD',error:i?'NONE':'ASSERTION',
+        cleanup:true,observations:{newDocument:false}};
+    })};
+  diagnosticGate(baseline,1);
+  for(const mutate of [
+    r=>r.rows.pop(),r=>r.rows[1]=r.rows[0],r=>r.rows[0].id='UNKNOWN',
+    r=>r.rows[0].engineStatus='skipped',r=>r.rows[0].engineStatus='timedOut',r=>r.rows[0].engineStatus='interrupted',
+    r=>r.rows[0].observations.raw='QA_RAW',r=>r.rows[0].checkpoint='QA_RAW',r=>r.rows[0].cleanup=false,
+    r=>r.rows[0].browserVersion='90.0',r=>r.reporterError=true,r=>r.runnerStatus='passed'
+  ]){
+    const copy=structuredClone(baseline);
+    mutate(copy);assert.throws(()=>diagnosticGate(copy,1));
+  }
+  assert.throws(()=>diagnosticGate(baseline,0));
+  assert.deepEqual(safeObservations({registry:0,openBefore:'QA_RAW',url:'QA_RAW'}),{registry:0});
+  console.log('R2B_R1_VALIDATOR_UNIT=PASS');
+}
 try{
   const mode=process.argv[2];
-  if(mode==='unit')negatives();
+  if(mode==='diagnostic-unit')diagnosticUnit();
+  else if(mode==='diagnostic'){
+    const report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
+    for(const row of Array.isArray(report.rows)?report.rows.slice(0,13):[]){
+      try{validateDiagnosticRow(row);console.log('R2B_R1_ROW='+JSON.stringify(row));}catch{}
+    }
+    diagnosticGate(report,Number(process.argv[3]));
+    const passed=report.rows.filter(r=>r.engineStatus==='passed').length;
+    console.log('R2B_R1_COUNTS='+JSON.stringify({executed:report.rows.length,passed,failed:report.rows.length-passed}));
+    console.log('R2B_R1_REPORT_INTEGRITY=PASS');
+  }
+  else if(mode==='unit')negatives();
   else{
     const neg=mode==='negative';
     assert.ok(neg||mode==='matrix');

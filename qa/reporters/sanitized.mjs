@@ -72,8 +72,74 @@ export class SuiteReporter {
   }
 }
 
+const diagnosticPairs=new Map([
+  ['chromium-mobile',['F04','F08','F09']], ['webkit-mobile',['F04']],
+  ['chromium-tablet',['F08','F09']], ['chromium-desktop',['F08','F09','S02']],
+  ['webkit-desktop',['F08','F09']], ['firefox-desktop',['F08','F09']]
+]);
+export const diagnosticKeys=()=>new Set([...diagnosticPairs].flatMap(([project,ids])=>ids.map(id=>key(project,id))));
+export const diagnosticCheckpoints=new Set([
+  'NONE','PREVIEW_START','INITIAL_OPEN','NETWORK_GUARD','COMPLETE','OPEN_GOTO','OPEN_SYNC_ASSERT',
+  'LAYOUT_METRICS','VIEWPORT_CONFIG','VIEWPORT_GEOMETRY','TOP_LEVEL','TIMEZONE','VISUAL_WIDTH','VISUAL_HEIGHT',
+  'NAV_PULPIT','NAV_PLAN','NAV_ZAKUPY','NAV_ZAPASY','OVERFLOW_PULPIT','OVERFLOW_PLAN','OVERFLOW_ZAKUPY',
+  'OVERFLOW_ZAPASY','OVERFLOW_DIALOG','SCROLL_LAST_ACTION','LAST_ACTION_HIT_ASSERT','OPEN_SEARCH','SEARCH_VISIBLE_ASSERT',
+  'SHOP_BEFORE','SHOP_NAV','SHOP_ACTIVATE','SHOP_PUT_RESPONSE','SHOP_SAVED_ASSERT','SHOP_UI_ASSERT',
+  'SHOP_REVISION_ASSERT','SHOP_COUNT_ASSERT','SHOP_ITEM_ASSERT','SHOP_REVERSE_ACTIVATE','SHOP_REVERSE_RESPONSE',
+  'SHOP_REVERSE_SAVED_ASSERT','SHOP_REVERSE_REVISION','SHOP_REVERSE_STATE',
+  'DRINK_NAV','DRINK_OPEN_FORM','DRINK_FILL_NAME','DRINK_FILL_VOLUME','DRINK_ACTIVATE','DRINK_POST_RESPONSE','DRINK_DIALOG_ASSERT',
+  'DRINK_UI_ASSERT','DRINK_COUNT_ASSERT','DRINK_VOLUME_ASSERT','DRINK_BALANCE_ASSERT',
+  'ISOLATION_BEFORE','ISOLATION_SPOOF_PUT','ISOLATION_PUT_ASSERT','ISOLATION_READBACK','ISOLATION_START_B',
+  'ISOLATION_START_ANONYMOUS','ISOLATION_PROCESSES_ASSERT','ISOLATION_B_READBACK','ISOLATION_NO_AUTH',
+  'ISOLATION_CROSS_SITE','ISOLATION_HOST','ISOLATION_UI_ASSERT'
+]);
+const diagnosticNumbers=[
+  'w','h','sw','sh','dpr','vw','vh','configWidth','configHeight','dialogScroll','actionX','actionY','actionBottom','navTop','scrollY',
+  'documents','loaded','domReady','registry','weeks','reservations','beforeRevision','shopReadRevision','shopReadCount',
+  'drinkRevision','drinkCount','drinkVolume','drinkBalance',
+  ...['pulpit','plan','zakupy','zapasy','dialog'].flatMap(region=>['overflow_'+region,'scroll_'+region])
+];
+const diagnosticBooleans=['top','tz','dialogVisible','openResponse','newDocument','targetHash','shopReadBought','shopVisible',
+  'drinkVisible','drinkDialogVisible','markerRead','separateProcess','separateState','markerVisible'];
+const diagnosticHttp=['shopStatus','shopReverseStatus','drinkStatus','spoofStatus','anonymousStatus','crossSiteStatus','hostStatus'];
+const openStatuses=['SYNC','SAVED','HYDRATION_SAVED','SAVING','OTHER'];
+export function safeObservations(raw){
+  const out={};
+  if(!raw||typeof raw!=='object')return out;
+  for(const key of diagnosticNumbers){
+    const value=raw[key];
+    if(typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=1000000)out[key]=Math.round(value*100)/100;
+  }
+  for(const key of diagnosticBooleans)if(typeof raw[key]==='boolean')out[key]=raw[key];
+  for(const key of diagnosticHttp)if(Number.isInteger(raw[key])&&raw[key]>=100&&raw[key]<=599)out[key]=raw[key];
+  for(const key of ['openBefore','openAfterGoto','openAfter'])if(openStatuses.includes(raw[key]))out[key]=raw[key];
+  if(['ACTION','NAV','OTHER','NONE'].includes(raw.hit))out.hit=raw.hit;
+  return out;
+}
+
+export class DiagnosticReporter{
+  constructor(){this.rows=[];this.bad=false;this.keys=diagnosticKeys();}
+  onTestEnd(test,result){
+    const project=test.parent.project()?.name,id=test.title;
+    if(!this.keys.has(key(project,id))||this.rows.some(row=>row.project===project&&row.id===id)||result.retry!==0){
+      this.bad=true;return;
+    }
+    const proof=annotation(test,result,'r2b-r1-proof');
+    this.rows.push({project,id,engineStatus:select(statuses,result.status),elapsed:finite(result.duration,3600000),
+      browserVersion:version(proof?.version),checkpoint:select(diagnosticCheckpoints,proof?.checkpoint),
+      lastCompleted:select(diagnosticCheckpoints,proof?.lastCompleted),error:select(errorClasses,proof?.error),
+      cleanup:proof?.cleanup===true,observations:safeObservations(proof?.observations)});
+  }
+  onError(){this.bad=true;}
+  onEnd(result){
+    if(!process.env.QA_REPORT_PATH)return {status:'failed'};
+    const report={schemaVersion:1,suite:'R2B-R1',reporterError:this.bad,runnerStatus:select(statuses,result.status),rows:this.rows};
+    writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify(report)+'\n',{mode:0o600});
+    if(this.bad||this.rows.length!==this.keys.size)return {status:'failed'};
+  }
+}
+
 export default class SanitizedReporter {
-  constructor(){if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
+  constructor(){if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}
