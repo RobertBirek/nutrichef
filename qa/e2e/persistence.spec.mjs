@@ -48,7 +48,7 @@ scenario('F08',async(page,x)=>{
   await x.go('zakupy','Zakupy');
   await setBought(page,x,true);
   try{
-    await x.open('zakupy');
+    await x.reloadAndSync('zakupy',weekPath);
     x.mark('SHOP_UI_ASSERT');
     await expect(shoppingRow(page).getByRole('button',{name:'Odznacz'})).toBeVisible();
   }finally{
@@ -99,7 +99,7 @@ scenario('F09',async(page,x)=>{
   const get=tool=>x.api('/api/hydration',{method:'POST',headers:{'content-type':'application/json'},
     body:JSON.stringify({tool,args:{start:warsaw(clock).day,end:warsaw(clock).day}})});
   try{
-    await x.open('nawodnienie');
+    await x.reloadAndSync('nawodnienie',weekPath);
     x.mark('DRINK_UI_ASSERT');
     await expect(page.getByText('200 ml wypite',{exact:true})).toBeVisible();
   }finally{

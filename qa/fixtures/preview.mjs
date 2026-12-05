@@ -37,7 +37,8 @@ export async function startPreview({noAuth=false,seeded=false,clock,failWrite=fa
 
 export async function withPreview(page, context, browser, info, expect, run, options={}){
   const marks={version:browser.version(),cleanup:false,check:'START',metadata:'NOT_APPLICABLE'};
-  const diagnostic=process.env.QA_DIAGNOSTIC==='1';
+  const reloadSuite=process.env.QA_RELOAD_SUITE==='1';
+  const diagnostic=process.env.QA_DIAGNOSTIC==='1'||reloadSuite;
   const proof={checkpoint:'PREVIEW_START',lastCompleted:'NONE',error:'NONE',observations:{}};
   const mark=checkpoint=>{
     if(diagnostic){proof.lastCompleted=proof.checkpoint;proof.checkpoint=checkpoint;}
@@ -119,6 +120,65 @@ export async function withPreview(page, context, browser, info, expect, run, opt
         if(after)observe('openAfter',after.status);
       }
     };
+    const reloadAndSync=async(route,weekPath)=>{
+      const target=preview.origin+'/#'+route;
+      if(page.url()!==target)await page.goto(target,{waitUntil:'domcontentloaded'});
+      const before=await page.evaluate(()=>performance.timeOrigin);
+      const reload={route:route==='zakupy'?'SHOP':'HYDRATION',stage:'RELOAD',documentRequest:false,
+        documentStatus:null,ready:false,loaded:false,origin:false,hash:false,topLevel:false,timeOriginChanged:false,
+        registry:null,week:null,reservations:null,wrongWeek:false,synced:false};
+      proof.reload=reload;
+      let mainRequest;
+      const fresh=new Map();
+      const requestListener=request=>{
+        if(request.method()!=='GET'||request.frame()!==page.mainFrame())return;
+        const url=new URL(request.url());
+        if(url.origin!==preview.origin)return;
+        if(request.isNavigationRequest()&&request.resourceType()==='document'&&url.pathname==='/'){
+          mainRequest=request;reload.documentRequest=true;return;
+        }
+        if(!mainRequest)return;
+        if(url.pathname==='/api/registry')fresh.set(request,'registry');
+        if(url.pathname===weekPath)fresh.set(request,'week');
+        else if(/^\/api\/weeks\/\d{4}-\d{2}-\d{2}$/.test(url.pathname))reload.wrongWeek=true;
+        if(url.pathname==='/api/reservations')fresh.set(request,'reservations');
+      };
+      const responseListener=response=>{
+        if(response.request()===mainRequest)reload.documentStatus=response.status();
+        const category=fresh.get(response.request());
+        if(category)reload[category]=response.status();
+      };
+      const readyListener=()=>{if(mainRequest)reload.ready=true;};
+      const loadListener=()=>{if(mainRequest)reload.loaded=true;};
+      page.on('request',requestListener);page.on('response',responseListener);
+      page.on('domcontentloaded',readyListener);page.on('load',loadListener);
+      const ok=status=>Number.isInteger(status)&&status>=200&&status<300;
+      try{
+        mark('OPEN_GOTO');
+        const response=await page.reload({waitUntil:'load'});
+        reload.stage='DOCUMENT';
+        const url=new URL(page.url());
+        reload.origin=url.origin===preview.origin;
+        reload.hash=url.hash==='#'+route;
+        const measured=await page.evaluate(()=>({top:window===window.top,stamp:performance.timeOrigin}));
+        reload.topLevel=measured.top;
+        reload.timeOriginChanged=measured.stamp!==before;
+        expect(response?.request()).toBe(mainRequest);
+        expect([reload.documentRequest,ok(reload.documentStatus),reload.ready,reload.loaded,
+          reload.origin,reload.hash,reload.topLevel]).toEqual([true,true,true,true,true,true,true]);
+        reload.stage='FRESH_GET';
+        await expect.poll(()=>[ok(reload.registry),ok(reload.week),ok(reload.reservations),reload.wrongWeek])
+          .toEqual([true,true,true,false]);
+        reload.stage='SYNC';
+        mark('OPEN_SYNC_ASSERT');
+        await expect(page.locator('#status')).toHaveText('Dane zsynchronizowane.');
+        reload.synced=true;
+        reload.stage='COMPLETE';
+      }finally{
+        page.off('request',requestListener);page.off('response',responseListener);
+        page.off('domcontentloaded',readyListener);page.off('load',loadListener);
+      }
+    };
     const heading=name=>page.locator('#view').getByRole('heading',{name,level:1,exact:true});
     const nav=()=>page.locator(page.viewportSize().width<1000?'#bottom-nav':'#side-nav');
     const go=async(route,title)=>{
@@ -134,7 +194,7 @@ export async function withPreview(page, context, browser, info, expect, run, opt
     mark('INITIAL_OPEN');
     await open();
     marks.check='SCENARIO';
-    await run({preview,api,activate,open,go,heading,nav,successful,marks,observe,mark,diagnostic});
+    await run({preview,api,activate,open,reloadAndSync,go,heading,nav,successful,marks,observe,mark,diagnostic});
     mark('NETWORK_GUARD');
     const ready=await api('/__qa_ready');
     expect(ready.blockedFetches).toBe(0);
@@ -156,7 +216,7 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       try{if(preview){await preview.stop();marks.cleanup=contextClosed;}}
       finally{
         info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
-        if(diagnostic)info.annotations.push({type:'r2b-r1-proof',description:JSON.stringify({...proof,...marks})});
+        if(diagnostic)info.annotations.push({type:reloadSuite?'r2b-r2a-proof':'r2b-r1-proof',description:JSON.stringify({...proof,...marks})});
       }
     }
   }

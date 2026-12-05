@@ -74,7 +74,7 @@ isolate('S02',async(x,page)=>{
     x.observe('hostStatus',rejected);
     expect(rejected).toBe(403);
     try{
-      await x.open('zakupy');
+      await x.reloadAndSync('zakupy',weekPath);
       x.mark("ISOLATION_UI_ASSERT");
       await expect(page.getByText(marker,{exact:true})).toBeVisible();
     }finally{

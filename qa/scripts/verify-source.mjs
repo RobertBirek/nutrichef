@@ -15,6 +15,24 @@ try{
   const r2b=process.env.QA_SUITE==='R2B';
   const r1=process.env.QA_DIAGNOSTIC==='1';
   const r2bHead='aba293fbb49e10fd3d952849af827e8e80d89fe0';
+  const reload=process.env.QA_RELOAD_SUITE==='1';
+  const r1Head='bed36be51782c0ec435c840d4c847adea61c0faa';
+  if(reload){
+    assert.ok(r2b&&!r1);
+    assert.equal(git('rev-parse',r1Head+'^{tree}').toString().trim(),'b425b433fca6bfc2a66357d467d8c88c32064c5f');
+    assert.equal(git('rev-parse','HEAD^').toString().trim(),r1Head);
+    const allowed=['qa/e2e/isolation.spec.mjs','qa/e2e/persistence.spec.mjs','qa/fixtures/preview.mjs',
+      'qa/reporters/sanitized.mjs','qa/scripts/verify-source.mjs','qa/scripts/verify-report.mjs'];
+    assert.deepEqual(git('diff','--name-only',r1Head,'HEAD').toString().trim().split('\n').sort(),allowed.sort());
+    for(const spec of ['qa/e2e/persistence.spec.mjs','qa/e2e/isolation.spec.mjs']){
+      const original=git('show',r1Head+':'+spec).toString();
+      const expected=original.replaceAll("x.open('zakupy')","x.reloadAndSync('zakupy',weekPath)")
+        .replaceAll("x.open('nawodnienie')","x.reloadAndSync('nawodnienie',weekPath)");
+      assert.equal(readFileSync(spec,'utf8'),expected);
+    }
+    console.log('R2B_R2A_HARNESS_SCOPE=PASS');
+    console.log('R2B_R2A_ORIGINAL_ASSERTIONS=RETAINED');
+  }
   if(r1){
     assert.ok(r2b);
     assert.equal(git('rev-parse',r2bHead+'^{tree}').toString().trim(),'bba196475031a44001d5dab4021c371ee56dd113');
@@ -25,7 +43,7 @@ try{
     console.log('R2B_R1_HARNESS_SCOPE=PASS');
   }
   assert.deepEqual(git('diff','--name-only',parent,r2b?r2aHarness:'HEAD').toString().trim().split('\n').sort(),paths);
-  if(r2b&&!r1){
+  if(r2b&&!r1&&!reload){
     assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'5b9fcd33f902b7f32228440b3b0bab3389335d9a');
     assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
     const allowed=[

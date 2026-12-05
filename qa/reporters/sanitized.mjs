@@ -138,8 +138,58 @@ export class DiagnosticReporter{
   }
 }
 
+export function reloadKeys(){
+  return new Set([...diagnosticKeys()].filter(value=>!value.endsWith(':F04')));
+}
+const reloadStages=new Set(['RELOAD','DOCUMENT','FRESH_GET','SYNC','COMPLETE']);
+const reloadBooleans=['documentRequest','ready','loaded','origin','hash','topLevel','timeOriginChanged','wrongWeek','synced'];
+const reloadStatuses=['documentStatus','registry','week','reservations'];
+export function safeReload(value){
+  if(!value||typeof value!=='object')return null;
+  const row={route:select(new Set(['SHOP','HYDRATION']),value.route),stage:select(reloadStages,value.stage)};
+  for(const key of reloadBooleans)row[key]=typeof value[key]==='boolean'?value[key]:null;
+  for(const key of reloadStatuses){
+    const status=value[key];
+    row[key]=Number.isInteger(status)&&status>=100&&status<=599?status:null;
+  }
+  return row;
+}
+export function completeReload(row,id){
+  return row?.route===(id==='F09'?'HYDRATION':'SHOP')&&row.stage==='COMPLETE'&&row.wrongWeek===false&&
+    reloadBooleans.filter(key=>!['timeOriginChanged','wrongWeek'].includes(key)).every(key=>row[key]===true)&&
+    typeof row.timeOriginChanged==='boolean'&&
+    reloadStatuses.every(key=>Number.isInteger(row[key])&&row[key]>=200&&row[key]<300);
+}
+
+class ReloadReporter{
+  constructor(){this.rows=[];this.bad=false;this.keys=reloadKeys();}
+  onTestEnd(test,result){
+    const project=test.parent.project()?.name,id=test.title;
+    if(!this.keys.has(key(project,id))||this.rows.some(row=>row.project===project&&row.id===id)||result.retry!==0){
+      this.bad=true;return;
+    }
+    const proof=annotation(test,result,'r2b-r2a-proof');
+    this.rows.push({project,id,engineStatus:select(statuses,result.status),elapsed:finite(result.duration,3600000),
+      browserVersion:version(proof?.version),checkpoint:select(diagnosticCheckpoints,proof?.checkpoint),
+      error:select(errorClasses,proof?.error),cleanup:proof?.cleanup===true,reload:safeReload(proof?.reload),
+      observations:safeObservations(proof?.observations)});
+  }
+  onError(){this.bad=true;}
+  onEnd(result){
+    if(!process.env.QA_REPORT_PATH)return {status:'failed'};
+    const accepted=!this.bad&&this.rows.length===this.keys.size&&result.status==='passed'&&this.rows.every(row=>
+      row.engineStatus==='passed'&&row.checkpoint==='COMPLETE'&&row.error==='NONE'&&row.cleanup&&completeReload(row.reload,row.id));
+    const ref=process.env.QA_EXPECTED_REF;
+    const source=/^[0-9a-f]{40}$/.test(ref??'')?ref:null;
+    const report={schemaVersion:1,suite:'R2B-R2A',source,reporterError:this.bad,accepted:accepted&&source!==null,
+      runnerStatus:select(statuses,result.status),rows:this.rows};
+    writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify(report)+'\n',{mode:0o600});
+    return {status:report.accepted?'passed':'failed'};
+  }
+}
+
 export default class SanitizedReporter {
-  constructor(){if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
+  constructor(){if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}
