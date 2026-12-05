@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { touchGate,trustedTap } from '../fixtures/touch-contract.mjs';
+function sample(engine='webkit'){
+ const touch=engine==='webkit'?0:1,viewport={width:390,height:844},dpr=3;
+ const events=['pointerdown','touchstart','pointerup','touchend','click'].map(type=>({type,trusted:true,pointerType:type.startsWith('pointer')?'touch':type==='click'?'mouse':''}));
+ const row=hasTouch=>({hasTouch,complete:true,cleanup:true,blocked:0,metrics:{viewportWidth:390,viewportHeight:844,width:390,height:844,screenWidth:390,screenHeight:844,visualWidth:390,visualHeight:844,dpr,maxTouchPoints:hasTouch?touch:0,coarse:hasTouch,hoverNone:hasTouch,topLevel:true},tap:hasTouch?'RESOLVED':'HAS_TOUCH_REJECTED',events:hasTouch?structuredClone(events):[],dom:hasTouch?1:0,mouseControl:hasTouch?null:true});
+ return {env:{engine,version:engine==='webkit'?'27.2':'159.0.8154.6',playwright:'1.65.2',platform:'linux',ubuntu24:true},viewport,dpr,uiTouch:touch,on:row(true),off:row(false)};
+}
+test('G01 chromium positive metadata and functional tap',()=>assert.equal(touchGate(sample('chromium')),'POSITIVE'));
+test('G02 pinned WebKit documented metadata mismatch',()=>assert.equal(touchGate(sample()),'WEBKIT_27_2_METADATA_MISMATCH'));
+const reject=(id,change)=>test(id,()=>{const v=sample();change(v);assert.throws(()=>touchGate(v));});
+reject('G03 missing touchend',v=>{v.on.events=v.on.events.filter(e=>e.type!=='touchend');});
+reject('G04 untrusted event',v=>{v.on.events[0].trusted=false;});
+reject('G05 pointer mouse instead of touch',v=>{v.on.events[0].pointerType='mouse';});
+reject('G06 no DOM mutation',v=>{v.on.dom=0;});
+reject('G07 duplicate DOM mutation',v=>{v.on.dom=2;});
+reject('G08 false context mutates DOM',v=>{v.off.dom=1;});
+reject('G09 false context emits events',v=>{v.off.events=[{type:'click',trusted:true,pointerType:'mouse'}];});
+reject('G10 wrong negative rejection',v=>{v.off.tap='OTHER_REJECTION';});
+reject('G11 unapproved WebKit version',v=>{v.env.version='27.3';});
+reject('G12 unapproved engine zero metadata',v=>{v.env.engine='chromium';});
+reject('G13 wrong platform',v=>{v.env.platform='darwin';});
+reject('G14 wrong Ubuntu release',v=>{v.env.ubuntu24=false;});
+reject('G15 wrong Playwright version',v=>{v.env.playwright='1.65.3';});
+reject('G16 missing measured metadata',v=>{delete v.on.metrics.maxTouchPoints;});
+reject('G17 cleanup failure',v=>{v.off.cleanup=false;});
+reject('G18 app and probe metadata disagree',v=>{v.uiTouch=1;});
+reject('G19 incorrect viewport',v=>{v.on.metrics.width=391;});
+reject('G20 failed mouse control',v=>{v.off.mouseControl=false;});
+reject('G21 duplicate click',v=>{v.on.events.push({type:'click',trusted:true,pointerType:'mouse'});});
+reject('G22 external request blocked in probe',v=>{v.on.blocked=1;});
