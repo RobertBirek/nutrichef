@@ -1,0 +1,12 @@
+{
+  "name": "nutrichef-independent-qa",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  },
+  "scripts": {
+    "test:smoke": "playwright test foundation.spec.mjs"
+  }
+}
