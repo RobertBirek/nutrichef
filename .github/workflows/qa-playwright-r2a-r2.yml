@@ -1,0 +1,141 @@
+name: NC-INFRA-002 R2A-R2 touch capability
+on:
+  push:
+    branches:
+      - infra/qa-playwright-r2a-r2
+    paths:
+      - '.github/workflows/qa-playwright-r2a-r2.yml'
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      EXPECTED_SHA: c1c2db4ee0c533d21923568162bcae79c248168f
+      EXPECTED_TREE: 8431507348caa81c0d95a4d032e653f710dd4435
+    steps:
+      - name: Checkout approved diagnostic source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: c1c2db4ee0c533d21923568162bcae79c248168f
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify authorized source and unchanged smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(git diff --name-only f2f2c9f75bc06d1f24936d8e06d73184b250d675 HEAD)" = 'qa/scripts/touch-capability.mjs'
+          test "$(git diff --name-only cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86 HEAD -- public worker drizzle scripts package.json)" = ''
+          test "$(sha256sum qa/package-lock.json | cut -d' ' -f1)" = '2423bb463dd38ca5865b33cac7b25d4e6f48d509ce5092b03df0cc66c3da87be'
+          test "$(node --version)" = 'v24.22.3'
+          git diff --quiet
+          git diff --cached --quiet
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "WORKFLOW_SHA=$GITHUB_SHA"
+          echo "RUN_ID=$GITHUB_RUN_ID"
+          echo "RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo 'R2AR2_SCOPE_AND_LOCK=PASS'
+          node --version
+          npm --version
+      - name: Install exact Playwright and WebKit
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(mktemp "$RUNNER_TEMP/nc-install.XXXXXXXX")"
+          chmod 600 "$raw"
+          trap 'rm -f -- "$raw"' EXIT
+          if ! npm ci --prefix qa --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ >"$raw" 2>&1; then
+            echo 'R2AR2_INSTALL=DEPENDENCY_FAILURE'; exit 1
+          fi
+          test "$(node -p "require('./qa/node_modules/@playwright/test/package.json').version")" = '1.65.2'
+          if ! node qa/node_modules/@playwright/test/cli.js install --with-deps webkit >"$raw" 2>&1; then
+            echo 'R2AR2_INSTALL=BROWSER_OR_DEPENDENCY_FAILURE'; exit 1
+          fi
+          echo 'R2AR2_INSTALL=PASS'
+          node qa/node_modules/@playwright/test/cli.js --version
+      - name: Isolated two-context touch capability diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/nc-r2ar2.XXXXXXXX")"
+          chmod 700 "$tmp"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat >"$tmp/run.sh" <<'EOF'
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          test "$(ip -o link show | wc -l)" -eq 1
+          test -z "$(ip route show)"
+          test -z "$(ip -6 route show default)"
+          echo 'R2AR2_NETWORK_NAMESPACE=LOOPBACK_ONLY'
+          set +e
+          timeout 90s node qa/scripts/touch-capability.mjs >"$QA_TEMP/raw.log" 2>&1
+          rc=$?
+          set -e
+          echo "R2AR2_EXIT=$rc"
+          export QA_RC="$rc"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const lines=readFileSync(process.env.QA_TEMP+'/raw.log','utf8').split(/\r?\n/);
+          const val=(key,re)=>{const a=lines.filter(l=>l.startsWith('R2AR2_'+key+'='));assert.equal(a.length,1);const v=a[0].slice(('R2AR2_'+key+'=').length);assert.match(v,re);return v;};
+          const num=(v,max)=>v===null||typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=max;
+          const bo=v=>v===null||typeof v==='boolean';
+          try{
+            const version=val('BROWSER_VERSION',/^(?:UNKNOWN|\d{1,5}(?:\.\d{1,6}){1,3})$/);
+            const phase=val('PHASE',/^(?:LISTEN|LAUNCH|CONTEXTS|COMPLETE)$/);
+            console.log('R2AR2_BROWSER_VERSION='+version);
+            console.log('R2AR2_PHASE='+phase);
+            const rows=lines.filter(l=>l.startsWith('R2AR2_OBSERVATION=')).map(l=>JSON.parse(l.slice(18)));
+            assert.ok(rows.length<=2);
+            const seen=new Set();
+            for(const r of rows){
+              assert.equal(typeof r.hasTouch,'boolean');assert.ok(!seen.has(r.hasTouch));seen.add(r.hasTouch);
+              assert.ok(['CONTEXT','PAGE','TARGET','TAP','OBSERVE','MOUSE_CONTROL','COMPLETE'].includes(r.stage));
+              assert.equal(typeof r.complete,'boolean');assert.equal(typeof r.cleanup,'boolean');
+              assert.ok(['UNKNOWN','RESOLVED','HAS_TOUCH_REJECTED','OTHER_REJECTION'].includes(r.tap));
+              assert.ok(num(r.dom,50)&&bo(r.mouseControl)&&num(r.blocked,10000));
+              assert.ok(Array.isArray(r.events)&&r.events.length<=50);
+              const events=r.events.map(e=>{assert.ok(['touchstart','touchend','pointerdown','pointerup','click'].includes(e.type)&&typeof e.trusted==='boolean'&&['','touch','mouse','pen'].includes(e.pointerType));return {type:e.type,trusted:e.trusted,pointerType:e.pointerType};});
+              let metrics=null;
+              if(r.metrics!==null){
+                const m=r.metrics;
+                metrics={};
+                for(const k of ['width','height','screenWidth','screenHeight','visualWidth','visualHeight','viewportWidth','viewportHeight','dpr','maxTouchPoints']){
+                  assert.ok(num(m[k],k==='dpr'?16:k==='maxTouchPoints'?100:10000));metrics[k]=m[k];
+                }
+                for(const k of ['coarse','hoverNone','topLevel']){assert.ok(bo(m[k]));metrics[k]=m[k];}
+              }
+              console.log('R2AR2_OBSERVATION='+JSON.stringify({hasTouch:r.hasTouch,stage:r.stage,complete:r.complete,cleanup:r.cleanup,tap:r.tap,metrics,events,dom:r.dom,mouseControl:r.mouseControl,blocked:r.blocked}));
+            }
+            for(const [key,re] of [['CONTEXTS_OBSERVED',/^[0-2]$/],['NEGATIVE_CONTROL',/^(?:PASS|FAIL_OR_UNKNOWN)$/],['TOUCH_FUNCTIONAL',/^(?:PASS|FAIL|UNKNOWN)$/],['MAX_TOUCH_POINTS_CONTRACT',/^(?:PASS|FAIL|UNKNOWN)$/],['DIAGNOSTIC',/^(?:PASS|FAIL_OR_INCOMPLETE)$/],['CONCLUSION',/^(?:INCOMPLETE|FUNCTIONAL_METADATA_MISMATCH|FUNCTIONAL_AND_METADATA_PASS|TOUCH_CAPABILITY_NOT_PROVEN)$/]])console.log('R2AR2_'+key+'='+val(key,re));
+            console.log('R2AR2_REPORT=PARSED');
+          }catch{console.log('R2AR2_REPORT=FAIL_OR_MISSING');process.exitCode=1;}
+          JS
+          test "$rc" -eq 0
+          EOF
+          if ! sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups -- env -i HOME="$3" PATH="$4" TZ=Europe/Warsaw CI=true QA_TEMP="$5" bash "$5/run.sh"
+          ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$tmp"; then
+            echo 'R2AR2_ISOLATED_GATE=FAIL_OR_BLOCKED'; exit 1
+          fi
+          echo 'R2AR2_ISOLATED_GATE=PASS'
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          echo 'TRACKED_SOURCE=UNCHANGED'
