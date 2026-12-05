@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload } from '../reporters/sanitized.mjs';
+import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry } from '../reporters/sanitized.mjs';
 
 export function gate(report,exit,negative=false){
   const keys=expectedKeys(negative);
@@ -197,9 +197,84 @@ function reloadUnit(){
   assert.throws(()=>reloadGate(baseline,1,ref));
   console.log('R2B_R2A_VALIDATOR_UNIT='+JSON.stringify({positive:1,negative:rejected.length+1}));
 }
+function checkMobileRow(row){
+  assert.deepEqual(Object.keys(row).sort(),[
+    'project','id','engineStatus','elapsed','browserVersion','checkpoint','error','cleanup','geometry'
+  ].sort());
+  assert.ok(mobileFixKeys().has(row.project+':'+row.id));
+  assert.equal(row.browserVersion,diagnosticVersions[row.project.split('-')[0]]);
+  assert.ok(typeof row.elapsed==='number'&&Number.isFinite(row.elapsed)&&row.elapsed>=0&&row.elapsed<=3600000);
+  assert.ok(['passed','failed','skipped','timedOut','interrupted'].includes(row.engineStatus));
+  assert.ok(diagnosticCheckpoints.has(row.checkpoint)||row.checkpoint==='UNKNOWN');
+  assert.ok(['NONE','ASSERTION','TIMEOUT','ERROR','TYPE_ERROR','UNKNOWN'].includes(row.error));
+  assert.equal(typeof row.cleanup,'boolean');
+  assert.deepEqual(row.geometry,safeMobileGeometry(row.geometry));
+}
+function mobileFixGate(report,exit,ref){
+  const keys=mobileFixKeys();
+  assert.equal(keys.size,2);
+  assert.equal(report.schemaVersion,1);
+  assert.equal(report.suite,'R2B-R2B');
+  assert.match(ref,/^[0-9a-f]{40}$/);
+  assert.equal(report.source,ref);
+  assert.equal(report.reporterError,false);
+  assert.equal(report.rows.length,keys.size);
+  assert.equal(report.runnerStatus,'passed');
+  assert.equal(report.accepted,true);
+  assert.equal(exit,0);
+  for(const row of report.rows){
+    checkMobileRow(row);
+    assert.ok(keys.delete(row.project+':'+row.id));
+    assert.equal(row.engineStatus,'passed');
+    assert.equal(row.checkpoint,'COMPLETE');
+    assert.equal(row.error,'NONE');
+    assert.equal(row.cleanup,true);
+    assert.ok(completeMobileGeometry(row.geometry));
+  }
+  assert.equal(keys.size,0);
+}
+function mobileFixUnit(){
+  const ref='a'.repeat(40);
+  const geometry={w:390,h:844,sw:390,sh:844,dpr:3,vw:390,vh:844,configWidth:390,configHeight:844,top:true,tz:true,
+    actionX:354,actionY:755,actionBottom:781,navTop:782,scrollY:0,hit:'ACTION',dialogVisible:true,dialogScroll:0,
+    ...Object.fromEntries(['pulpit','plan','zakupy','zapasy','dialog'].flatMap(region=>[
+      ['overflow_'+region,0],['scroll_'+region,0]
+    ]))};
+  const baseline={schemaVersion:1,suite:'R2B-R2B',source:ref,reporterError:false,runnerStatus:'passed',accepted:true,
+    rows:[...mobileFixKeys()].map(value=>{
+      const [project,id]=value.split(':');
+      return {project,id,engineStatus:'passed',elapsed:100,browserVersion:diagnosticVersions[project.split('-')[0]],
+        checkpoint:'COMPLETE',error:'NONE',cleanup:true,geometry:{...geometry}};
+    })};
+  mobileFixGate(baseline,0,ref);
+  const rejected=[
+    r=>r.rows.pop(),r=>r.rows[1]=r.rows[0],r=>r.rows[0].id='F05',r=>r.source='b'.repeat(40),
+    r=>r.rows[0].geometry.hit='NAV',r=>r.rows[0].geometry.actionBottom=784,r=>r.rows[0].geometry.navTop=0,
+    r=>r.rows[0].geometry.vw=391,r=>r.rows[0].geometry.dialogVisible=false,r=>delete r.rows[0].geometry.dialogScroll,
+    r=>delete r.rows[0].geometry.overflow_plan,r=>r.rows[0].geometry.overflow_dialog=2,
+    r=>delete r.rows[0].geometry.scroll_zapasy,r=>r.rows[0].geometry.raw='QA_RAW',
+    r=>r.rows[0].engineStatus='failed',r=>r.rows[0].engineStatus='skipped',
+    r=>r.rows[0].engineStatus='timedOut',r=>r.rows[0].engineStatus='interrupted',
+    r=>r.rows[0].cleanup=false,r=>r.runnerStatus='failed',r=>r.reporterError=true,r=>r.accepted=false
+  ];
+  for(const mutate of rejected){
+    const copy=structuredClone(baseline);mutate(copy);assert.throws(()=>mobileFixGate(copy,0,ref));
+  }
+  assert.throws(()=>mobileFixGate(baseline,1,ref));
+  console.log('R2B_R2B_VALIDATOR_UNIT='+JSON.stringify({positive:1,negative:rejected.length+1}));
+}
 try{
   const mode=process.argv[2];
-  if(mode==='reload-unit')reloadUnit();
+  if(mode==='mobile-fix-unit')mobileFixUnit();
+  else if(mode==='mobile-fix'){
+    const report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
+    for(const row of Array.isArray(report.rows)?report.rows.slice(0,2):[]){
+      try{checkMobileRow(row);console.log('R2B_R2B_ROW='+JSON.stringify(row));}catch{}
+    }
+    mobileFixGate(report,Number(process.argv[3]),process.argv[4]);
+    console.log('R2B_R2B_REPORT=PASS');
+  }
+  else if(mode==='reload-unit')reloadUnit();
   else if(mode==='reload'){
     const report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));
     for(const row of Array.isArray(report.rows)?report.rows.slice(0,11):[]){

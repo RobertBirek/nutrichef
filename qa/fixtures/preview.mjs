@@ -38,7 +38,8 @@ export async function startPreview({noAuth=false,seeded=false,clock,failWrite=fa
 export async function withPreview(page, context, browser, info, expect, run, options={}){
   const marks={version:browser.version(),cleanup:false,check:'START',metadata:'NOT_APPLICABLE'};
   const reloadSuite=process.env.QA_RELOAD_SUITE==='1';
-  const diagnostic=process.env.QA_DIAGNOSTIC==='1'||reloadSuite;
+  const mobileFix=process.env.QA_UI_FIX==='1';
+  const diagnostic=process.env.QA_DIAGNOSTIC==='1'||reloadSuite||mobileFix;
   const proof={checkpoint:'PREVIEW_START',lastCompleted:'NONE',error:'NONE',observations:{}};
   const mark=checkpoint=>{
     if(diagnostic){proof.lastCompleted=proof.checkpoint;proof.checkpoint=checkpoint;}
@@ -216,7 +217,7 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       try{if(preview){await preview.stop();marks.cleanup=contextClosed;}}
       finally{
         info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
-        if(diagnostic)info.annotations.push({type:reloadSuite?'r2b-r2a-proof':'r2b-r1-proof',description:JSON.stringify({...proof,...marks})});
+        if(diagnostic)info.annotations.push({type:mobileFix?'r2b-r2b-proof':reloadSuite?'r2b-r2a-proof':'r2b-r1-proof',description:JSON.stringify({...proof,...marks})});
       }
     }
   }

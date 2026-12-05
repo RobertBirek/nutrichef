@@ -188,8 +188,53 @@ class ReloadReporter{
   }
 }
 
+const mobileRegions=['pulpit','plan','zakupy','zapasy','dialog'];
+export const mobileFixKeys=()=>new Set(['chromium-mobile:F04','webkit-mobile:F04']);
+export function safeMobileGeometry(raw){
+  const values=safeObservations(raw);
+  const fields=['w','h','sw','sh','dpr','vw','vh','configWidth','configHeight',
+    'top','tz','actionX','actionY','actionBottom','navTop','scrollY','hit','dialogVisible','dialogScroll',
+    ...mobileRegions.flatMap(region=>['overflow_'+region,'scroll_'+region])];
+  return Object.fromEntries(fields.filter(field=>Object.hasOwn(values,field)).map(field=>[field,values[field]]));
+}
+export function completeMobileGeometry(m){
+  if(!m||m.hit!=='ACTION'||m.top!==true||m.tz!==true||m.dialogVisible!==true)return false;
+  if(!['w','sw','configWidth','vw'].every(k=>m[k]===390)||
+    !['h','sh','configHeight'].every(k=>m[k]===844)||m.dpr!==3||!(m.vh>0&&m.vh<=m.h))return false;
+  const has=(key,min,max)=>typeof m[key]==='number'&&Number.isFinite(m[key])&&m[key]>=min&&m[key]<=max;
+  return has('actionX',0,m.w)&&has('navTop',1,m.h-1)&&has('actionY',0,m.navTop)&&
+    has('actionBottom',m.actionY,m.navTop+1)&&has('scrollY',0,1000000)&&has('dialogScroll',0,1000000)&&
+    mobileRegions.every(region=>has('overflow_'+region,0,1)&&has('scroll_'+region,0,1000000));
+}
+class MobileFixReporter{
+  constructor(){this.rows=[];this.bad=false;this.keys=mobileFixKeys();}
+  onTestEnd(test,result){
+    const project=test.parent.project()?.name,id=test.title;
+    if(!this.keys.has(key(project,id))||this.rows.some(row=>row.project===project&&row.id===id)||result.retry!==0){
+      this.bad=true;return;
+    }
+    const proof=annotation(test,result,'r2b-r2b-proof');
+    this.rows.push({project,id,engineStatus:select(statuses,result.status),elapsed:finite(result.duration,3600000),
+      browserVersion:version(proof?.version),checkpoint:select(diagnosticCheckpoints,proof?.checkpoint),
+      error:select(errorClasses,proof?.error),cleanup:proof?.cleanup===true,geometry:safeMobileGeometry(proof?.observations)});
+  }
+  onError(){this.bad=true;}
+  onEnd(result){
+    if(!process.env.QA_REPORT_PATH)return {status:'failed'};
+    const ref=process.env.QA_EXPECTED_REF;
+    const source=/^[0-9a-f]{40}$/.test(ref??'')?ref:null;
+    const accepted=source!==null&&!this.bad&&this.rows.length===this.keys.size&&result.status==='passed'&&
+      this.rows.every(row=>row.engineStatus==='passed'&&row.checkpoint==='COMPLETE'&&row.error==='NONE'&&
+        row.cleanup&&completeMobileGeometry(row.geometry));
+    const report={schemaVersion:1,suite:'R2B-R2B',source,reporterError:this.bad,accepted,
+      runnerStatus:select(statuses,result.status),rows:this.rows};
+    writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify(report)+'\n',{mode:0o600});
+    return {status:accepted?'passed':'failed'};
+  }
+}
+
 export default class SanitizedReporter {
-  constructor(){if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
+  constructor(){if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}
