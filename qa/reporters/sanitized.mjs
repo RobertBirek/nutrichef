@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 const allowed=new Set(['chromium-mobile','webkit-mobile','chromium-tablet','chromium-desktop','webkit-desktop','firefox-desktop']);
 const touchProjects=new Set(['chromium-mobile','webkit-mobile','chromium-tablet']);
 const checkpoints=new Set(["NONE","UNKNOWN","ENTRY","CLEANUP","REPORTER_GATE","PREVIEW_START","ROUTE_SETUP","HOST_GUARD","ORIGIN_REQUEST","ORIGIN_GUARD","REGISTRY_REQUEST","REGISTRY_STATUS","REGISTRY_JSON","EMPTY_PRODUCTS","EMPTY_STOCKS","NAVIGATE","TITLE","LANG_ATTRIBUTE","SYNC_STATUS","VIEW_VISIBLE","API_RESPONSES","MEASURE_VIEWPORT","VIEWPORT_CONFIG","INNER_WIDTH","INNER_HEIGHT","SCREEN_WIDTH","SCREEN_HEIGHT","DPR","TOP_LEVEL","TIMEZONE","LANGUAGE","VISUAL_WIDTH","VISUAL_HEIGHT","TOUCH","TOUCH_PROBE","UI_TOUCH_NAV","DESKTOP_NAV","DESKTOP_BOTTOM_HIDDEN","MOBILE_NAV","MOBILE_SIDE_HIDDEN","NO_UNEXPECTED_NETWORK","NO_PAGE_ERRORS","NO_HTTP_ERRORS","EXTERNAL_PROBE","EXTERNAL_REJECTED","EXTERNAL_COUNT","SERVER_FETCH_COUNT","BROWSER_VERSION","VERSION_FORMAT","SUCCESS_ANNOTATION","BODY_COMPLETE"]);
@@ -33,8 +33,47 @@ function diagnostics(p){
     }:null
   };
 }
+const key=(project,id)=>project+':'+id;
+const expectedRows=JSON.parse(readFileSync(new URL('../acceptance/r2.json',import.meta.url),'utf8'));
+export function expectedKeys(negative=false){
+  return new Set(negative?['chromium-desktop:F01']:expectedRows.map(r=>key(r.project,r.id)));
+}
+
+export class SuiteReporter {
+  constructor(negative=false){
+    this.rows=[];this.bad=false;this.negative=negative;this.expected=expectedKeys(negative);
+  }
+  onTestEnd(test,result){
+    const project=test.parent.project()?.name,id=test.title,k=key(project,id);
+    if(!this.expected.has(k)||this.rows.some(row=>key(row.project,row.id)===k)||result.retry!==0){
+      this.bad=true;return;
+    }
+    const p=annotation(test,result,'r2b-proof');
+    const engineStatus=select(statuses,result.status);
+    const check=select(new Set(['START','SCENARIO','COMPLETE']),p?.check);
+    const cleanup=p?.cleanup===true;
+    const metadata=select(new Set(['NOT_APPLICABLE','POSITIVE','WEBKIT_27_2_METADATA_MISMATCH']),p?.metadata);
+    const browserVersion=version(p?.version);
+    const elapsed=finite(result.duration,3600000);
+    const gate=check==='COMPLETE'&&cleanup&&browserVersion!==null&&elapsed!==null;
+    const status=engineStatus==='passed'&&gate?'PASS':engineStatus==='skipped'?'SKIP':'FAIL';
+    this.rows.push({project,id,status,engineStatus,elapsed,browserVersion,check,cleanup,metadata});
+  }
+  onError(){this.bad=true;}
+  onEnd(result){
+    const actual=this.rows.length;
+    const passed=this.rows.filter(r=>r.status==='PASS').length;
+    const ok=!this.bad&&actual===this.expected.size&&actual===passed&&result.status==='passed';
+    const report={schemaVersion:1,suite:this.negative?'R2B-NEGATIVE':'R2B',status:ok?'PASS':'FAIL',
+      reporterError:this.bad,expected:this.expected.size,actual,passed,rows:this.rows,runnerStatus:select(statuses,result.status)};
+    if(!process.env.QA_REPORT_PATH)return {status:'failed'};
+    writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify(report)+'\n',{mode:0o600});
+    return {status:ok?'passed':'failed'};
+  }
+}
+
 export default class SanitizedReporter {
-  constructor(){this.rows=[];this.bad=false;}
+  constructor(){if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}

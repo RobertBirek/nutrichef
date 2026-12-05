@@ -10,7 +10,23 @@ const hash=data=>createHash('sha256').update(data).digest('hex');
 try{
   const parent='d0429881b5cd01f0bce8cf5f7bfd1b7e3ac4a423';
   const paths=['qa/e2e/foundation.spec.mjs','qa/reporters/sanitized.mjs','qa/scripts/verify-source.mjs','qa/fixtures/touch-contract.mjs','qa/scripts/touch-contract.test.mjs'].sort();
-  assert.deepEqual(git('diff','--name-only',parent,'HEAD').toString().trim().split('\n').sort(),paths);
+  const r2aHarness='0efd51e16773b8c1b40596fd8f3d9b492ac055ba';
+  const base='e03d3248f0ef5b0b8bc10f662e877eb5c714a485';
+  const r2b=process.env.QA_SUITE==='R2B';
+  assert.deepEqual(git('diff','--name-only',parent,r2b?r2aHarness:'HEAD').toString().trim().split('\n').sort(),paths);
+  if(r2b){
+    assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'5b9fcd33f902b7f32228440b3b0bab3389335d9a');
+    assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
+    const allowed=[
+      'qa/playwright.config.mjs','qa/preview/server.mjs','qa/fixtures/preview.mjs','qa/fixtures/synthetic.mjs',
+      'qa/e2e/layout.spec.mjs','qa/e2e/persistence.spec.mjs','qa/e2e/isolation.spec.mjs','qa/acceptance/r2.json',
+      'qa/reporters/sanitized.mjs','qa/scripts/verify-source.mjs','qa/scripts/verify-report.mjs','docs/qa/r2-runbook.md'
+    ];
+    const changed=git('diff','--name-only',base,'HEAD').toString().trim().split('\n').sort();
+    assert.deepEqual(changed,allowed.sort());
+    assert.deepEqual(git('diff',base,'HEAD','--','tests','public','worker','drizzle','scripts','package.json','qa/package-lock.json'),Buffer.alloc(0));
+    console.log('R2B_HARNESS_SCOPE=PASS');
+  }
   const original=git('show','87cb781992ddad1d65386c971d2f50567eb1e1d9:qa/e2e/foundation.spec.mjs').toString();
   const actual=readFileSync('qa/e2e/foundation.spec.mjs','utf8');
   const assertions=s=>s.split('\n').filter(l=>l.trimStart().startsWith('expect(')||l.trimStart().startsWith('await expect')||l.trimStart().startsWith('if(info.project.use.hasTouch)expect('));

@@ -1,18 +1,30 @@
-# R2A Browser Foundation — test-only
-Scope: accepted 2.43.3 application and R1B QA variant. No production credentials, real records, Sites checkout, deployment or merge. R2A smoke only (six projects); full R1B re-run and 65 functional E2E cases belong to R2B.
+# NC-INFRA-002 R2B
 
-## Reproducible environment
-Ubuntu 24.04 hosted runner; Node 24.22.3; npm 11.19.1 from accepted R1B. Exact @playwright/test 1.65.2, npm-generated qa/package-lock.json from bootstrap run 47544360663; SHA-256 2423bb463dd38ca5865b33cac7b25d4e6f48d509ce5092b03df0cc66c3da87be. Install only in qa:
+The QA lane targets NutriChef 2.43.3, the verified R1B migrations and the six
+R2A browser projects. Each scenario starts a fresh loopback-only process,
+in-memory SQLite database and browser context. The app code and production
+bindings are outside this harness. E2E cannot establish Site authentication,
+physical-device behaviour, production D1 or NC-004C compatibility.
+
+## Reproduce the authorized CI environment
+
+Use Ubuntu 24.04 with Node 24.22.3 and npm 11.19.1. Check out the exact harness
+commit printed in the R2B workflow. Preserve LF on Windows checkouts; use
+the Ubuntu runner or an isolated Ubuntu VM for equivalent process/network
+tests. Native Windows execution was not verified and does not provide the
+Linux isolation asserted by this workflow.
+
+Install dependencies and official browsers before isolating the runner:
+
 ```sh
 npm ci --prefix qa --ignore-scripts --no-audit --no-fund
 node qa/node_modules/@playwright/test/cli.js install --with-deps chromium webkit firefox
-node qa/scripts/verify-source.mjs
-npm run build
 ```
-Build requires Git HEAD; use the exact approved harness commit, not arbitrary HEAD or main. CI installs dependencies first, then runs build and browsers in a fresh Linux network namespace containing only loopback, as the ordinary runner user, with an explicit sanitized environment. Do not remove isolation to retry a blocked run. Playwright requests are further limited to the exact preview origin and service workers blocked. Each test starts a new process and SQLite in-memory database. Preview binds only 127.0.0.1 with dynamic OS-assigned port; closes in finally; no auth claims for Sites.
 
-## Local development (not independently tested)
-Ubuntu: use a disposable isolated test environment with loopback only during build/tests, no credentials. Windows: Git checkout core.autocrlf=false, Node 24.22.3, npm ci --prefix qa --ignore-scripts, local CLI install chromium webkit firefox (no Linux --with-deps), then use an isolated approved VM/network configuration. Do not claim Windows parity or OS isolation based on this documentation. Never expose the preview externally. Set QA_REPORT_PATH to a fresh temporary JSON file and QA_OUTPUT_DIR to a fresh temporary directory. From repo root, after build: node qa/node_modules/@playwright/test/cli.js test --config qa/playwright.config.mjs. Only on the exact authorized test variant. The CLI writes allowlisted metrics and result status, not raw test errors; no public screenshots/traces/video. Delete temporary files. In CI never pass secrets to child processes. Browser emulation is not a physical iPhone test.
-
-## Interpretation
-Six projects: chromium-mobile and webkit-mobile 390x844 DPR3; chromium-tablet 768x1024 DPR2; chromium-desktop, webkit-desktop, firefox-desktop 1440x900 DPR1. A failure is not a skip or success. Preserve run history, record exact SHA/tree and actual browser versions, no automatic retry. R2A is not the full R2 acceptance and does not resolve NC-004C/Sites access blockers.
+Use the checked-in workflow's loopback-only namespace and unprivileged,
+credential-free environment for execution. The workflow checks provenance,
+runs the 136 Node tests, the 22 touch contract cases, six foundation
+smokes, the reporter gates and 65 E2E cases. The negative Playwright probe
+must fail its real assertion and is counted separately. Keep raw output
+in disposable private temp files. A missing, malformed, incomplete or
+unexpected result blocks acceptance. Publish only bounded report metadata.

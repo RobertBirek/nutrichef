@@ -2,12 +2,22 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { mock } from 'node:test';
+import { seed, warsaw } from '../fixtures/synthetic.mjs';
 import { createServer } from 'node:http';
 import { testDatabase } from '../../tests/database.mjs';
 import { verifyMigrationIntegrity } from '../../tests/migration-integrity.mjs';
 import worker from '../../dist/server/index.js';
 
 const unauthenticated=process.argv.includes('--no-auth');
+const clockArg=process.argv.find(arg=>arg.startsWith('--clock='));
+const frozen=clockArg?.slice(8);
+if(frozen){
+  if(!/^2026-[0-9T:Z-]{15}$/.test(frozen)||!Number.isFinite(Date.parse(frozen)))throw new Error('QA_BAD_CLOCK');
+  mock.timers.enable({apis:['Date'],now:Date.parse(frozen)});
+}
+const seeded=process.argv.includes('--seed');
+let failWrite=process.argv.includes('--fail-week-write');
 const owner='qa-synthetic-'+randomUUID();
 const sqlite=new DatabaseSync(':memory:');
 verifyMigrationIntegrity();
@@ -15,6 +25,7 @@ const env=testDatabase(()=>{},sqlite);
 for(const name of ['0005_nutrichef_hydration.sql','0006_nutrichef_medications.sql']){
   sqlite.exec(readFileSync(new URL('../../drizzle/'+name,import.meta.url),'utf8'));
 }
+if(seeded)seed(sqlite,owner,new Date());
 let blockedFetches=0;
 globalThis.fetch=async()=>{blockedFetches++;throw new Error('QA_EXTERNAL_FETCH_DENIED');};
 let stopping=false;
@@ -26,13 +37,17 @@ const server=createServer(async(req,res)=>{
     if(!['GET','HEAD'].includes(req.method) && req.headers.origin && req.headers.origin!==origin) return reply(403,'QA_ORIGIN_DENIED');
     if(!req.url?.startsWith('/')||req.url.startsWith('//')) return reply(400,'QA_PATH_DENIED');
     if(req.url==='/__qa_ready'&&req.method==='GET'){
-      return res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'}).end(JSON.stringify({ready:true,blockedFetches}));
+      return res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'}).end(JSON.stringify({ready:true,blockedFetches,...(frozen?warsaw(new Date()):{})}));
     }
     const parts=[];let size=0;
     for await(const part of req){size+=part.length;if(size>1024*1024)return reply(413,'QA_BODY_LIMIT');parts.push(part);}
     const headers=new Headers(req.headers);
     headers.delete('oai-authenticated-user-id');
     if(!unauthenticated)headers.set('oai-authenticated-user-id',owner);
+    if(failWrite&&req.method==='PUT'&&/^\/api\/weeks\/\d{4}-\d{2}-\d{2}$/.test(req.url)){
+      failWrite=false;
+      return res.writeHead(503,{'content-type':'application/json'}).end(JSON.stringify({error:'QA zapis niedostępny'}));
+    }
     const result=await worker.fetch(new Request(origin+req.url,{method:req.method,headers,body:parts.length?Buffer.concat(parts):undefined}),env);
     res.writeHead(result.status,Object.fromEntries(result.headers));
     res.end(Buffer.from(await result.arrayBuffer()));
