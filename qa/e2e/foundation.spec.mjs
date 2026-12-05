@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { startPreview } from '../fixtures/preview.mjs';
 import { request as httpRequest } from 'node:http';
+import { environment, probeTouch, touchGate, trustedTap } from '../fixtures/touch-contract.mjs';
 
 function hostProbe(origin){
   return new Promise((resolve,reject)=>{
@@ -101,7 +102,15 @@ test('R2A-SMOKE',async({browser,page,context},info)=>{
     mark('VISUAL_HEIGHT');
     expect(metrics.visualHeight).toBeGreaterThan(0);
     mark('TOUCH');
-    if(info.project.use.hasTouch)expect(metrics.touch).toBeGreaterThan(0);
+    let touchProof=null;
+    if(info.project.use.hasTouch){
+      mark('TOUCH_PROBE');
+      const env=environment(browser);
+      const measured=await probeTouch(browser,info.project.use);
+      const metadata=touchGate({env,viewport,dpr:expectedDpr,uiTouch:metrics.touch,...measured});
+      if(env.engine==='chromium')expect(metrics.touch).toBeGreaterThan(0);
+      touchProof={metadata,positive:true,negative:true,uiTap:false};
+    }
     if(viewport.width>=1000){
       mark('DESKTOP_NAV');
       await expect(page.locator('#side-nav')).toBeVisible();
@@ -112,6 +121,39 @@ test('R2A-SMOKE',async({browser,page,context},info)=>{
       await expect(page.locator('#bottom-nav')).toBeVisible();
       mark('MOBILE_SIDE_HIDDEN');
       await expect(page.locator('#side-nav')).toBeHidden();
+    }
+    if(info.project.use.hasTouch){
+      mark('UI_TOUCH_NAV');
+      const writes=[];
+      page.on('request',r=>{if(new URL(r.url()).origin===preview.origin&&!['GET','HEAD','OPTIONS'].includes(r.method()))writes.push('WRITE');});
+      const weekPath=await page.evaluate(()=>performance.getEntriesByType('resource').map(e=>new URL(e.name).pathname).find(p=>/^\/api\/weeks\/\d{4}-\d{2}-\d{2}$/.test(p))||null);
+      // The app must have loaded an actual week before testing read-only navigation.
+      if(!weekPath)throw new Error('QA_WEEK_PATH_MISSING');
+      const getState=async path=>{const r=await fetch(preview.origin+path);if(!r.ok)throw new Error('QA_STATE_READ_FAILED');return r.json();};
+      const snapshot=[await getState('/api/registry'),await getState(weekPath)];
+      const target=page.locator('#bottom-nav a[href="#zakupy"]');
+      await expect(target).toBeVisible();
+      await page.evaluate(()=>{
+        window.__qaTapEvents=[];
+        for(const type of ['touchstart','touchend','pointerdown','pointerup','click']){
+          document.addEventListener(type,e=>{
+            if(e.target instanceof Element&&e.target.closest('#bottom-nav a[href="#zakupy"]')){
+              window.__qaTapEvents.push({type:e.type,trusted:e.isTrusted,pointerType:typeof e.pointerType==='string'?e.pointerType:''});
+            }
+          },true);
+        }
+      });
+      const box=await target.boundingBox();if(!box||box.width<=0||box.height<=0)throw new Error('QA_NAV_TARGET_MISSING');
+      await page.touchscreen.tap(box.x+box.width/2,box.y+box.height/2);
+      await expect(page).toHaveURL(/#zakupy$/);
+      await expect(page.locator('#view').getByRole('heading',{name:'Zakupy',exact:true})).toBeVisible();
+      await expect(target).toHaveAttribute('aria-current','page');
+      const events=await page.evaluate(()=>window.__qaTapEvents);
+      expect(trustedTap(events)).toBe(true);
+      expect(writes).toHaveLength(0);
+      expect([await getState('/api/registry'),await getState(weekPath)]).toEqual(snapshot);
+      touchProof.uiTap=true;
+      diag.touchProof=touchProof;
     }
     mark('NO_UNEXPECTED_NETWORK');
     expect(blocked).toHaveLength(0);
@@ -133,7 +175,7 @@ test('R2A-SMOKE',async({browser,page,context},info)=>{
     mark('VERSION_FORMAT');
     expect(version).toMatch(/^\d+(?:\.\d+){1,3}$/);
     mark('SUCCESS_ANNOTATION');
-    info.annotations.push({type:'r2a-metrics',description:JSON.stringify({version,viewport:page.viewportSize(),metrics,networkProbe:true,hostProbe:true,originProbe:true})});
+    info.annotations.push({type:'r2a-metrics',description:JSON.stringify({version,viewport:page.viewportSize(),metrics,networkProbe:true,hostProbe:true,originProbe:true,touchProof})});
     mark('BODY_COMPLETE');
   }catch(error){
     primary=error;diag.failure=diag.checkpoint;diag.errorClass=classify(error);throw error;
