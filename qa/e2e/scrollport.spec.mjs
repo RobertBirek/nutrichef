@@ -4,7 +4,8 @@ import { clock } from '../fixtures/synthetic.mjs';
 
 const variant=process.env.QA_SP_VARIANT;
 if(!['A','B'].includes(variant))throw new Error('QA_BAD_VARIANT');
-const ids=Array.from({length:13},(_,i)=>'qa-scroll-'+String(i+1).padStart(2,'0'));
+const repair=process.env.QA_SP_REPAIR==='1';
+const ids=Array.from({length:repair?31:13},(_,i)=>'qa-scroll-'+String(i+1).padStart(2,'0'));
 const queryAll='QA Scrollport',querySubset='QA Scrollport Selekcja';
 const more=page=>page.locator('#recipe-more').getByRole('button',{name:'Pokaż więcej'});
 const query=page=>page.getByRole('searchbox',{name:'Szukaj przepisów'});
@@ -37,8 +38,14 @@ async function library(x){
 async function observeInput(page){
   await page.evaluate(()=>{
     const stats={wheel:0,trustedWheel:0,scroll:0,trustedScroll:0,clicks:0,trustedClicks:0,touch:0,clickRows:null,
-      wheelTarget:'OTHER',wheelDelta:0,sentinelAtScroll:null};
+      wheelTarget:'OTHER',wheelDelta:0,sentinelAtScroll:null,trustedPageDown:0,keyFocus:false};
     window.__qaSP=stats;
+    document.addEventListener('keydown',event=>{
+      if(event.isTrusted&&event.key==='PageDown'){
+        stats.trustedPageDown++;
+        stats.keyFocus=event.target===document.activeElement&&event.target instanceof Element&&Boolean(event.target.closest('.main'));
+      }
+    },true);
     document.addEventListener('wheel',event=>{
       stats.wheel++;
       if(event.isTrusted)stats.trustedWheel++;
@@ -94,6 +101,24 @@ async function wheelToward(page,before){
   const delta=Math.max(80,Math.ceil(before.sentinelBottom-viewportBottom+32));
   await page.mouse.wheel(0,delta);
 }
+async function scrollOnce(page,x,before,webkit){
+  const cutoff=Math.min(before.height,before.navTop??before.height,before.mainBottom);
+  const range=Math.max(before.documentHeight-before.documentClient-before.windowY,
+    before.mainHeight-before.mainClient-before.mainY);
+  x.observe('preconditionRange',range);
+  x.observe('sentinelBeyondViewport',before.sentinelBottom>cutoff);
+  expect(range).toBeGreaterThan(0);
+  expect(before.sentinelBottom).toBeGreaterThan(cutoff);
+  if(webkit){
+    await query(page).focus();
+    await page.keyboard.press('PageDown');
+  }else await wheelToward(page,before);
+  await expect.poll(async()=>{
+    const [current,events]=await Promise.all([geometry(page),inputStats(page)]);
+    return (webkit?events.trustedPageDown===1&&events.keyFocus:events.trustedWheel===1&&events.wheelTarget==='MAIN')&&
+      events.trustedScroll>0&&(current.windowY>before.windowY||current.mainY>before.mainY);
+  }).toBe(true);
+}
 async function manual(page,x,_,expected){
   const initial=await idList(page);
   count(x,'before',initial);
@@ -128,12 +153,16 @@ function scenario(id,run){
 scenario('SP01',async()=>{});
 scenario('SP02',async(page,x,all)=>{
   await observeInput(page);
-  x.observe('inputMode','WHEEL');
+  const webkit=repair&&page.context().browser().browserType().name()==='webkit';
+  x.observe('inputMode',webkit?'PAGE_DOWN':'WHEEL');
   const before=await geometry(page);
   count(x,'before',await idList(page));
   try{
-    await wheelToward(page,before);
-    await expect.poll(async()=> (await inputStats(page)).trustedWheel).toBe(1);
+    if(repair)await scrollOnce(page,x,before,webkit);
+    else{
+      await wheelToward(page,before);
+      await expect.poll(async()=> (await inputStats(page)).trustedWheel).toBe(1);
+    }
     await expect(rows(page)).toHaveCount(12);
   }finally{
     const after=await geometry(page);
@@ -143,7 +172,7 @@ scenario('SP02',async(page,x,all)=>{
   const after=await geometry(page), input=await inputStats(page);
   expect(after.windowY>before.windowY||after.mainY>before.mainY).toBe(true);
   expect(input.trustedScroll).toBeGreaterThan(0);
-  expect(input.wheelTarget).toBe('MAIN');
+  if(!webkit)expect(input.wheelTarget).toBe('MAIN');
   expect(input.clicks).toBe(0);
   await checkRows(page,x,'after',12,all.length,all);
 });
@@ -166,16 +195,36 @@ scenario('SP04',async(page,x,all,touch)=>{
 scenario('SP05',async(page,x,all, touch)=>{
   // A real manual action makes the desktop two-column list long enough to scroll.
   await manual(page,x,touch,all);
+  if(repair){
+    count(x,'manual',await idList(page));
+    const input=await inputStats(page);
+    x.observe('manualTrustedClicks',input.trustedClicks);
+    x.observe('manualTouch',input.touch);
+  }
   await observeInput(page);
-  x.observe('inputMode','WHEEL');
+  const webkit=repair&&page.context().browser().browserType().name()==='webkit';
+  x.observe('inputMode',webkit?'PAGE_DOWN':'WHEEL');
   const before=await geometry(page);
   try{
-    await wheelToward(page,before);
-    await expect.poll(async()=> (await inputStats(page)).trustedWheel).toBe(1);
+    if(repair)await scrollOnce(page,x,before,webkit);
+    else{
+      await wheelToward(page,before);
+      await expect.poll(async()=> (await inputStats(page)).trustedWheel).toBe(1);
+    }
     await expect.poll(async()=>{
       const next=await geometry(page);return next.windowY>before.windowY||next.mainY>before.mainY;
     }).toBe(true);
-    await more(page).scrollIntoViewIfNeeded();
+    if(repair){
+      await expect.poll(async()=>{
+        const current=await geometry(page);
+        return (await idList(page)).length===all.length||current.hit==='ACTION';
+      }).toBe(true);
+      const found=await idList(page);
+      x.observe('exhausted',found.length===all.length);
+      expect(found.length).toBeLessThan(all.length);
+      expect(found).toEqual(all.slice(0,found.length));
+      expect((await inputStats(page)).clicks).toBe(0);
+    }else await more(page).scrollIntoViewIfNeeded();
   }finally{
     const after=await geometry(page);
     noteGeometry(x,before,after,await inputStats(page));

@@ -245,21 +245,69 @@ const scrollBooleans=[...scrollPhases.map(phase=>phase+'Unique'),...['before','a
   ['topLevel','navVisible','navHit'].map(field=>phase+'_'+field))];
 export const scrollCheckpoints=new Set(['NONE','PREVIEW_START','INITIAL_OPEN','LIBRARY','NETWORK_GUARD','COMPLETE',
   'SP01','SP02','SP03','SP04','SP05','SP06']);
-export function safeScrollMetrics(raw){
+export function safeScrollMetrics(raw,repair=false){
   const out={};
   if(!raw||typeof raw!=='object')return out;
-  for(const field of scrollNumbers){
+  for(const field of (repair?[...scrollNumbers,'preconditionRange','trustedPageDown','manualCount','manualTrustedClicks','manualTouch']:scrollNumbers)){
     const value=raw[field];
     if(typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=1000000)out[field]=Math.round(value*100)/100;
   }
-  for(const field of scrollBooleans)if(typeof raw[field]==='boolean')out[field]=raw[field];
+  for(const field of (repair?[...scrollBooleans,'keyFocus','manualUnique','sentinelBeyondViewport','exhausted']:scrollBooleans))if(typeof raw[field]==='boolean')out[field]=raw[field];
   const enums={
-    scrollTarget:['MAIN','DOCUMENT','NONE'],wheelTarget:['MAIN','OTHER'],inputMode:['WHEEL','TAP','CLICK'],
+    scrollTarget:['MAIN','DOCUMENT','NONE'],wheelTarget:['MAIN','OTHER'],inputMode:repair?['WHEEL','TAP','CLICK','PAGE_DOWN']:['WHEEL','TAP','CLICK'],
     before_hit:['ACTION','NAV','OTHER','NONE'],after_hit:['ACTION','NAV','OTHER','NONE']
   };
   for(const [field,options] of Object.entries(enums))if(options.includes(raw[field]))out[field]=raw[field];
   return out;
 }
+const repairVersions={chromium:'159.0.8154.6',webkit:'27.2'};
+const repairSources={A:'35fd6af0bc977780757c73062b04fcbd64883f95',B:'13b41fe53764c4ccf79c036c230a55091ac96309'};
+
+export function readScrollRepairProof(test,result,variant,project,id){
+  const annotation=[...(result.annotations??[]),...(test.annotations??[])].find(a=>a.type==='scrollport-repair-proof');
+  if(typeof annotation?.description!=='string')return {reason:'PROOF_MISSING'};
+  if(annotation.description.length>4096)return {reason:'PROOF_LIMIT'};
+  let proof;
+  try{proof=JSON.parse(annotation.description);}catch{return {reason:'PROOF_PARSE'};}
+  if(proof?.format!==2||proof.version!==repairVersions[project.split('-')[0]])return {reason:'PROOF_VERSION'};
+  if(proof.variant!==variant||proof.project!==project||proof.id!==id)return {reason:'PROOF_KEY'};
+  if(proof.cleanup!==true)return {reason:'CLEANUP'};
+  const metrics=safeScrollMetrics(proof.observations,true);
+  if(!proof.observations||Array.isArray(proof.observations)||typeof proof.observations!=='object')
+    return {reason:'PROOF_METRIC'};
+  return {reason:'NONE',metrics,version:proof.version,checkpoint:select(scrollCheckpoints,proof.checkpoint),
+    error:select(errorClasses,proof.error),cleanup:true};
+}
+
+class ScrollRepairReporter{
+  constructor(){
+    this.variant=process.env.QA_SP_VARIANT;
+    this.keys=scrollKeys(this.variant);
+    this.results=new Map();
+    this.errors={unknown:0,duplicate:0,retry:0,runner:0};
+  }
+  onTestEnd(test,result){
+    const project=test.parent.project()?.name,id=test.title,identity=key(project,id);
+    if(!this.keys.has(identity)){this.errors.unknown++;return;}
+    if(this.results.has(identity)){this.errors.duplicate++;return;}
+    if(result.retry!==0)this.errors.retry++;
+    const engineStatus=select(statuses,result.status);
+    const proof=readScrollRepairProof(test,result,this.variant,project,id);
+    this.results.set(identity,{variant:this.variant,project,id,engineStatus,elapsed:finite(result.duration,3600000),...proof});
+  }
+  onError(){this.errors.runner++;}
+  onEnd(result){
+    if(!process.env.QA_REPORT_PATH)return {status:'failed'};
+    const rows=[...this.keys].map(identity=>{
+      const [project,id]=identity.split(':');
+      return this.results.get(identity)??{variant:this.variant,project,id,engineStatus:'NOT_REPORTED',reason:'RESULT_MISSING'};
+    });
+    writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify({schemaVersion:2,suite:'SCROLLPORT_REPAIR',
+      variant:this.variant,source:process.env.QA_SP_SOURCE===repairSources[this.variant]?repairSources[this.variant]:null,
+      runnerStatus:select(statuses,result.status),errors:this.errors,rows})+'\n',{mode:0o600});
+  }
+}
+
 class ScrollReporter{
   constructor(){this.variant=process.env.QA_SP_VARIANT;this.rows=[];this.bad=false;this.keys=scrollKeys(this.variant);}
   onTestEnd(test,result){
@@ -285,7 +333,7 @@ class ScrollReporter{
 }
 
 export default class SanitizedReporter {
-  constructor(){if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
+  constructor(){if(process.env.QA_SP_VARIANT&&process.env.QA_SP_REPAIR==='1')return new ScrollRepairReporter();if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}

@@ -30,8 +30,9 @@ for(const name of ['0005_nutrichef_hydration.sql','0006_nutrichef_medications.sq
 }
 if(seeded)seed(sqlite,owner,new Date());
 if(variant){
-  const recipes=Array.from({length:13},(_,index)=>({
-    id:'qa-scroll-'+String(index+1).padStart(2,'0'),name:'QA Scrollport '+(index<8?'Selekcja':'Pozostale')+' '+(index+1),
+  const repair=process.argv.includes('--scrollport-repair');
+  const recipes=Array.from({length:repair?31:13},(_,index)=>({
+    id:'qa-scroll-'+String(index+1).padStart(2,'0'),name:'QA Scrollport '+(index<8?'Selekcja':'Pozostale')+' '+(index+1)+(repair?' – pieczone warzywa korzeniowe z rozmarynem, kaszą gryczaną, prażonymi pestkami i kremowym sosem jogurtowo-ziołowym podane z chrupiącą sałatką z kapusty i jabłek':''),
     servings:1,minutes:5,portable:false,addedAlcohol:false,allergens:'',
     ingredients:[{name:'QA składnik testowy',quantity:50,unit:'g'}],steps:['QA krok testowy']
   }));

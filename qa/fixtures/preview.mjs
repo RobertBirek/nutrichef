@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 const script=fileURLToPath(new URL('../preview/server.mjs',import.meta.url));
 export async function startPreview({noAuth=false,seeded=false,clock,failWrite=false,scrollport}={}){
-  const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[]),...(scrollport?['--scrollport='+scrollport]:[])],{
+  const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[]),...(scrollport?['--scrollport='+scrollport,...(process.env.QA_SP_REPAIR==='1'?['--scrollport-repair']:[])]:[])],{
     stdio:['ignore','ignore','ignore','ipc'],
     env:{PATH:process.env.PATH||'',HOME:process.env.HOME||'',TZ:'Europe/Warsaw',NODE_NO_WARNINGS:'1'}
   });
@@ -218,6 +218,11 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       try{if(preview){await preview.stop();marks.cleanup=contextClosed;}}
       finally{
         info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
+        if(sp&&process.env.QA_SP_REPAIR==='1'){
+          info.annotations.push({type:'scrollport-repair-proof',description:JSON.stringify({
+            format:2,variant:sp,id:info.title,project:info.project.name,...proof,...marks
+          })});
+        }
         if(diagnostic)info.annotations.push({type:sp?'scrollport-proof':mobileFix?'r2b-r2b-proof':reloadSuite?'r2b-r2a-proof':'r2b-r1-proof',description:JSON.stringify({...proof,...marks})});
       }
     }
