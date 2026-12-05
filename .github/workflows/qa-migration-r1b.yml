@@ -1,0 +1,170 @@
+name: NC-INFRA-002 R1B migration integrity regression
+on:
+  push:
+    branches:
+      - infra/qa-migration-r1b
+    paths:
+      - '.github/workflows/qa-migration-r1b.yml'
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      TZ: Europe/Warsaw
+      NO_COLOR: '1'
+      FORCE_COLOR: '0'
+      EXPECTED_SHA: 8aa8bbb6a1deed0511319cb4d64353ca21bebb29
+      EXPECTED_TREE: a27c5e15527759b579fb3f574ad018eed33bc99e
+    steps:
+      - name: Checkout approved baseline
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 8aa8bbb6a1deed0511319cb4d64353ca21bebb29
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify source and environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(node -p "require('./package.json').version")" = '2.43.3'
+          test "$(node --version)" = 'v24.22.3'
+          git diff --quiet
+          git diff --cached --quiet
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "WORKFLOW_SHA=$GITHUB_SHA"
+          echo 'APP_VERSION=2.43.3'
+          node --version
+          npm --version
+          uname -srm
+          if git cat-file -e 'a8461a4b87af04b523907db75b9e5fc66ea3a689^{commit}' 2>/dev/null; then
+            echo 'RECOVERY_REFERENCE=AVAILABLE'
+          else
+            echo 'RECOVERY_REFERENCE=MISSING'
+          fi
+      - name: Verify test-only diff and independently verify manifest provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { verifyMigrationIntegrity } from './tests/migration-integrity.mjs';
+          const baseline = 'cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86';
+          const git = (...args) => execFileSync('git',args,{stdio:['ignore','pipe','pipe']});
+          const hash = data => createHash('sha256').update(data).digest('hex');
+          const show = (ref,path) => git('show',ref+':drizzle/'+path);
+          const list = ref => git('ls-tree','-r','--name-only',ref,'--','drizzle').toString().trim().split('\n').sort();
+          const expectedSources = [
+            [2,'219a205fd89e8da1b5ded34618a1a0e4ffd21de1','23e01e65001b52a807879c6dec7d04a40a69f809',5],
+            [7,'c76f0df8b5318f8131d7ae76138ac509856c852b','79b9142cef420d6d3972edcb607763955f2bb87f',6],
+            [8,baseline,'451847eba2bdca5a7871a24c5f7a2cd32fa1ac52',7]
+          ];
+          try {
+            const changed = git('diff','--name-only',baseline,'HEAD').toString().trim().split('\n').sort();
+            assert.deepEqual(changed,['tests/fixtures/migration-integrity-v1.json','tests/migration-integrity.mjs','tests/recovery.mjs'].sort());
+            assert.equal(git('rev-parse',baseline+'^{tree}').toString().trim(),'451847eba2bdca5a7871a24c5f7a2cd32fa1ac52');
+            const m = JSON.parse(readFileSync('tests/fixtures/migration-integrity-v1.json','utf8'));
+            assert.deepEqual(m.sources.map(s=>[s.issue,s.commit,s.tree,s.entryCount]),expectedSources);
+            assert.deepEqual(verifyMigrationIntegrity(),{migrations:7,journalEntries:7});
+            for(const s of m.sources) {
+              assert.equal(git('rev-parse',s.commit+'^{tree}').toString().trim(),s.tree);
+              const jr=show(s.commit,'meta/_journal.json');
+              assert.equal(hash(jr),s.journalSha256);
+              assert.deepEqual(JSON.parse(jr),{...m.journal.value,entries:m.journal.value.entries.slice(0,s.entryCount)});
+              assert.deepEqual(list(s.commit),[...m.migrations.slice(0,s.entryCount).map(f=>'drizzle/'+f.path),'drizzle/meta/_journal.json'].sort());
+              for(const f of m.migrations.slice(0,s.entryCount)) {
+                assert.equal(hash(show(s.commit,f.path)),f.sha256);
+              }
+            }
+            console.log('R1B_TEST_ONLY_DIFF=PASS');
+            console.log('R1B_SOURCE_PROVENANCE=3/3');
+            console.log('R1B_MIGRATION_HASHES=7/7');
+            console.log('R1B_JOURNAL_CHAIN=5_TO_6_TO_7');
+            console.log('R1B_MANIFEST_CHECK=PASS');
+          } catch {
+            console.log('R1B_MANIFEST_CHECK=FAIL');
+            process.exitCode = 1;
+          }
+          EOF
+      - name: Full QA regression and sanitized counts
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(mktemp "$RUNNER_TEMP/nc-r1.XXXXXXXX")"
+          chmod 600 "$raw"
+          trap 'rm -f -- "$raw"' EXIT
+          unset NC004_REPORT_EXAMPLES NC42_EXAMPLES
+          set +e
+          npm test >"$raw" 2>&1
+          rc=$?
+          set -e
+          echo "NPM_TEST_EXIT=$rc"
+          export NC_TEST_LOG="$raw" NC_TEST_EXIT="$rc"
+          node --input-type=module <<'EOF'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          const data = readFileSync(process.env.NC_TEST_LOG, 'utf8');
+          const counts = {};
+          for (const key of ['tests','pass','fail','cancelled','skipped','todo']) {
+            const regex = new RegExp('^\\s*(?:ℹ\\s+|#\\s+)' + key + '\\s+(\\d+)\\s*$', 'gm');
+            const matches = [...data.matchAll(regex)];
+            if (matches.length !== 1) {
+              console.log('REPORT_STATUS=MISSING_OR_AMBIGUOUS');
+              process.exit(1);
+            }
+            counts[key] = Number(matches[0][1]);
+          }
+          if (Object.values(counts).some(n => !Number.isSafeInteger(n) || n < 0) ||
+              counts.tests !== counts.pass + counts.fail + counts.cancelled + counts.skipped + counts.todo) {
+            console.log('REPORT_STATUS=INCONSISTENT');
+            process.exit(1);
+          }
+          const rc = Number(process.env.NC_TEST_EXIT);
+          const result = rc === 0 && counts.tests === 136 && counts.pass === 136 &&
+            counts.fail === 0 && counts.cancelled === 0 && counts.skipped === 0 && counts.todo === 0;
+          for (const [k,v] of Object.entries(counts)) console.log('NC_' + k.toUpperCase() + '=' + v);
+          console.log('REPORT_STATUS=PARSED');
+          const cases = Array.from({length:12},(_,i)=>'R1B-M'+String(i+1).padStart(2,'0'));
+          let casePasses = 0;
+          for (const id of cases) {
+            const match = data.split(/\r?\n/).filter(line => {
+              const t = line.trimStart();
+              return t.startsWith('✔ '+id+' ') || t.startsWith('✖ '+id+' ') ||
+                new RegExp('^(?:ok|not ok) \\d+ - '+id+' ').test(t);
+            });
+            const good = match.length===1 && /^(?:✔ |ok )/.test(match[0].trimStart());
+            if (good) casePasses++;
+            console.log(id+'='+(good?'PASS':'FAIL_OR_UNVERIFIED'));
+          }
+          console.log('R1B_CASES_PASS='+casePasses+'/12');
+          if (casePasses!==12) process.exitCode=1;
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+            '## NC-INFRA-002 R1B QA regression\n\n' +
+            '| Metric | Value |\n|---|---:|\n' +
+            Object.entries(counts).map(([k,v]) => '| '+k+' | '+v+' |').join('\n') +
+            '\n| npm test exit | '+rc+' |\n\n' +
+            'QA test patch: 8aa8bbb6a1deed0511319cb4d64353ca21bebb29 (2.43.3 application; test-only modifications).\n' +
+            'Synthetic data only. Raw logs withheld.\n');
+          if (!result) process.exitCode = 1;
+          EOF
+          test "$rc" -eq 0
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          echo 'TRACKED_SOURCE=UNCHANGED'
