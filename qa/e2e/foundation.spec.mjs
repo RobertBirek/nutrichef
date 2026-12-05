@@ -50,11 +50,12 @@ test('R2A-SMOKE',async({browser,page,context},info)=>{
     mark('EMPTY_STOCKS');
     expect(synthetic.data.stocks).toHaveLength(0);
     const responses=new Set();
+    let weekPath=null;
     page.on('response',r=>{
       if(r.ok()&&new URL(r.url()).origin===preview.origin){
         const p=new URL(r.url()).pathname;
         if(p==='/api/registry')responses.add('registry');
-        if(/^\/api\/weeks\/\d{4}-\d{2}-\d{2}$/.test(p))responses.add('week');
+        if(/^\/api\/weeks\/\d{4}-\d{2}-\d{2}$/.test(p)){responses.add('week');weekPath=p;}
         if(p==='/api/reservations')responses.add('reservations');
       }
     });
@@ -126,7 +127,7 @@ test('R2A-SMOKE',async({browser,page,context},info)=>{
       mark('UI_TOUCH_NAV');
       const writes=[];
       page.on('request',r=>{if(new URL(r.url()).origin===preview.origin&&!['GET','HEAD','OPTIONS'].includes(r.method()))writes.push('WRITE');});
-      const weekPath=await page.evaluate(()=>performance.getEntriesByType('resource').map(e=>new URL(e.name).pathname).find(p=>/^\/api\/weeks\/\d{4}-\d{2}-\d{2}$/.test(p))||null);
+
       // The app must have loaded an actual week before testing read-only navigation.
       if(!weekPath)throw new Error('QA_WEEK_PATH_MISSING');
       const getState=async path=>{const r=await fetch(preview.origin+path);if(!r.ok)throw new Error('QA_STATE_READ_FAILED');return r.json();};
