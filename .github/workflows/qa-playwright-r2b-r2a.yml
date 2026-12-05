@@ -1,0 +1,133 @@
+name: NC-INFRA-002 R2B-R2A isolated reload proof
+on:
+  push:
+    branches:
+      - infra/qa-playwright-r2b-r2a
+    paths:
+      - '.github/workflows/qa-playwright-r2b-r2a.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      APP_SHA: cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86
+      APP_TREE: 451847eba2bdca5a7871a24c5f7a2cd32fa1ac52
+      CI: 'true'
+      TZ: Europe/Warsaw
+      NO_COLOR: '1'
+      FORCE_COLOR: '0'
+      EXPECTED_SHA: 1193c72159cddd85488de9022f9b048c5e984239
+      EXPECTED_TREE: 1b096e9109a101124c6d5f0446177ee3443a9f8d
+    steps:
+      - name: Checkout approved QA harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 1193c72159cddd85488de9022f9b048c5e984239
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify source and dependency provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(node --version)" = 'v24.22.3'
+          git diff --quiet
+          git diff --cached --quiet
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "WORKFLOW_SHA=$GITHUB_SHA"
+          echo "RUN_ID=$GITHUB_RUN_ID"
+          echo "RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          node --version
+          npm --version
+          uname -srm
+          test "$(npm --version)" = '11.19.1'
+          test "$(git rev-parse "$APP_SHA^{tree}")" = "$APP_TREE"
+          echo "APP_SHA=$APP_SHA"
+          echo "APP_TREE=$APP_TREE"
+          QA_SUITE=R2B QA_RELOAD_SUITE=1 node qa/scripts/verify-source.mjs
+      - name: Install locked Playwright and official browsers
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(mktemp "$RUNNER_TEMP/nc-install.XXXXXXXX")"
+          chmod 600 "$raw"
+          trap 'rm -f -- "$raw"' EXIT
+          if ! npm ci --prefix qa --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=DEPENDENCY_FAILURE'; exit 1
+          fi
+          test "$(node -p "require('./qa/node_modules/@playwright/test/package.json').version")" = '1.65.2'
+          if ! node qa/node_modules/@playwright/test/cli.js install --with-deps chromium webkit firefox >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=BROWSER_OR_SYSTEM_DEPENDENCY_FAILURE'; exit 1
+          fi
+          echo 'R2A_INSTALL=PASS'
+          node qa/node_modules/@playwright/test/cli.js --version
+      - name: Execute only the 11 authorized reload cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/nc-r2b-r2a.XXXXXXXX")"
+          chmod 700 "$tmp"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat >"$tmp/run.sh" <<'EOF'
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          test "$(ip -o link show | wc -l)" -eq 1
+          test -z "$(ip route show)"
+          test -z "$(ip -6 route show default)"
+          echo 'R2B_R2A_NETWORK=LOOPBACK_ONLY'
+          if ! npm run build >"$QA_TEMP/build.log" 2>&1; then echo 'R2B_R2A_BUILD=FAIL'; exit 1; fi
+          sha256sum dist/server/index.js | awk '{print "DIST_SHA256="$1}'
+          node qa/scripts/verify-report.mjs reload-unit
+          export QA_SUITE=R2B QA_RELOAD_SUITE=1 QA_REPORT_PATH="$QA_TEMP/diagnostic.json"
+          grep='^(chromium-mobile .* (F08|F09)|chromium-tablet .* (F08|F09)|chromium-desktop .* (F08|F09|S02)|webkit-desktop .* (F08|F09)|firefox-desktop .* (F08|F09))$'
+          cli=qa/node_modules/@playwright/test/cli.js
+          if ! node "$cli" test --config qa/playwright.config.mjs --grep "$grep" --list --reporter=json >"$QA_TEMP/discovery.json" 2>"$QA_TEMP/discovery.err"; then
+            echo 'R2B_R2A_PREFLIGHT_MATRIX=FAIL'; exit 1
+          fi
+          node --input-type=module <<'CHECK'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {reloadKeys} from './qa/reporters/sanitized.mjs';
+          try{
+            const report=JSON.parse(readFileSync(process.env.QA_TEMP+'/discovery.json','utf8'));
+            const actual=[];
+            const visit=suite=>{
+              for(const spec of suite.specs??[])for(const test of spec.tests)actual.push(test.projectName+':'+spec.title);
+              for(const child of suite.suites??[])visit(child);
+            };
+            for(const suite of report.suites)visit(suite);
+            assert.deepEqual(actual.sort(),[...reloadKeys()].sort());
+            assert.equal(actual.length,11);
+            console.log('R2B_R2A_PREFLIGHT_MATRIX=11');
+          }catch{console.log('R2B_R2A_PREFLIGHT_MATRIX=FAIL');process.exitCode=1;}
+          CHECK
+          export QA_EXPECTED_REF="$1"
+          test "$(git rev-parse HEAD)" = "$QA_EXPECTED_REF"
+          rc=0
+          node "$cli" test --config qa/playwright.config.mjs --grep "$grep" >"$QA_TEMP/diagnostic.log" 2>&1 || rc=$?
+          echo "R2B_R2A_PLAYWRIGHT_EXIT=$rc"
+          node qa/scripts/verify-report.mjs reload "$rc" "$QA_EXPECTED_REF"
+          EOF
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups -- env -i HOME="$3" PATH="$4" TZ=Europe/Warsaw CI=true NO_COLOR=1 FORCE_COLOR=0 QA_TEMP="$5" QA_OUTPUT_DIR="$5/results" bash "$5/run.sh" "$6"
+          ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$tmp" "$EXPECTED_SHA"
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          echo 'TRACKED_SOURCE=UNCHANGED'
