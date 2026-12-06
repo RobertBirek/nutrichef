@@ -157,6 +157,7 @@ function appendRecipeRows(start) {
   list.insertAdjacentHTML("beforeend", rows.join(""));
   more.hidden = end === recipeMatches.length;
   $("recipe-count").textContent = end ? `Wyświetlono ${end} z ${recipeMatches.length}` : "";
+  recipeObserver?.takeRecords();
   recipeObserver?.disconnect();
   if (!more.hidden && recipeScrolled) recipeObserver?.observe(more);
 }
@@ -181,18 +182,25 @@ function mountRecipeBook() {
   });
   if ("IntersectionObserver" in window) {
     recipeObserver = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) loadMoreRecipes();
+      if (recipeScrolled && entries.some(entry => entry.isIntersecting && entry.target === $("recipe-more") && !entry.target.hidden)) {
+        loadMoreRecipes();
+      }
     }, { rootMargin: "0px 0px 80px 0px" });
   }
 }
 
-window.addEventListener("scroll", () => {
+const recipeScrollport = $("content");
+const recipeMobileLayout = window.matchMedia("(width < 1000px)");
+function onRecipeScroll(event) {
+  const scrollport = recipeMobileLayout.matches ? recipeScrollport : document;
   const more = $("recipe-more");
-  if (!recipeScrolled && window.scrollY > 0 && more && !more.hidden) {
+  if (event.target === scrollport && !recipeScrolled && more && !more.hidden) {
     recipeScrolled = true;
     recipeObserver?.observe(more);
   }
-}, { passive: true });
+}
+window.addEventListener("scroll", onRecipeScroll, { passive: true });
+recipeScrollport.addEventListener("scroll", onRecipeScroll, { passive: true });
 
 function render() {
   const page = currentPage();
