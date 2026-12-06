@@ -1,0 +1,163 @@
+name: NC-INFRA-002 R2B-R2B-R2A-R1 targeted scrollport diagnostics
+on:
+  push:
+    branches:
+      - infra/qa-playwright-r2b-r2b-r2a-r1
+    paths:
+      - '.github/workflows/qa-playwright-scrollport-targeted.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      APP_SHA: cb9b1a3f594fe81abf73ab5f7e6a03f68d5f0b86
+      APP_TREE: 451847eba2bdca5a7871a24c5f7a2cd32fa1ac52
+      CI: 'true'
+      TZ: Europe/Warsaw
+      NO_COLOR: '1'
+      FORCE_COLOR: '0'
+      EXPECTED_SHA: 750d8799f485f9241e09c3a107f3901c950b1714
+      EXPECTED_TREE: ad20532a6feb2407dbc9252df56b2978a049f1d2
+    steps:
+      - name: Checkout approved QA harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 750d8799f485f9241e09c3a107f3901c950b1714
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout pinned source A
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 35fd6af0bc977780757c73062b04fcbd64883f95
+          path: .qa-source-a
+          persist-credentials: false
+      - name: Checkout pinned source B
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 13b41fe53764c4ccf79c036c230a55091ac96309
+          path: .qa-source-b
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify source and dependency provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(node --version)" = 'v24.22.3'
+          git diff --quiet
+          git diff --cached --quiet
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "WORKFLOW_SHA=$GITHUB_SHA"
+          echo "RUN_ID=$GITHUB_RUN_ID"
+          echo "RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          node --version
+          npm --version
+          uname -srm
+          test "$(npm --version)" = '11.19.1'
+          test "$(git rev-parse "$APP_SHA^{tree}")" = "$APP_TREE"
+          echo "APP_SHA=$APP_SHA"
+          echo "APP_TREE=$APP_TREE"
+          QA_SUITE=R2B QA_SCROLLPORT=1 QA_SP_TARGETED=1 node qa/scripts/verify-source.mjs
+      - name: Install locked Playwright and official browsers
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(mktemp "$RUNNER_TEMP/nc-install.XXXXXXXX")"
+          chmod 600 "$raw"
+          trap 'rm -f -- "$raw"' EXIT
+          if ! npm ci --prefix qa --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=DEPENDENCY_FAILURE'; exit 1
+          fi
+          test "$(node -p "require('./qa/node_modules/@playwright/test/package.json').version")" = '1.65.2'
+          if ! node qa/node_modules/@playwright/test/cli.js install --with-deps chromium webkit >"$raw" 2>&1; then
+            echo 'R2A_INSTALL=BROWSER_OR_SYSTEM_DEPENDENCY_FAILURE'; exit 1
+          fi
+          echo 'R2A_INSTALL=PASS'
+          node qa/node_modules/@playwright/test/cli.js --version
+      - name: Run exact A/B scrollport matrix in isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/nc-scrollport.XXXXXXXX")"
+          chmod 700 "$tmp"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat >"$tmp/run.sh" <<'EOF'
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          test "$(ip -o link show | wc -l)" -eq 1
+          test -z "$(ip route show)"
+          test -z "$(ip -6 route show default)"
+          echo 'SP_NETWORK=LOOPBACK_ONLY'
+          for variant in A B; do
+            dir=".qa-source-${variant,,}"
+            (cd "$dir" && git ls-files -z | xargs -0 chmod a-w --)
+            if ! (cd "$dir" && npm run build) >"$QA_TEMP/$variant-build.log" 2>&1; then
+              echo "SP_BUILD=$variant:FAIL"; exit 1
+            fi
+            sha256sum "$dir/dist/server/index.js" | awk -v v="$variant" '{print "SP_BUILD_SHA256="v" "$1}'
+          done
+          export QA_SP_TARGETED=1
+          node qa/scripts/verify-report.mjs td-unit
+          cli=qa/node_modules/@playwright/test/cli.js
+          config=qa/fixtures/scrollport-targeted.mjs
+          for variant in A B; do
+            if ! QA_SP_VARIANT="$variant" node "$cli" test --config "$config" --list --reporter=json >"$QA_TEMP/$variant-discovery.json" 2>"$QA_TEMP/$variant-discovery.err"; then
+              echo "SP_PREFLIGHT_MATRIX=$variant:FAIL"; exit 1
+            fi
+            node --input-type=module - "$variant" <<'MATRIX'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {tdKeys} from './qa/reporters/sanitized.mjs';
+          const variant=process.argv[2];
+          try{
+            const report=JSON.parse(readFileSync(process.env.QA_TEMP+'/'+variant+'-discovery.json','utf8'));
+            const actual=[];
+            const visit=suite=>{
+              for(const spec of suite.specs??[])for(const test of spec.tests)actual.push(test.projectName+':'+spec.title);
+              for(const child of suite.suites??[])visit(child);
+            };
+            for(const suite of report.suites)visit(suite);
+            assert.deepEqual(actual.sort(),[...tdKeys(variant)].sort());
+            assert.equal(actual.length,variant==='A'?6:4);
+            console.log('SP_PREFLIGHT_MATRIX='+variant+':'+actual.length);
+          }catch{console.log('SP_PREFLIGHT_MATRIX='+variant+':FAIL');process.exitCode=1;}
+          MATRIX
+          done
+          aggregate=0
+          for variant in A B; do
+            export QA_SP_VARIANT="$variant"
+            export QA_SP_SOURCE="$(git -C ".qa-source-${variant,,}" rev-parse HEAD)"
+            export QA_REPORT_PATH="$QA_TEMP/$variant-report.json"
+            rc=0
+            node "$cli" test --config "$config" >"$QA_TEMP/$variant-browser.log" 2>&1 || rc=$?
+            echo "SP_PLAYWRIGHT_EXIT=$variant:$rc"
+            if ! node qa/scripts/verify-report.mjs td "$rc" "$variant"; then aggregate=1; fi
+          done
+          exit "$aggregate"
+          EOF
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups -- env -i HOME="$3" PATH="$4" TZ=Europe/Warsaw CI=true NO_COLOR=1 FORCE_COLOR=0 QA_TEMP="$5" QA_OUTPUT_DIR="$5/results" bash "$5/run.sh"
+          ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$tmp"
+      - name: Verify tracked source unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          for dir in .qa-source-a .qa-source-b; do
+            git -C "$dir" diff --quiet
+            git -C "$dir" diff --cached --quiet
+          done
+          echo 'SP_TRACKED_SOURCES=UNCHANGED'
