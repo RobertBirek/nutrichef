@@ -514,6 +514,78 @@ function repairUnit(){
 const tdPhaseAllow=new Set(['PREVIEW','INITIAL_OPEN','LIBRARY','BUILTIN','NAVIGATE','QUERY','INITIAL_ROWS','PRE_ACTION',
   'ACTIVATE','MANUAL_ASSERT','FOCUS','INPUT','AUTO_ASSERT','GEOMETRY','CONTEXT_CLOSE','PREVIEW_CLOSE']);
 const tdStatusAllow=new Set(['passed','failed','timedOut','skipped','interrupted','NOT_REPORTED']);
+const tdFunctional={
+  TD01:['PREVIEW','INITIAL_OPEN','LIBRARY','BUILTIN','NAVIGATE','QUERY','INITIAL_ROWS','PRE_ACTION','ACTIVATE','MANUAL_ASSERT'],
+  TD02:['PREVIEW','INITIAL_OPEN','LIBRARY','BUILTIN','NAVIGATE','INITIAL_ROWS','FOCUS','INPUT','AUTO_ASSERT'],
+  TD03:['PREVIEW','INITIAL_OPEN','LIBRARY','BUILTIN','NAVIGATE','INITIAL_ROWS','INPUT','AUTO_ASSERT'],
+  TD04:['PREVIEW','INITIAL_OPEN','LIBRARY','BUILTIN','NAVIGATE','INITIAL_ROWS','PRE_ACTION','ACTIVATE','MANUAL_ASSERT','INPUT','GEOMETRY']
+};
+function tdEvidence(row){
+  const {id,project,phases,metrics:m,engineStatus:status}=row;
+  const expected=tdFunctional[id], clean=['CONTEXT_CLOSE','PREVIEW_CLOSE'];
+  const begun=phases.started.filter(x=>!clean.includes(x));
+  const finished=phases.completed.filter(x=>!clean.includes(x));
+  const first=begun.find(x=>!finished.includes(x))??'UNKNOWN';
+  const last=finished.at(-1)??'UNKNOWN';
+  const result=(reason,classification='UNKNOWN')=>({reason,classification,
+    firstIncompletePhase:first,lastCompletedFunctionalPhase:last});
+  if(status==='NOT_REPORTED')return result('RESULT_MISSING');
+  if(status==='timedOut')return result('TIMEOUT');
+  const prefix=(actual,pattern)=>actual.every((x,i)=>x===pattern[i]);
+  if(!phases.valid||!prefix(begun,expected)||!prefix(finished,begun)||begun.length-finished.length>1)
+    return result('PHASE_INVALID','QA');
+  if(!['passed','failed'].includes(status))return result('ENGINE_INCOMPLETE');
+  if(row.proofReason!=='NONE')return result(row.proofReason,'QA');
+  if(!row.browserVersion||row.elapsed===null||row.cleanup!==true||
+    !clean.every(x=>phases.started.includes(x)&&phases.completed.includes(x)))return result('METADATA_INCOMPLETE','QA');
+  if(first!=='UNKNOWN'&&expected.indexOf(first)<expected.indexOf(id==='TD01'||id==='TD04'?'ACTIVATE':'INPUT'))
+    return result('EARLY_PHASE');
+  if(status==='passed'&&(finished.length!==expected.length||!row.guard))return result('PHASE_OR_GUARD','QA');
+  const viewport={
+    'chromium-mobile':[390,844,3],'webkit-mobile':[390,844,3],
+    'chromium-tablet':[768,1024,2],'chromium-desktop':[1440,900,1]
+  }[project];
+  const geometry=g=>g&&[g.count,g.y,g.main,g.top,g.bottom,g.range].every(Number.isFinite)&&
+    [g.width,g.height,g.dpr].every((x,i)=>x===viewport[i])&&typeof g.hit==='boolean';
+  const trace=(events,kind)=>events?.trace?.some(x=>x[0]===kind);
+  if(id==='TD01'||id==='TD04'){
+    const pre=m.before, act=m.activation;
+    if(!geometry(pre?.geometry)||!geometry(act?.geometry)||pre.geometry.count!==6||pre.events.clicks!==0||
+      !begun.includes('ACTIVATE'))return result('ACTIVATION_UNOBSERVED');
+    const manual=act.events.clicks===1&&act.events.clickRows===6&&trace(act.events,'CLICK')&&
+      (id==='TD04'||(act.events.taps>0&&trace(act.events,'TOUCH')));
+    if(!manual||!finished.includes('MANUAL_ASSERT')){
+      const autoload=act.events.trace.findIndex(x=>x[0]==='ROWS'&&x[1]>6);
+      const touch=act.events.trace.findIndex(x=>x[0]==='TOUCH'||x[0]==='CLICK');
+      if(id==='TD01'&&status==='failed'&&['ACTIVATE','MANUAL_ASSERT'].includes(first)&&autoload>=0&&
+        (touch<0||autoload<touch)&&act.events.trace.slice(0,autoload).some(x=>x[0]==='SCROLL')&&
+        (act.geometry.y>pre.geometry.y||act.geometry.main>pre.geometry.main))return result('NONE','QA');
+      return result('ACTIVATION_UNRESOLVED');
+    }
+    if(id==='TD01')return status==='passed'&&act.geometry.count===12?result('NONE','QA'):result('ACTIVATION_UNRESOLVED');
+  }
+  const b=m.beforeScroll,a=m.afterInput,f=m.final;
+  if(!geometry(b?.geometry)||!geometry(a?.geometry)||!(b.geometry.range>0)||
+    !begun.includes('INPUT')||!finished.includes('INPUT'))return result('INPUT_UNAVAILABLE');
+  const key=id==='TD02';
+  const clicks=id==='TD04'?1:0;
+  if(b.events.clicks!==clicks||a.events.clicks!==clicks||
+    (key?!(a.events.keys===1&&a.events.focus&&trace(a.events,'END')):!(a.events.wheels===1&&trace(a.events,'WHEEL')))||
+    !trace(a.events,'SCROLL')||!(a.events.scrolls>b.events.scrolls)||
+    !(a.geometry.y>b.geometry.y||a.geometry.main>b.geometry.main))return result('INPUT_UNAVAILABLE');
+  if(id==='TD04'){
+    const g=f?.geometry;
+    if(status!=='passed'||!geometry(g)||b.geometry.count!==12||g.count<12||f.events.clicks!==1||!m.stableHit||
+      !g.topLevel||g.nav!==false||!(g.overflow>=0&&g.overflow<=1&&g.mainOverflow>=0&&g.mainOverflow<=1))
+      return result('GEOMETRY_UNRESOLVED');
+    return result('NONE','QA');
+  }
+  if(b.geometry.count!==6||!Number.isFinite(a.events.scrollTop)||a.events.scrollTop>a.geometry.height+80||
+    !geometry(f?.geometry)||f.events.clicks!==0)return result('SENTINEL_UNVERIFIED');
+  if(status==='failed'&&first==='AUTO_ASSERT'&&f.geometry.count===6)return result('NONE','APP');
+  if(status==='passed'&&f.geometry.count===12)return result('NONE','QA');
+  return result('AUTO_UNRESOLVED');
+}
 function tdReport(report,exit,variant,emit=()=>{}){
   const keys=tdKeys(variant), byKey=new Map();
   let rejected=0;
@@ -538,30 +610,17 @@ function tdReport(report,exit,variant,emit=()=>{}){
     const cleanup=typeof r?.cleanup==='boolean'?r.cleanup:null;
     const metrics=tdMetrics(r?.metrics);
     const allowedReasons=['PROOF_MISSING','PROOF_LIMIT','PROOF_PARSE','PROOF_VERSION','CLEANUP_UNKNOWN'];
-    let reason='NONE',classification='QA';
-    const input=metrics.afterInput, before=metrics.beforeScroll;
-    const moved=input&&before&&(input.geometry.y>before.geometry.y||input.geometry.main>before.geometry.main);
-    const trusted=id==='TD02'?input?.events.keys===1&&input.events.focus:input?.events.wheels===1;
-    if(status==='NOT_REPORTED')reason='RESULT_MISSING';
-    else if(status==='timedOut')reason='TIMEOUT';
-    else if(!['passed','failed'].includes(status))reason='ENGINE_INCOMPLETE';
-    else if(allowedReasons.includes(r?.reason))reason=r.reason;
-    else if(!browserVersion||elapsed===null||cleanup!==true)reason='METADATA_INCOMPLETE';
-    else if(id==='TD01'){
-      if(!metrics.activation)reason='ACTIVATION_UNOBSERVED';
-      else if(status==='failed'&&!phases.started.includes('ACTIVATE'))reason='EARLY_PHASE';
-    }else if(!trusted||!moved||!(input.events.scrolls>before.events.scrolls))reason='INPUT_UNAVAILABLE';
-    else if(id!=='TD04'&&(!Number.isFinite(input.events.scrollTop)||input.events.scrollTop>input.geometry.height+80))
-      reason='SENTINEL_UNVERIFIED';
-    else if(status==='failed'&&id!=='TD04'&&metrics.final?.geometry.count===6&&input.events.clicks===0)classification='APP';
-    else if(status==='failed')reason='ASSERTION_UNRESOLVED';
-    if(status==='passed'&&r.guard!==true)reason='NETWORK_GUARD';
-    if(reason==='NONE')complete++;
-    else if(['INPUT_UNAVAILABLE','SENTINEL_UNVERIFIED'].includes(reason))classification='UNKNOWN';
+    phases.valid=['started','completed'].every(k=>Array.isArray(r?.phases?.[k])&&
+      phases[k].length===r.phases[k].length&&new Set(phases[k]).size===phases[k].length);
+    const proofReason=r?.reason==='NONE'?'NONE':allowedReasons.includes(r?.reason)?r.reason:'PROOF_MISSING';
+    const evidence=tdEvidence({id,project,phases,metrics,engineStatus:status,browserVersion,elapsed,cleanup,
+      proofReason,guard:r?.guard===true});
+    if(evidence.reason==='NONE')complete++;
     const errorClass=['NONE','ASSERTION','TIMEOUT','ERROR','TYPE_ERROR'].includes(r?.errorClass)?r.errorClass:'UNKNOWN';
     emit({variant,project,id,engineStatus:status,elapsed,browserVersion,cleanup,errorClass,
-      phases,evidenceStatus:reason==='NONE'?'COMPLETE':status==='NOT_REPORTED'?'UNKNOWN':'PARTIAL',
-      reason,classification,metrics});
+      phases,evidenceStatus:evidence.reason==='NONE'?'COMPLETE':status==='NOT_REPORTED'?'UNKNOWN':'PARTIAL',
+      ...evidence,metrics});
+
   }
   const matrix=report?.variant===variant&&report.source===scrollSources[variant]&&report.rejected===0&&rejected===0&&
     passed+failed===keys.length&&exit===(failed?1:0)&&report.status===(failed?'failed':'passed');
@@ -579,15 +638,25 @@ function tdUnit(){
   for(const variant of ['A','B']){
     const report={variant,source:scrollSources[variant],status:'passed',rejected:0,rows:tdKeys(variant).map(key=>{
       const [project,id]=key.split(':');
+      const [width,height,dpr]={'chromium-mobile':[390,844,3],'webkit-mobile':[390,844,3],
+        'chromium-tablet':[768,1024,2],'chromium-desktop':[1440,900,1]}[project];
+      const phases=[...tdFunctional[id],'CONTEXT_CLOSE','PREVIEW_CLOSE'];
+      const snap=(count,y,events)=>({geometry:{count,y,main:0,top:700,bottom:740,range:300,hit:true,
+        width,height,dpr,topLevel:true,nav:false,overflow:0,mainOverflow:0},events});
+      const trace=kind=>[kind,6,0,0,700,true];
+      const clicks=id==='TD04'?1:0;
       return {project,id,engineStatus:'passed',reason:'NONE',elapsed:45,browserVersion:diagnosticVersions[project.split('-')[0]],
-        phases:{started:['ACTIVATE'],completed:['ACTIVATE']},cleanup:true,guard:true,metrics:{activation:{},
-          beforeScroll:{geometry:{y:0,main:0},events:{scrolls:0}},
-          afterInput:{geometry:{y:50,main:0,height:900},events:{scrolls:1,wheels:1,keys:1,focus:true,scrollTop:700,clicks:0}},
-          final:{geometry:{count:12}}}};
+        phases:{started:phases,completed:[...phases]},cleanup:true,guard:true,metrics:{
+          before:snap(6,0,{clicks:0}),activation:snap(12,0,{clicks:1,clickRows:6,taps:1,trace:[trace('TOUCH'),trace('CLICK')]}),
+          beforeScroll:snap(id==='TD04'?12:6,0,{scrolls:0,clicks}),
+          afterInput:snap(12,50,{scrolls:1,wheels:1,keys:1,focus:true,scrollTop:700,clicks,trace:[trace(id==='TD02'?'END':'WHEEL'),trace('SCROLL')]}),
+          final:snap(12,50,{clicks}),stableHit:true}};
+
     })};
     assert.equal(tdReport(report,0,variant).evidence,true);
     const failed=structuredClone(report), row=failed.rows.find(r=>r.id==='TD03');
     row.engineStatus='failed';row.metrics.final.geometry.count=6;failed.status='failed';
+    row.phases.completed=row.phases.completed.filter(x=>x!=='AUTO_ASSERT');
     assert.equal(tdReport(failed,1,variant).evidence,true);
     for(const mutate of [r=>r.rows.pop(),r=>r.rows.push(r.rows[0]),r=>r.rows[0].id='UNKNOWN',r=>r.source='wrong',
       r=>r.rows[0].engineStatus='timedOut',r=>r.rows[0].cleanup=null,r=>r.rows[0].elapsed=-1,
@@ -595,6 +664,25 @@ function tdUnit(){
       const copy=structuredClone(report),output=[];mutate(copy);
       assert.equal(tdReport(copy,0,variant,x=>output.push(x)).evidence,false);
       assert.equal(output.length,tdKeys(variant).length);
+    }
+    const early=structuredClone(report),earlyRows=[];
+    early.status='failed';
+    for(const row of early.rows){
+      row.engineStatus='failed';
+      row.phases={started:['PREVIEW','INITIAL_OPEN','LIBRARY','CONTEXT_CLOSE','PREVIEW_CLOSE'],
+        completed:['PREVIEW','INITIAL_OPEN','CONTEXT_CLOSE','PREVIEW_CLOSE']};
+      row.metrics={};row.guard=false;
+    }
+    assert.equal(tdReport(early,1,variant,x=>earlyRows.push(x)).complete,0);
+    assert.ok(earlyRows.every(x=>x.reason==='EARLY_PHASE'&&x.firstIncompletePhase==='LIBRARY'&&x.lastCompletedFunctionalPhase==='INITIAL_OPEN'));
+    for(const mutate of [r=>r.rows.find(x=>x.id==='TD01').metrics.activation={},
+      r=>r.rows.find(x=>x.id==='TD01').metrics.activation.events.trace=[],
+      r=>r.rows.find(x=>x.id==='TD03').metrics.afterInput.geometry.width=1,
+      r=>r.rows.find(x=>x.id==='TD04').metrics.stableHit=false,
+      r=>r.rows.find(x=>x.id==='TD04').metrics.final.events.clicks=2,
+      r=>r.rows[0].phases.started.push('PREVIEW'),r=>r.rows[0].guard=false,
+      r=>r.rows[0].engineStatus='skipped',r=>r.rows[0].engineStatus='interrupted']){
+      const copy=structuredClone(report);mutate(copy);assert.equal(tdReport(copy,0,variant).evidence,false);
     }
     assert.equal(tdReport(report,1,variant).evidence,false);
   }

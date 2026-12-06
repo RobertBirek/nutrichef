@@ -28,7 +28,14 @@ try{
     const repair=process.env.QA_SP_REPAIR==='1';
     const historical='c32d52e0021489fd554cf4c4b1e7ac0d6a21798b';
     const targeted=process.env.QA_SP_TARGETED==='1';
-    if(targeted){
+    if(targeted&&process.env.QA_TD_R1A==='1'){
+      const base='ab9680a2636f4d8bd3bf7649037cc1b3495dae33';
+      assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
+      assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'4c54829935112e256620b70a3ce666455a15f8c5');
+      const allowed=['qa/fixtures/preview.mjs','qa/scripts/verify-report.mjs',
+        'qa/scripts/verify-source.mjs','qa/scripts/verify-td-seed.mjs'];
+      assert.deepEqual(git('diff','--name-only',base,'HEAD').toString().trim().split('\n').sort(),allowed.sort());
+    }else if(targeted){
       const base='5f2d65dc786ee72095dc52323a87ff901277dbbf';
       assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
       assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'58b0e3a859154df6dee46d301f81a68fae508284');

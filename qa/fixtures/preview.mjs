@@ -3,8 +3,12 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 const script=fileURLToPath(new URL('../preview/server.mjs',import.meta.url));
+export function scrollportArgs(scrollport,env=process.env){
+  if(!scrollport)return [];
+  return ['--scrollport='+scrollport,...(env.QA_SP_REPAIR==='1'||env.QA_SP_TARGETED==='1'?['--scrollport-repair']:[])];
+}
 export async function startPreview({noAuth=false,seeded=false,clock,failWrite=false,scrollport}={}){
-  const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[]),...(scrollport?['--scrollport='+scrollport,...(process.env.QA_SP_REPAIR==='1'?['--scrollport-repair']:[])]:[])],{
+  const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[]),...scrollportArgs(scrollport)],{
     stdio:['ignore','ignore','ignore','ipc'],
     env:{PATH:process.env.PATH||'',HOME:process.env.HOME||'',TZ:'Europe/Warsaw',NODE_NO_WARNINGS:'1'}
   });
