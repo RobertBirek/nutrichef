@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics } from '../reporters/sanitized.mjs';
+import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics, pfKeys, pfMetrics } from '../reporters/sanitized.mjs';
 
 export function gate(report,exit,negative=false){
   const keys=expectedKeys(negative);
@@ -688,9 +688,151 @@ function tdUnit(){
   }
   console.log('TD_VALIDATOR=PASS');
 }
+const pfFunctional={
+  PF01:['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL_ROWS','auto'],
+  PF02:['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL_ROWS','MANUAL'],
+  PF03:['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL_ROWS','auto','FILTER','filtered','RETURN','returned'],
+  PF04:['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL_ROWS','QUERY','ACTIVATE','MANUAL']
+};
+const pfCleanup=['CONTEXT_CLOSE','PREVIEW_CLOSE'];
+function pfGate(report,exit,ref,emit=()=>{}){
+  const keys=pfKeys('PF'), byKey=new Map();
+  let bad=0;
+  for(const item of Array.isArray(report?.rows)?report.rows:[]){
+    const key=item?.project+':'+item?.id;
+    if(!keys.includes(key)||byKey.has(key)){bad++;continue;}
+    byKey.set(key,item);
+  }
+  let passed=0,failed=0,mandatory=0,diagnostic=false;
+  for(const key of keys){
+    const [project,id]=key.split(':');
+    const item=byKey.get(key);
+    const status=tdStatusAllow.has(item?.engineStatus)?item.engineStatus:'NOT_REPORTED';
+    if(status==='passed')passed++;
+    if(status==='failed')failed++;
+    const expected=pfFunctional[id], allowed=[...expected,...pfCleanup];
+    const rawPhases=item?.phases;
+    const phases={};
+    for(const k of ['started','completed'])phases[k]=Array.isArray(rawPhases?.[k])?
+      rawPhases[k].slice(0,24).filter(p=>allowed.includes(p)):[];
+    const functional=k=>phases[k].filter(p=>expected.includes(p));
+    const started=functional('started'), completed=functional('completed');
+    const first=started.find(p=>!completed.includes(p))??'UNKNOWN';
+    const browserVersion=item?.browserVersion===diagnosticVersions[project.split('-')[0]]?item.browserVersion:null;
+    const ms=Number.isFinite(item?.elapsed)&&item.elapsed>=0&&item.elapsed<=3600000?item.elapsed:null;
+    const error=['NONE','ASSERTION','TIMEOUT','ERROR','TYPE_ERROR'].includes(item?.errorClass)?item.errorClass:'UNKNOWN';
+    const phaseValid=['started','completed'].every(k=>phases[k].length===rawPhases?.[k]?.length&&
+      phases[k].length===new Set(phases[k]).size&&pfCleanup.every(p=>phases[k].includes(p)))&&
+      started.every((p,i)=>p===expected[i])&&completed.every((p,i)=>p===started[i])&&started.length-completed.length<=1;
+    const m=pfMetrics(item?.metrics), isDesktop=project==='chromium-desktop';
+    const viewport=isDesktop?[1440,900,1]:project==='chromium-tablet'?[768,1024,2]:[390,844,3];
+    const geo=g=>g&&[g.width,g.height,g.dpr].every((v,i)=>v===viewport[i])&&g.topLevel===true&&
+      [g.count,g.y,g.main,g.top,g.bottom,g.range].every(Number.isFinite)&&g.overflow>=0&&g.overflow<=1&&g.mainOverflow>=0&&g.mainOverflow<=1;
+    const rows=(r,n,hidden=false)=>r?.count===n&&r.exact===true&&r.unique===true&&r.counter===true&&r.hidden===hidden;
+    const event=(sample,name)=>sample?.events?.trace?.some(x=>x[0]===name);
+    const auto=(label,n)=>{
+      const b=m[label+'Before'],a=m[label+'After'];
+      return geo(b?.geometry)&&geo(a?.geometry)&&b.geometry.count===6&&b.geometry.range>0&&
+        (!(!isDesktop&&label==='auto')||b.geometry.bottom>b.geometry.height)&&
+        a.events.wheels===1&&event(a,'WHEEL')&&event(a,'SCROLL')&&a.events.scrolls>0&&a.events.clicks===0&&
+        (isDesktop?a.geometry.y>b.geometry.y&&a.geometry.main===b.geometry.main:a.geometry.main!==b.geometry.main&&a.geometry.y===b.geometry.y)&&
+        Number.isFinite(a.events.scrollTop)&&a.events.scrollTop<=a.geometry.height+80&&rows(m[label+'Rows'],n,n===8);
+    };
+    const manual=()=>{
+      const b=m.before,a=m.activation;
+      return geo(b?.geometry)&&geo(a?.geometry)&&b.geometry.count===6&&b.events.clicks===0&&
+        a.events.clicks===1&&a.events.clickRows===6&&event(a,'CLICK')&&rows(m.manualRows,12)&&
+        (id==='PF04'?a.events.taps===1&&event(a,'TOUCH'):
+          b.geometry.hit===true&&a.events.scrolls===0&&a.geometry.y===b.geometry.y&&a.geometry.main===b.geometry.main&&m.focus===true);
+    };
+    let reason='UNRESOLVED',classification='UNKNOWN',complete=false;
+    if(status==='NOT_REPORTED')reason='RESULT_MISSING';
+    else if(!['passed','failed'].includes(status))reason='ENGINE_INCOMPLETE';
+    else if(!browserVersion||ms===null||item?.cleanup!==true||item?.proofStatus!=='OK')reason='METADATA_INCOMPLETE';
+    else if(!phaseValid)reason='PHASE_INVALID';
+    else if(first!=='UNKNOWN'&&expected.indexOf(first)<5)reason='EARLY_PHASE';
+    else if(status==='passed'&&(!item.guard||completed.length!==expected.length||error!=='NONE'))reason='PHASE_OR_GUARD';
+    else if(status==='passed'){
+      complete=id==='PF01'?auto('auto',12):id==='PF03'?auto('auto',12)&&auto('filtered',8)&&auto('returned',12):manual();
+      reason=complete?'NONE':'PROOF_INCOMPLETE';
+      if(complete&&id!=='PF04')mandatory++;
+    }else if(id==='PF04'&&first==='ACTIVATE'&&error==='TIMEOUT'){
+      const b=m.before,a=m.activation, trace=a?.events?.trace??[];
+      const sequence=trace.filter(x=>x[0]==='ROWS').map(x=>x[1]);
+      complete=geo(b?.geometry)&&geo(a?.geometry)&&b.geometry.count===6&&b.events.clicks===0&&
+        a.events.clicks===0&&a.events.taps===0&&a.geometry.hidden===true&&a.geometry.main>b.geometry.main&&
+        trace[0]?.[0]==='SCROLL'&&trace.every(x=>['SCROLL','ROWS'].includes(x[0]))&&
+        JSON.stringify(sequence)===JSON.stringify([12,18,24,30,31])&&rows(m.manualRows,31,true);
+      reason=complete?'AUTO_SCROLL_CONFLICT':'ACTIVATION_UNRESOLVED';
+      if(complete)classification='QA';
+    }
+    if(id==='PF04')diagnostic=complete;
+    emit({project,id,engineStatus:status,elapsed:ms,browserVersion,cleanup:typeof item?.cleanup==='boolean'?item.cleanup:null,
+      phases,firstIncompletePhase:first,errorClass:error,reason,classification,evidenceStatus:complete?'COMPLETE':'PARTIAL',metrics:m});
+  }
+  const matrix=keys.length===6&&report?.source===ref&&/^[0-9a-f]{40}$/.test(ref)&&report?.rejected===0&&bad===0&&
+    passed+failed===keys.length&&exit===(failed?1:0)&&report.runnerStatus===(failed?'failed':'passed');
+  return {matrix,mandatory,diagnostic,passed,failed,ready:matrix&&mandatory===5&&diagnostic};
+}
+function pfUnit(){
+  const ref='c'.repeat(40);
+  assert.deepEqual(pfKeys('PF').sort(),['chromium-desktop:PF01','chromium-desktop:PF02','chromium-mobile:PF01',
+    'chromium-mobile:PF03','chromium-mobile:PF04','chromium-tablet:PF01'].sort());
+  assert.deepEqual(pfKeys('F04').sort(),[...mobileFixKeys()].sort());
+  const proofRows=(count,hidden=false)=>({count,hidden,exact:true,unique:true,counter:true});
+  const report={source:ref,rejected:0,runnerStatus:'passed',rows:pfKeys('PF').map(key=>{
+    const [project,id]=key.split(':');
+    const [width,height,dpr]=project.includes('desktop')?[1440,900,1]:project.includes('tablet')?[768,1024,2]:[390,844,3];
+    const snap=(count,y,main,events,hidden=false)=>({geometry:{count,y,main,width,height,dpr,topLevel:true,
+      overflow:0,mainOverflow:0,top:height+10,bottom:height+40,range:400,hit:true,hidden},events});
+    const event=(name,count)=>[name,count,0,50,700,true];
+    const before=snap(6,0,0,{clicks:0});
+    const after=snap(12,project.includes('desktop')?55:0,project.includes('desktop')?0:50,
+      {clicks:0,wheels:1,scrolls:1,scrollTop:700,trace:[event('WHEEL',6),event('SCROLL',6)]});
+    const phases=[...pfFunctional[id],...pfCleanup];
+    return {project,id,elapsed:50,browserVersion:diagnosticVersions.chromium,cleanup:true,proofStatus:'OK',
+      engineStatus:'passed',guard:true,errorClass:'NONE',phases:{started:phases,completed:[...phases]},metrics:{
+        before,activation:snap(12,0,0,{clicks:1,clickRows:6,scrolls:0,taps:1,trace:[event('CLICK',6),event('TOUCH',6)]}),
+        manualRows:proofRows(12),focus:true,autoBefore:before,autoAfter:after,autoRows:proofRows(12),
+        filteredBefore:before,filteredAfter:after,filteredRows:proofRows(8,true),
+        returnedBefore:before,returnedAfter:after,returnedRows:proofRows(12)}};
+  })};
+  assert.equal(pfGate(report,0,ref).ready,true);
+  const conflict=structuredClone(report), diagnostic=conflict.rows.find(r=>r.id==='PF04');
+  conflict.runnerStatus='failed';
+  diagnostic.engineStatus='failed';diagnostic.errorClass='TIMEOUT';diagnostic.guard=false;
+  diagnostic.phases.started=diagnostic.phases.started.filter(p=>p!=='MANUAL');
+  diagnostic.phases.completed=diagnostic.phases.completed.filter(p=>!['MANUAL','ACTIVATE'].includes(p));
+  Object.assign(diagnostic.metrics.activation.geometry,{count:31,main:100,hidden:true});
+  diagnostic.metrics.activation.events={clicks:0,taps:0,trace:[['SCROLL',6,0,20,700,true],
+    ...[12,18,24,30,31].map(n=>['ROWS',n,0,80,700,true])]};
+  diagnostic.metrics.manualRows=proofRows(31,true);
+  assert.equal(pfGate(conflict,1,ref).ready,true);
+  assert.equal(pfGate(conflict,0,ref).matrix,false);
+  diagnostic.metrics.manualRows.exact=false;
+  assert.equal(pfGate(conflict,1,ref).ready,false);
+  for(const mutate of [r=>r.rows.pop(),r=>r.rows.push(r.rows[0]),r=>r.rows[0].id='UNKNOWN',r=>r.source='wrong',
+    r=>r.rows[0].cleanup=false,r=>r.rows[0].engineStatus='timedOut',r=>r.rows[0].browserVersion='wrong',
+    r=>r.rows[0].phases.started.push('PREVIEW'),r=>r.rows[0].metrics.autoAfter.events.trace=[],
+    r=>r.rows[0].metrics.autoAfter.geometry.main=0,r=>r.rows[0].metrics.autoRows.count=6,
+    r=>r.rows.find(x=>x.id==='PF02').metrics.before.geometry.hit=false,
+    r=>r.rows.find(x=>x.id==='PF02').metrics.activation.events.clicks=0]){
+    const copy=structuredClone(report);mutate(copy);assert.equal(pfGate(copy,0,ref).ready,false);
+  }
+  console.log('PF_VALIDATOR=PASS');
+}
 try{
   const mode=process.argv[2];
-  if(mode==='td-unit')tdUnit();
+  if(mode==='pf-unit'){pfUnit();mobileFixUnit();}
+  else if(mode==='pf'){
+    const exit=Number(process.argv[3]),ref=process.argv[4];
+    let report;
+    try{report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));}catch{}
+    const status=pfGate(report,exit,ref,row=>console.log('PF_ROW='+JSON.stringify(row)));
+    console.log('PF_SUMMARY='+JSON.stringify(status));
+    assert.ok(status.ready&&status.failed===0);
+  }
+  else if(mode==='td-unit')tdUnit();
   else if(mode==='td'){
     const variant=process.argv[4],exit=Number(process.argv[3]);
     let report;

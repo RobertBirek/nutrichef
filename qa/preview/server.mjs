@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { testDatabase } from '../../tests/database.mjs';
 import { verifyMigrationIntegrity } from '../../tests/migration-integrity.mjs';
 const variant=process.argv.find(arg=>arg.startsWith('--scrollport='))?.slice(13);
-const sources={A:'../../.qa-source-a/dist/server/index.js',B:'../../.qa-source-b/dist/server/index.js'};
+const sources={P:'../../dist/server/index.js',A:'../../.qa-source-a/dist/server/index.js',B:'../../.qa-source-b/dist/server/index.js'};
 if(variant!==undefined&&!Object.hasOwn(sources,variant))throw new Error('QA_BAD_VARIANT');
 const {default:worker}=await import(variant===undefined?'../../dist/server/index.js':sources[variant]);
 

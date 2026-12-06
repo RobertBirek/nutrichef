@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const script=fileURLToPath(new URL('../preview/server.mjs',import.meta.url));
 export function scrollportArgs(scrollport,env=process.env){
   if(!scrollport)return [];
-  return ['--scrollport='+scrollport,...(env.QA_SP_REPAIR==='1'||env.QA_SP_TARGETED==='1'?['--scrollport-repair']:[])];
+  return ['--scrollport='+scrollport,...(env.QA_SP_REPAIR==='1'||env.QA_SP_TARGETED==='1'||scrollport==='P'?['--scrollport-repair']:[])];
 }
 export async function startPreview({noAuth=false,seeded=false,clock,failWrite=false,scrollport}={}){
   const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[]),...scrollportArgs(scrollport)],{
@@ -223,6 +223,7 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       try{if(preview){await (options.phase?options.phase('PREVIEW_CLOSE',()=>preview.stop()):preview.stop());marks.cleanup=contextClosed;}}
       finally{
         info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
+        if(options.pagination)info.annotations.push({type:'pf-proof',description:JSON.stringify({version:marks.version,cleanup:marks.cleanup,error:proof.error,guard:marks.check==='COMPLETE',metrics:proof.observations})});
         if(options.targeted)info.annotations.push({type:'td-proof',description:JSON.stringify({
           version:marks.version,cleanup:marks.cleanup,error:proof.error,guard:marks.check==='COMPLETE',metrics:proof.observations
         })});

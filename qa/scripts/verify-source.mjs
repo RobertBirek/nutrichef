@@ -19,6 +19,25 @@ try{
   const r1Head='bed36be51782c0ec435c840d4c847adea61c0faa';
   const ui=process.env.QA_UI_FIX==='1';
   const sp=process.env.QA_SCROLLPORT==='1';
+  const pf=process.env.QA_PF_MODE==='PF';
+  if(pf){
+    const base='2468792c9968c93d6f3bf403c5668f2908674aff';
+    const b='13b41fe53764c4ccf79c036c230a55091ac96309';
+    const read=(...args)=>git(...args).toString().trim();
+    assert.equal(read('rev-parse',base+'^{tree}'),'74bb288a9b0278fd6668455bbe885cc91c912d03');
+    assert.equal(read('rev-parse',b+'^{tree}'),'1b7609660306179e5e4ab559152850ba37f26aec');
+    assert.equal(read('rev-parse','HEAD^^'),base);
+    assert.equal(read('diff','--name-only',base,'HEAD^'),'public/app.js');
+    assert.equal(read('rev-parse','HEAD:public/style.css'),'261b253897fc1a350a3e33c5557e928b4ded8201');
+    assert.equal(read('rev-parse','HEAD:qa/e2e/layout.spec.mjs'),'87bca964ae447638d0b14c10d8db311962991f87');
+    for(const ref of [b,base])assert.equal(read('diff','--name-only',ref,'HEAD','--','public','worker','drizzle','scripts','package.json'),'public/app.js');
+    const allowed=['qa/e2e/recipe-pagination-fix.spec.mjs','qa/acceptance/recipe-pagination-fix.json',
+      'qa/fixtures/recipe-pagination-fix.mjs','qa/fixtures/preview.mjs','qa/preview/server.mjs','qa/reporters/sanitized.mjs',
+      'qa/scripts/verify-source.mjs','qa/scripts/verify-report.mjs','qa/scripts/verify-pagination-seed.mjs'];
+    assert.deepEqual(read('diff','--name-only','HEAD^','HEAD').split('\n').sort(),allowed.sort());
+    console.log('PF_SCOPE=PASS');
+    console.log('PF_APP_BLOB='+read('rev-parse','HEAD:public/app.js'));
+  }
   if(sp){
     assert.ok(r2b&&!ui&&!reload&&!r1);
     const a='35fd6af0bc977780757c73062b04fcbd64883f95';
@@ -118,7 +137,7 @@ try{
     console.log('R2B_R1_HARNESS_SCOPE=PASS');
   }
   assert.deepEqual(git('diff','--name-only',parent,r2b?r2aHarness:'HEAD').toString().trim().split('\n').sort(),paths);
-  if(r2b&&!r1&&!reload&&!ui&&!sp){
+  if(r2b&&!r1&&!reload&&!ui&&!sp&&!pf){
     assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'5b9fcd33f902b7f32228440b3b0bab3389335d9a');
     assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
     const allowed=[
@@ -146,7 +165,7 @@ try{
   console.log('R2AR3_TOUCH_CONTRACT=V2');
   assert.equal(git('rev-parse',approved+'^{tree}').toString().trim(),'739f1be6c476d23d564542ef1e9b374ad9b6650f');
   assert.equal(git('rev-parse',baseline+'^{tree}').toString().trim(),'451847eba2bdca5a7871a24c5f7a2cd32fa1ac52');
-  if(!ui&&!sp)assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
+  if(!ui&&!sp&&!pf)assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
   assert.equal(JSON.parse(readFileSync('package.json','utf8')).version,'2.43.3');
   assert.equal(hash(readFileSync('qa/package-lock.json')),'2423bb463dd38ca5865b33cac7b25d4e6f48d509ce5092b03df0cc66c3da87be');
   assert.deepEqual(verifyMigrationIntegrity(),{migrations:7,journalEntries:7});
