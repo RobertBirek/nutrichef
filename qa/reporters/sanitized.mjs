@@ -557,6 +557,14 @@ export function srMetrics(raw){
   out.reason=select(srReasons,raw?.reason,'NONE');
   return out;
 }
+export function srTraceValid(metrics){
+  if(!metrics||typeof metrics!=='object')return false;
+  return Object.values(metrics).filter(value=>value&&typeof value==='object'&&Object.hasOwn(value,'events')).every(sample=>
+    Array.isArray(sample.events)&&sample.events.length<=60&&sample.events.every((e,index)=>
+      srEvents.has(e?.kind)&&srTargets.has(e?.target)&&e.seq===index+1&&
+      ['count','win','main','st','sb'].every(k=>bounded(e[k])!==null)&&
+      typeof e.focus==='boolean'&&typeof e.touch==='boolean'));
+}
 class ScrollportRetestReporter{
   constructor(){this.rows=new Map();this.steps=new WeakMap();this.bad=0;}
   onStepBegin(test,result,step){this.step(result,step,'started');}
@@ -580,6 +588,7 @@ class ScrollportRetestReporter{
       else try{proof=JSON.parse(raw);status=proof?.version===repairVersions[project.split('-')[0]]?'OK':'VERSION';}
       catch{status='PARSE';}
     }
+    if(status==='OK'&&!srTraceValid(proof?.metrics))status='INVALID_TRACE';
     this.rows.set(identity,{project,id,engineStatus:select(statuses,result.status),elapsed:finite(result.duration,3600000),
       browserVersion:status==='OK'?proof.version:null,cleanup:typeof proof?.cleanup==='boolean'?proof.cleanup:null,
       phases:this.steps.get(result),guard:proof?.guard===true,errorClass:select(errorClasses,proof?.error),

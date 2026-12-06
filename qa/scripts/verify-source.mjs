@@ -22,7 +22,18 @@ try{
   const pf=process.env.QA_PF_MODE==='PF';
   const pf03=process.env.QA_PF_MODE==='PF03_ONLY';
   const sr3=process.env.QA_SR3==='1';
-  if(sr3){
+  const sr3a=sr3&&process.env.QA_SR3A==='1';
+  if(sr3a){
+    const base='22b49151971cb3a32a8641da55e4e5cffc62bf64';
+    const read=(...args)=>git(...args).toString().trim();
+    assert.equal(read('rev-parse','HEAD^'),base);
+    assert.equal(read('rev-parse',base+'^{tree}'),'61179562fce722dbc792588ded43060c2fd6522e');
+    const allowed=['qa/fixtures/scrollport-retest.mjs','qa/scripts/verify-scrollport-retest-seed.mjs','qa/reporters/sanitized.mjs',
+      'qa/scripts/verify-report.mjs','qa/scripts/verify-source.mjs','qa/scripts/verify-sr3-discovery.mjs'];
+    assert.deepEqual(read('diff','--name-only',base,'HEAD').split('\n').sort(),allowed.sort());
+    console.log('SR3A_SCOPE=PASS');
+  }
+  if(sr3&&!sr3a){
     const base='9b5395b572700cf49b198fb93a1ba700ecae4b4c';
     const read=(...args)=>git(...args).toString().trim();
     assert.equal(read('rev-parse','HEAD^'),base);

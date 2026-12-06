@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics, pfKeys, pfMetrics, pf03Life, pf03Network, srKeys, srPhases, srMetrics } from '../reporters/sanitized.mjs';
+import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics, pfKeys, pfMetrics, pf03Life, pf03Network, srKeys, srPhases, srMetrics, srTraceValid } from '../reporters/sanitized.mjs';
 
 export function gate(report,exit,negative=false){
   const keys=expectedKeys(negative);
@@ -881,7 +881,7 @@ const srStages=id=>['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL',...s
   'CONTEXT_CLOSE','PREVIEW_CLOSE'];
 const srViewport={'chromium-mobile':[390,844,3],'webkit-mobile':[390,844,3],
   'chromium-tablet':[768,1024,2],'chromium-desktop':[1440,900,1]};
-function srProof(project,id,m){
+function srProof(project,id,m,{strict=true}={}){
   const [width,height,dpr]=srViewport[project],touch=project!=='chromium-desktop',wk=project==='webkit-mobile';
   const geometry=(g,w=width)=>g&&g.w===w&&g.h===height&&g.dpr===dpr&&g.mobile===(w<1000)&&g.top===true&&
     g.docOverflow===0&&g.mainOverflow===0&&g.navVisible===g.mobile&&(!g.mobile||g.navHit===true)&&
@@ -898,8 +898,14 @@ function srProof(project,id,m){
     const target=g.mobile?'MAIN':'DOCUMENT';
     const moved=g.mobile?after.main>g.main&&after.win===g.win:after.win>g.win&&after.main===g.main;
     const inputs=a.events.filter(e=>wk?e.kind==='PAGE_DOWN'&&e.focus===true:e.kind==='WHEEL'&&['MAIN','MAIN_DESCENDANT'].includes(e.target));
-    return moved&&inputs.length>=1&&inputs.length<=(wk?4:1)&&a.events.some(e=>e.kind==='SCROLL'&&e.target===target&&
-      (g.mobile?e.main>g.main:e.win>g.win));
+    const scroll=a.events.find(e=>e.kind==='SCROLL'&&e.target===target&&e.seq>inputs[0]?.seq&&
+      (g.mobile?e.main>g.main&&e.win===g.win:e.win>g.win&&e.main===g.main)&&
+      ['count','win','main','st','sb'].every(k=>e[k]===a.atScroll[k]));
+    const finalRows=a.events.find(e=>e.kind==='ROWS'&&e.seq>scroll?.seq&&e.count===after.count);
+    const focus=!wk||[m[label+'PreFocus'],m[label+'PostFocus']].every(f=>geometry(f?.geometry,w)&&f.geometry.count===n)&&
+      ['win','main','count'].every(k=>m[label+'PostFocus']?.geometry[k]===g[k]);
+    return moved&&focus&&inputs.length>=1&&inputs.length<=(wk?4:1)&&!!scroll&&
+      (after.count===g.count||!!finalRows);
   };
   const manual=label=>{
     const b=m[label+'Before'],a=m[label+'After'],g=b?.geometry,h=a?.geometry;
@@ -907,12 +913,17 @@ function srProof(project,id,m){
       g.win!==h.win||g.main!==h.main||m[label+'Focus']!==true)return false;
     const clicks=a.events.filter(e=>e.kind==='CLICK');
     if(clicks.length!==1||clicks[0].target!=='ACTION'||clicks[0].count!==6)return false;
-    return !touch||['TOUCH_START','TOUCH_END','POINTER_DOWN','POINTER_UP'].every(k=>
-      a.events.filter(e=>e.target==='ACTION'&&e.kind===k&&(!k.startsWith('POINTER')||e.touch===true)).length===1);
+    const click=clicks[0];
+    if(g.count!==6||h.count!==12||a.events.some(e=>e.kind==='ROWS'&&e.seq<click.seq&&e.count!==6))return false;
+    if(!touch)return true;
+    const find=kind=>a.events.filter(e=>e.target==='ACTION'&&e.kind===kind&&(!kind.startsWith('POINTER')||e.touch===true));
+    const [ts,te,pd,pu]=['TOUCH_START','TOUCH_END','POINTER_DOWN','POINTER_UP'].map(find);
+    return [ts,te,pd,pu].every(group=>group.length===1)&&ts[0].seq<te[0].seq&&pd[0].seq<pu[0].seq&&
+      Math.max(te[0].seq,pu[0].seq)<click.seq;
   };
   switch(id){
     case 'SP01':return true;
-    case 'SP02':return auto('AUTO',6,width,true)&&rows(m.autoRows,12);
+    case 'SP02':return auto('AUTO',6,width,strict)&&m.AUTOAfter.geometry.count===12&&rows(m.autoRows,12);
     case 'SP03':return manual('MANUAL');
     case 'SP04':return manual('MANUAL')&&rows(m.subsetRows,6)&&rows(m.emptyRows,0,true)&&rows(m.clearedRows,6);
     case 'SP05':{
@@ -925,10 +936,10 @@ function srProof(project,id,m){
       rows(m.returnRows,6)&&manual('SECOND');
     case 'SP07':{
       const widths=touch?[999,1000]:[1000,999];
-      return auto('AUTO',6)&&rows(m.autoRows,12)&&widths.every((w,i)=>{
+      return auto('AUTO',6)&&m.AUTOAfter.geometry.count===12&&rows(m.autoRows,12)&&widths.every((w,i)=>{
         const g=m['resize'+i]?.geometry;
         return geometry(g,w)&&g.count>=12&&rows(m['resizeRows'+i],g.count,g.count===36);
-      })&&rows(m.resetRows,6)&&rows(m.stableResetRows,6)&&auto('AFTER_RESIZE',6,widths[1])&&rows(m.breakpointRows,12);
+      })&&rows(m.resetRows,6)&&rows(m.stableResetRows,6)&&auto('AFTER_RESIZE',6,widths[1])&&m.AFTER_RESIZEAfter.geometry.count===12&&rows(m.breakpointRows,12);
     }
     default:return false;
   }
@@ -941,10 +952,12 @@ function srGate(report,exit,ref,emit=()=>{}){
     if(!keys.includes(key)||seen.has(key)){duplicates++;continue;}
     seen.set(key,item);
   }
-  let passed=0,failed=0,complete=0;
+  let passed=0,failed=0,complete=0,diagnostic=0;
+  const counts={timedOut:0,skipped:0,interrupted:0,NOT_REPORTED:0};
   for(const key of keys){
     const [project,id]=key.split(':');
     const r=seen.get(key),status=tdStatusAllow.has(r?.engineStatus)?r.engineStatus:'NOT_REPORTED';
+    if(Object.hasOwn(counts,status))counts[status]++;
     if(status==='passed')passed++;
     if(status==='failed')failed++;
     const profile=['SP01','SP02','SP07'].includes(id)?'LONG':'MANUAL_MIXED';
@@ -956,12 +969,14 @@ function srGate(report,exit,ref,emit=()=>{}){
     const phases={};
     for(const k of ['started','completed'])phases[k]=Array.isArray(r?.phases?.[k])?
       r.phases[k].slice(0,24).filter(p=>srPhases.has(p)):[];
-    const first=phases.started.find(x=>!phases.completed.includes(x))??'UNKNOWN';
+    const functional=phases.started.filter(x=>!['DISPOSE','CONTEXT_CLOSE','PREVIEW_CLOSE'].includes(x));
+    const first=functional.find(x=>!phases.completed.includes(x))??'UNKNOWN';
     const last=phases.completed.filter(x=>!['DISPOSE','CONTEXT_CLOSE','PREVIEW_CLOSE'].includes(x)).at(-1)??'UNKNOWN';
     let reason='NONE',classification='QA';
     if(status==='NOT_REPORTED')reason='RESULT_MISSING';
     else if(!['passed','failed'].includes(status))reason='ENGINE_INCOMPLETE';
     else if(!browserVersion||elapsed===null||r?.profile!==profile||cleanup!==true||r?.proofStatus!=='OK')reason='METADATA_INCOMPLETE';
+    else if(!srTraceValid(r.metrics))reason='INVALID_TRACE';
     else if(status==='failed'){
       reason=m.reason!=='NONE'?m.reason:first==='NETWORK_GUARD'?network.firstFailedGuard:'ASSERTION_UNRESOLVED';
       if(reason==='NONE')reason='ASSERTION_UNRESOLVED';
@@ -973,18 +988,25 @@ function srGate(report,exit,ref,emit=()=>{}){
       ['active','stale','missing','errors'].every(k=>m.lifecycle[k]===0)))reason='LIFECYCLE';
     else if(errorClass!=='NONE'||m.reason!=='NONE'||!srProof(project,id,m))reason='PROOF_INCOMPLETE';
     if(reason==='NONE')complete++;
+    const strictAcceptance=reason==='NONE'&&status==='passed';
+    const initialVisible=m.AUTOBefore?.geometry;
+    const core=reason==='INITIAL_VISIBLE'&&id==='SP02'&&m.core===true&&
+      initialVisible?.sb<=initialVisible?.clipBottom&&srProof(project,id,m,{strict:false});
+    const diagnosticComplete=status==='failed'&&exit===1&&!!core&&first==='AUTO'&&cleanup===true&&r?.proofStatus==='OK';
+    if(diagnosticComplete)diagnostic++;
     const knownBlock=['INITIAL_VISIBLE','NO_RANGE','INPUT_UNAVAILABLE','SENTINEL_UNVERIFIED','MANUAL_PRECONDITION',
       'MANUAL_INPUT_UNVERIFIED','MOVED_AFTER_AUTO','EXHAUSTED','AT_SCROLL_HIT_UNVERIFIED','AFTER_HIT_UNVERIFIED'].includes(reason);
     emit({variant:'P',project,id,profile,engineStatus:status,elapsed,browserVersion,cleanup,errorClass,
-      proofStatus:['OK','MISSING','VERSION','LIMIT','PARSE'].includes(r?.proofStatus)?r.proofStatus:'UNKNOWN',
-      phases,firstIncompletePhase:first,lastCompletedFunctionalPhase:last,network,reason,classification,
+      proofStatus:['OK','MISSING','VERSION','LIMIT','PARSE','INVALID_TRACE'].includes(r?.proofStatus)?r.proofStatus:'UNKNOWN',
+      phases,firstIncompletePhase:first,lastCompletedFunctionalPhase:last,network:{...network,...(!phases.started.includes('NETWORK_GUARD')?{server:null,firstFailedGuard:'UNKNOWN'}:{})},reason,classification,
+      strictAcceptance,coreProof:strictAcceptance||!!core,diagnosticComplete,
       testability:knownBlock?'BLOCKED':reason==='NONE'?'READY':'UNKNOWN',
       evidenceStatus:reason==='NONE'?'COMPLETE':status==='NOT_REPORTED'?'UNKNOWN':'PARTIAL',metrics:m});
   }
   const matrix=keys.length===26&&seen.size===26&&duplicates===0&&report?.rejected===0&&
     /^[0-9a-f]{40}$/.test(ref)&&report?.source===ref&&report?.build===pf03Build&&
     passed+failed===26&&exit===(failed?1:0)&&report.runnerStatus===(failed?'failed':'passed');
-  return {matrix,reported:seen.size,passed,failed,complete,ready:matrix&&complete===26&&failed===0};
+  return {matrix,uniqueKeys:seen.size,reported:26-counts.NOT_REPORTED,passed,failed,...counts,complete,diagnostic,ready:matrix&&complete===26&&failed===0};
 }
 function srUnit(){
   const ref='c'.repeat(40);
@@ -996,14 +1018,17 @@ function srUnit(){
     const g=(count,width=w,shift=0)=>({w:width,h,dpr,mobile:width<1000,top:true,docOverflow:0,mainOverflow:0,navVisible:width<1000,
       navHit:true,navTop:h-40,win:width<1000?0:shift,main:width<1000?shift:0,range:300,count,clipTop:0,clipBottom:h-40,
       st:shift?500:h-20,sb:shift?530:h+10,hit:true,hidden:false});
-    const sample=(geometry,events=[],atScroll=null)=>({geometry,events:events.map((e,i)=>({seq:i+1,...e})),atScroll});
+    const sample=(geometry,events=[],atScroll=null)=>({geometry,events:events.map((e,i)=>({seq:i+1,count:geometry.count,win:geometry.win,main:geometry.main,st:geometry.st,sb:geometry.sb,focus:false,touch:false,...e})),atScroll});
     const phases=srStages(id);
     const m={initial:sample(g(6)),initialRows:list(6),lifecycle:{installed:2,disposed:2,active:0,maxActive:1,stale:0,missing:0,errors:0}};
     const auto=(label,start,end,width=w)=>{
       const final=g(end,width,100),kind=wk?'PAGE_DOWN':'WHEEL';
       m[label+'Before']=sample(g(start,width));
-      m[label+'After']=sample(final,[{kind,target:'MAIN_DESCENDANT',focus:true},
-        {kind:'SCROLL',target:width<1000?'MAIN':'DOCUMENT',win:final.win,main:final.main}],final);
+      const at=g(start,width,100);
+      m[label+'After']=sample(final,[{kind,target:'MAIN_DESCENDANT',focus:true,count:start,win:0,main:0},
+        {kind:'SCROLL',target:width<1000?'MAIN':'DOCUMENT',count:start,win:at.win,main:at.main,st:at.st,sb:at.sb},
+        {kind:'ROWS',target:'OTHER'}],at);
+      if(wk){m[label+'PreFocus']=sample(g(start,width));m[label+'PostFocus']=sample(g(start,width));}
     };
     const manual=label=>{
       m[label+'Before']=sample(g(6,w,100));
@@ -1030,12 +1055,23 @@ function srUnit(){
   fail.runnerStatus='failed';fail.rows[0].engineStatus='failed';
   assert.equal(srGate(fail,1,ref).matrix,true);
   assert.equal(srGate(fail,1,ref).ready,false);
+  const strict=structuredClone(report), results=[];
+  strict.runnerStatus='failed';
+  const desktop=strict.rows.find(r=>r.id==='SP02'&&r.project==='chromium-desktop');
+  desktop.engineStatus='failed';desktop.metrics.reason='INITIAL_VISIBLE';desktop.metrics.core=true;
+  desktop.metrics.AUTOBefore.geometry.sb=550;
+  desktop.phases.completed=desktop.phases.completed.filter(p=>p!=='AUTO');
+  assert.equal(srGate(strict,1,ref,r=>results.push(r)).ready,false);
+  assert.ok(results.some(r=>r.project===desktop.project&&r.id==='SP02'&&r.diagnosticComplete&&!r.strictAcceptance));
+
   for(const mutate of [r=>r.rows.pop(),r=>r.rows.push(r.rows[0]),r=>r.rows[0].id='untrusted',r=>r.source='wrong',
     r=>r.build='wrong',r=>r.rows[0].profile='MANUAL_MIXED',r=>r.rows[0].network.page=1,r=>r.rows[0].cleanup=false,
     r=>r.rows[0].engineStatus='timedOut',r=>r.rows[0].engineStatus='interrupted',r=>r.rows[0].engineStatus='skipped',
     r=>r.rows[0].metrics.lifecycle.stale=1,r=>r.rows[0].metrics.initial.geometry.docOverflow=1,
     r=>r.rows[0].metrics.initial.geometry.mainOverflow=1,r=>r.rows[0].browserVersion='wrong',
     r=>r.rows.find(x=>x.id==='SP02').metrics.AUTOAfter.events[1].target='OTHER',
+    r=>r.rows.find(x=>x.id==='SP02').metrics.AUTOAfter.atScroll.st=222,
+    r=>r.rows.find(x=>x.id==='SP02').metrics.AUTOAfter.events[2].count=6,
     r=>r.rows.find(x=>x.id==='SP02'&&x.project==='chromium-desktop').metrics.AUTOBefore.geometry.sb=300,
     r=>r.rows.find(x=>x.id==='SP02'&&x.project==='webkit-mobile').metrics.AUTOAfter.events[0].focus=false,
     r=>r.rows.find(x=>x.id==='SP03').metrics.MANUALAfter.events.pop(),

@@ -7,24 +7,40 @@ import { startPreview } from '../fixtures/preview.mjs';
 import { clock } from '../fixtures/synthetic.mjs';
 
 import {seedContract,seedNames} from '../fixtures/scrollport-retest-observer.mjs';
-function validate(row){
+const buildSha='1fbec0cb335e50860e7794d5a6fd07c3c356d818e34db84fb85c4f139715a2e6';
+const seedHashes={LONG:'9c5c07aa985d4b4f69cc598f9260d904ddaf47dd6af5b11beffe01999ec89edf',
+  MANUAL_MIXED:'da1cd0e6a0f56644ec3df1918728a8625d4a3f09f9480a97438b7b2e3f01c3eb'};
+function validate(row,ref,profile){
+  assert.match(ref,/^[0-9a-f]{40}$/);
+  assert.equal(row.source,ref);
+  assert.equal(row.variant,'P');
+  assert.equal(row.profile,profile);
+  assert.ok(Object.hasOwn(seedHashes,profile));
+  assert.equal(row.seedSha256,seedHashes[profile]);
+  assert.equal(row.build,buildSha);
+  assert.equal(row.expectedCount,31);
+  assert.equal(row.browserLaunches,0);
+  for(const key of ['actualCount','exactOrder','unique'])assert.equal(Object.hasOwn(row,key),false);
   assert.deepEqual(row.contract,{count:31,order:true,unique:true,names:true,lengths:true,all:31,subset:8,empty:0});
   assert.equal(row.builtinCount,5);
   for(const key of ['ready','guard','cleanup','disjoint','provenance'])assert.equal(row[key],true);
   for(const key of ['readyHttp','registryHttp','mcpHttp'])assert.ok(row[key]>=200&&row[key]<300);
 }
 function unit(){
-  const good={ready:true,guard:true,cleanup:true,disjoint:true,provenance:true,builtinCount:5,
+  const ref='c'.repeat(40);
+  const base={variant:'P',source:ref,build:buildSha,expectedCount:31,browserLaunches:0,ready:true,guard:true,cleanup:true,disjoint:true,provenance:true,builtinCount:5,
     readyHttp:200,registryHttp:200,mcpHttp:200};
   for(const profile of ['LONG','MANUAL_MIXED']){
+    const good={...base,profile,seedSha256:seedHashes[profile]};
     const own=seedNames(profile).map((name,i)=>({name,id:'qa-scroll-'+String(i+1).padStart(2,'0')}));
-    const check=values=>validate({...good,contract:seedContract(profile,values)});
+    const check=values=>validate({...good,contract:seedContract(profile,values)},ref,profile);
     check(own);
     for(const bad of [own.slice(0,13),[own[1],...own.slice(1)],[own[1],own[0],...own.slice(2)],
       [{...own[0],name:'inne'},...own.slice(1)],null])assert.throws(()=>check(bad));
-    assert.throws(()=>validate({...good,contract:seedContract('UNKNOWN',own)}));
-    for(const bad of [{cleanup:false},{guard:false},{builtinCount:4}])
-      assert.throws(()=>validate({...good,...bad,contract:seedContract(profile,own)}));
+    assert.throws(()=>validate({...good,contract:seedContract('UNKNOWN',own)},ref,profile));
+    for(const bad of [{cleanup:false},{guard:false},{builtinCount:4},{source:'wrong'},{build:'wrong'},{profile:'UNKNOWN'},{seedSha256:'wrong'},
+      {browserLaunches:1},{browserLaunches:undefined},{exactOrder:false},{actualCount:13}])
+      assert.throws(()=>validate({...good,...bad,contract:seedContract(profile,own)},ref,profile));
   }
   console.log('SR3_SEED_UNIT=PASS');
 }
@@ -38,8 +54,8 @@ function portClosed(origin){
   });
 }
 async function run(profile){
-  const row={variant:'P',profile,expectedCount:31,actualCount:'UNKNOWN',exactOrder:false,unique:false,
-    ready:false,guard:false,cleanup:false,disjoint:false,provenance:false,browserLaunches:0};
+  const row={variant:'P',profile,expectedCount:31,contract:'UNKNOWN',
+    ready:'UNKNOWN',guard:'UNKNOWN',cleanup:'UNKNOWN',disjoint:'UNKNOWN',provenance:false,browserLaunches:0};
   let preview,reason='PROVENANCE';
   try{
     assert.equal(process.env.QA_SR3,'1');
@@ -48,6 +64,8 @@ async function run(profile){
     assert.match(row.source,/^[0-9a-f]{40}$/);
     assert.equal(row.source,process.env.QA_EXPECTED_REF);
     row.build=createHash('sha256').update(readFileSync(dir+'/dist/server/index.js')).digest('hex');
+    assert.equal(row.build,buildSha);
+    assert.equal(row.build,process.env.QA_SR3_BUILD);
     row.provenance=true;
     reason='PREVIEW';
     preview=await startPreview({clock,scrollport:'P',srProfile:profile});
@@ -63,8 +81,7 @@ async function run(profile){
     reason='REGISTRY';
     const own=(await request('/api/registry','registryHttp'))?.data?.recipes;
     row.contract=seedContract(profile,own);
-    row.actualCount=row.contract.count;
-    row.seedSha256=createHash('sha256').update(JSON.stringify(seedNames(profile))).digest('hex');
+    row.seedSha256=createHash('sha256').update(JSON.stringify(own?.map(recipe=>recipe.name)??[])).digest('hex');
     reason='MCP';
     const mcp=await request('/mcp','mcpHttp',{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'list_recipes',arguments:{}}})});
@@ -87,7 +104,7 @@ async function run(profile){
   }
   try{
     assert.equal(row.reason,undefined);
-    validate(row);
+    validate(row,process.env.QA_EXPECTED_REF,profile);
     row.status='PASS';row.reason='NONE';
   }catch{
     row.status='FAIL';row.reason=row.reason??(!row.cleanup?'CLEANUP':'CONTRACT');
