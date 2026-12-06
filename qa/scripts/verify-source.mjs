@@ -21,6 +21,20 @@ try{
   const sp=process.env.QA_SCROLLPORT==='1';
   const pf=process.env.QA_PF_MODE==='PF';
   const pf03=process.env.QA_PF_MODE==='PF03_ONLY';
+  const sr3=process.env.QA_SR3==='1';
+  if(sr3){
+    const base='9b5395b572700cf49b198fb93a1ba700ecae4b4c';
+    const read=(...args)=>git(...args).toString().trim();
+    assert.equal(read('rev-parse','HEAD^'),base);
+    assert.equal(read('rev-parse',base+'^{tree}'),'3a2246f0f8c949ca8dc04292ce61771044f94ab9');
+    const allowed=['qa/e2e/scrollport-retest.spec.mjs','qa/acceptance/scrollport-retest.json','qa/fixtures/scrollport-retest.mjs',
+      'qa/fixtures/scrollport-retest-observer.mjs','qa/scripts/verify-scrollport-retest-seed.mjs','qa/fixtures/preview.mjs',
+      'qa/preview/server.mjs','qa/reporters/sanitized.mjs','qa/scripts/verify-source.mjs','qa/scripts/verify-report.mjs'];
+    assert.deepEqual(read('diff','--name-only',base,'HEAD').split('\n').sort(),allowed.sort());
+    assert.equal(read('rev-parse','HEAD:qa/e2e/scrollport.spec.mjs'),'aab158a4c3e1441c104b9e2786e48fb37f3a0f06');
+    assert.equal(read('rev-parse','HEAD:qa/acceptance/scrollport.json'),'bec9fdbc493fd83e18ad7184ff0ced671e5b2201');
+    console.log('SR3_SCOPE=PASS');
+  }
   if(pf03){
     const base='af6b7315109097cdb6762cd9df84dba231744d52';
     const read=(...args)=>git(...args).toString().trim();
@@ -152,7 +166,7 @@ try{
     console.log('R2B_R1_HARNESS_SCOPE=PASS');
   }
   assert.deepEqual(git('diff','--name-only',parent,r2b?r2aHarness:'HEAD').toString().trim().split('\n').sort(),paths);
-  if(r2b&&!r1&&!reload&&!ui&&!sp&&!pf&&!pf03){
+  if(r2b&&!r1&&!reload&&!ui&&!sp&&!pf&&!pf03&&!sr3){
     assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'5b9fcd33f902b7f32228440b3b0bab3389335d9a');
     assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
     const allowed=[
@@ -180,7 +194,7 @@ try{
   console.log('R2AR3_TOUCH_CONTRACT=V2');
   assert.equal(git('rev-parse',approved+'^{tree}').toString().trim(),'739f1be6c476d23d564542ef1e9b374ad9b6650f');
   assert.equal(git('rev-parse',baseline+'^{tree}').toString().trim(),'451847eba2bdca5a7871a24c5f7a2cd32fa1ac52');
-  if(!ui&&!sp&&!pf&&!pf03)assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
+  if(!ui&&!sp&&!pf&&!pf03&&!sr3)assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
   assert.equal(JSON.parse(readFileSync('package.json','utf8')).version,'2.43.3');
   assert.equal(hash(readFileSync('qa/package-lock.json')),'2423bb463dd38ca5865b33cac7b25d4e6f48d509ce5092b03df0cc66c3da87be');
   assert.deepEqual(verifyMigrationIntegrity(),{migrations:7,journalEntries:7});

@@ -333,7 +333,7 @@ class ScrollReporter{
 }
 
 export default class SanitizedReporter {
-  constructor(){if(['PF','PF03_ONLY'].includes(process.env.QA_PF_MODE))return new PaginationFixReporter();if(process.env.QA_SP_TARGETED==='1')return new TargetedReporter();if(process.env.QA_SP_VARIANT&&process.env.QA_SP_REPAIR==='1')return new ScrollRepairReporter();if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
+  constructor(){if(process.env.QA_SR3==='1')return new ScrollportRetestReporter();if(['PF','PF03_ONLY'].includes(process.env.QA_PF_MODE))return new PaginationFixReporter();if(process.env.QA_SP_TARGETED==='1')return new TargetedReporter();if(process.env.QA_SP_VARIANT&&process.env.QA_SP_REPAIR==='1')return new ScrollRepairReporter();if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}
@@ -523,5 +523,76 @@ class PaginationFixReporter{
     });
     writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify({source:process.env.QA_EXPECTED_REF,
       runnerStatus:select(statuses,result.status),rejected:this.bad,rows,...(this.mode==='PF03_ONLY'?{build:process.env.QA_PF03_BUILD}:{})})+'\n',{mode:0o600});
+  }
+}
+
+const srMatrix=JSON.parse(readFileSync(new URL('../acceptance/scrollport-retest.json',import.meta.url),'utf8'));
+export const srKeys=()=>Object.entries(srMatrix).flatMap(([project,ids])=>ids.map(id=>project+':'+id));
+export const srPhases=new Set(['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL','AUTO','MANUAL','RESET','GEOMETRY',
+  'RETURN','MANUAL_RETURN','RESIZE','BREAKPOINT_AUTO','DISPOSE','NETWORK_GUARD','CONTEXT_CLOSE','PREVIEW_CLOSE']);
+export const srReasons=new Set(['NONE','NO_RANGE','INITIAL_VISIBLE','INPUT_UNAVAILABLE','SENTINEL_UNVERIFIED','MANUAL_PRECONDITION',
+  'MANUAL_INPUT_UNVERIFIED','EXHAUSTED','AT_SCROLL_HIT_UNVERIFIED','MOVED_AFTER_AUTO','AFTER_HIT_UNVERIFIED']);
+const srEvents=new Set(['SCROLL','WHEEL','TOUCH_START','TOUCH_END','POINTER_DOWN','POINTER_UP','CLICK','PAGE_DOWN','ROWS']);
+const srTargets=new Set(['MAIN','DOCUMENT','ACTION','MAIN_DESCENDANT','OTHER']);
+const srGeometry=g=>tdFields(g,['w','h','dpr','touch','win','main','range','height','client','clipTop','clipBottom','st','sb','x','y',
+  'navTop','docOverflow','mainOverflow','count'],['mobile','top','hidden','hit','navVisible','navHit']);
+export function srMetrics(raw){
+  const out={};
+  for(const name of ['initial','AUTOBefore','AUTOAfter','AUTOPreFocus','AUTOPostFocus','MANUALBefore','MANUALAfter',
+    'SECONDBefore','SECONDAfter','resetBefore','resetAfter','GEOMETRYBefore','GEOMETRYAfter',
+    'GEOMETRYPreFocus','GEOMETRYPostFocus','leaveBefore','returnAfter','resize0','resize1','AFTER_RESIZEBefore','AFTER_RESIZEAfter']){
+    const s=raw?.[name];
+    if(!s||typeof s!=='object')continue;
+    out[name]={geometry:srGeometry(s.geometry),atScroll:s.atScroll?srGeometry(s.atScroll):null,
+      events:Array.isArray(s.events)?s.events.slice(0,60).filter(e=>srEvents.has(e?.kind)&&srTargets.has(e?.target)).map(e=>({
+        kind:e.kind,target:e.target,...tdFields(e,['seq','count','win','main','st','sb'],['focus','touch'])
+      })):[]};
+  }
+  for(const name of ['initialRows','autoRows','MANUALInitial','MANUALRows','SECONDInitial','SECONDRows','subsetRows','emptyRows',
+    'clearedRows','geometryRows','returnRows','resizeRows0','resizeRows1','resetRows','stableResetRows','breakpointRows'])
+    if(raw?.[name])out[name]=tdFields(raw[name],['count'],['exact','unique','hidden','counter']);
+  for(const name of ['core','strictOutside','atScrollHit','afterHit','MANUALFocus','SECONDFocus'])
+    if(typeof raw?.[name]==='boolean')out[name]=raw[name];
+  out.lifecycle=pf03Life(raw?.lifecycle);
+  out.reason=select(srReasons,raw?.reason,'NONE');
+  return out;
+}
+class ScrollportRetestReporter{
+  constructor(){this.rows=new Map();this.steps=new WeakMap();this.bad=0;}
+  onStepBegin(test,result,step){this.step(result,step,'started');}
+  onStepEnd(test,result,step){if(!step.error)this.step(result,step,'completed');}
+  step(result,step,kind){
+    if(!step.title.startsWith('SR_PHASE:'))return;
+    const value=step.title.slice(9);
+    if(!srPhases.has(value))return;
+    const current=this.steps.get(result)??{started:[],completed:[]};
+    if(current[kind].length<24)current[kind].push(value);
+    this.steps.set(result,current);
+  }
+  onError(){this.bad++;}
+  onTestEnd(test,result){
+    const project=test.parent.project()?.name,id=test.title,identity=key(project,id);
+    if(!srKeys().includes(identity)||this.rows.has(identity)||result.retry!==0){this.bad++;return;}
+    const raw=[...(result.annotations??[]),...(test.annotations??[])].find(x=>x.type==='sr3-proof')?.description;
+    let proof,status='MISSING';
+    if(typeof raw==='string'){
+      if(raw.length>64000)status='LIMIT';
+      else try{proof=JSON.parse(raw);status=proof?.version===repairVersions[project.split('-')[0]]?'OK':'VERSION';}
+      catch{status='PARSE';}
+    }
+    this.rows.set(identity,{project,id,engineStatus:select(statuses,result.status),elapsed:finite(result.duration,3600000),
+      browserVersion:status==='OK'?proof.version:null,cleanup:typeof proof?.cleanup==='boolean'?proof.cleanup:null,
+      phases:this.steps.get(result),guard:proof?.guard===true,errorClass:select(errorClasses,proof?.error),
+      profile:['LONG','MANUAL_MIXED'].includes(proof?.profile)?proof.profile:null,proofStatus:status,
+      network:pf03Network(proof?.network),metrics:srMetrics(proof?.metrics)});
+  }
+  onEnd(result){
+    if(!process.env.QA_REPORT_PATH)return {status:'failed'};
+    const rows=srKeys().map(identity=>{
+      const [project,id]=identity.split(':');
+      return this.rows.get(identity)??{project,id,engineStatus:'NOT_REPORTED'};
+    });
+    writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify({source:process.env.QA_EXPECTED_REF,
+      build:process.env.QA_SR3_BUILD,runnerStatus:select(statuses,result.status),rejected:this.bad,rows})+'\n',{mode:0o600});
   }
 }

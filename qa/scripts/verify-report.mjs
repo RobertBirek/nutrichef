@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics, pfKeys, pfMetrics, pf03Life, pf03Network } from '../reporters/sanitized.mjs';
+import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics, pfKeys, pfMetrics, pf03Life, pf03Network, srKeys, srPhases, srMetrics } from '../reporters/sanitized.mjs';
 
 export function gate(report,exit,negative=false){
   const keys=expectedKeys(negative);
@@ -873,9 +873,195 @@ function pfUnit(single=false){
   }
   console.log('PF_VALIDATOR=PASS');
 }
+const srScenario={
+  SP01:[],SP02:['AUTO'],SP03:['MANUAL'],SP04:['MANUAL','RESET'],SP05:['MANUAL','GEOMETRY'],
+  SP06:['MANUAL','RETURN','MANUAL_RETURN'],SP07:['AUTO','RESIZE','BREAKPOINT_AUTO']
+};
+const srStages=id=>['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL',...srScenario[id],'DISPOSE','NETWORK_GUARD',
+  'CONTEXT_CLOSE','PREVIEW_CLOSE'];
+const srViewport={'chromium-mobile':[390,844,3],'webkit-mobile':[390,844,3],
+  'chromium-tablet':[768,1024,2],'chromium-desktop':[1440,900,1]};
+function srProof(project,id,m){
+  const [width,height,dpr]=srViewport[project],touch=project!=='chromium-desktop',wk=project==='webkit-mobile';
+  const geometry=(g,w=width)=>g&&g.w===w&&g.h===height&&g.dpr===dpr&&g.mobile===(w<1000)&&g.top===true&&
+    g.docOverflow===0&&g.mainOverflow===0&&g.navVisible===g.mobile&&(!g.mobile||g.navHit===true)&&
+    [g.win,g.main,g.clipTop,g.clipBottom,g.st,g.sb,g.range,g.count].every(Number.isFinite);
+  const clip=g=>g?.hit===true&&g.hidden===false&&g.st>=g.clipTop&&g.sb<=g.clipBottom+1;
+  const rows=(r,n,hidden=false)=>r?.count===n&&r.hidden===hidden&&r.exact===true&&r.unique===true&&r.counter===true;
+  const trust=s=>s?.events.every((e,i)=>Number.isInteger(e.seq)&&(!i||e.seq>s.events[i-1].seq));
+  if(!geometry(m.initial?.geometry)||!rows(m.initialRows,6)||!trust(m.initial))return false;
+  const auto=(label,n,w=width,strict=false)=>{
+    const a=m[label+'After'],b=m[label+'Before'],g=b?.geometry,after=a?.geometry;
+    if(!geometry(g,w)||!geometry(after,w)||!trust(a)||g.count!==n||g.range<=0||(strict&&g.sb<=g.clipBottom)||
+      !geometry(a.atScroll,w)||a.atScroll.hidden!==false||a.atScroll.sb>a.atScroll.clipBottom+80||
+      a.events.some(e=>e.kind==='CLICK'))return false;
+    const target=g.mobile?'MAIN':'DOCUMENT';
+    const moved=g.mobile?after.main>g.main&&after.win===g.win:after.win>g.win&&after.main===g.main;
+    const inputs=a.events.filter(e=>wk?e.kind==='PAGE_DOWN'&&e.focus===true:e.kind==='WHEEL'&&['MAIN','MAIN_DESCENDANT'].includes(e.target));
+    return moved&&inputs.length>=1&&inputs.length<=(wk?4:1)&&a.events.some(e=>e.kind==='SCROLL'&&e.target===target&&
+      (g.mobile?e.main>g.main:e.win>g.win));
+  };
+  const manual=label=>{
+    const b=m[label+'Before'],a=m[label+'After'],g=b?.geometry,h=a?.geometry;
+    if(!geometry(g)||!geometry(h)||!clip(g)||!trust(a)||!rows(m[label+'Initial'],6)||!rows(m[label+'Rows'],12)||
+      g.win!==h.win||g.main!==h.main||m[label+'Focus']!==true)return false;
+    const clicks=a.events.filter(e=>e.kind==='CLICK');
+    if(clicks.length!==1||clicks[0].target!=='ACTION'||clicks[0].count!==6)return false;
+    return !touch||['TOUCH_START','TOUCH_END','POINTER_DOWN','POINTER_UP'].every(k=>
+      a.events.filter(e=>e.target==='ACTION'&&e.kind===k&&(!k.startsWith('POINTER')||e.touch===true)).length===1);
+  };
+  switch(id){
+    case 'SP01':return true;
+    case 'SP02':return auto('AUTO',6,width,true)&&rows(m.autoRows,12);
+    case 'SP03':return manual('MANUAL');
+    case 'SP04':return manual('MANUAL')&&rows(m.subsetRows,6)&&rows(m.emptyRows,0,true)&&rows(m.clearedRows,6);
+    case 'SP05':{
+      const a=m.GEOMETRYAfter;
+      return manual('MANUAL')&&auto('GEOMETRY',12,width,true)&&clip(a.atScroll)&&clip(a.geometry)&&
+        (!a.geometry.mobile||a.geometry.navHit===true&&a.geometry.sb<=a.geometry.navTop+1)&&
+        rows(m.geometryRows,a.geometry.count)&&a.geometry.count>=12&&a.geometry.count<36;
+    }
+    case 'SP06':return manual('MANUAL')&&geometry(m.leaveBefore?.geometry)&&geometry(m.returnAfter?.geometry)&&
+      rows(m.returnRows,6)&&manual('SECOND');
+    case 'SP07':{
+      const widths=touch?[999,1000]:[1000,999];
+      return auto('AUTO',6)&&rows(m.autoRows,12)&&widths.every((w,i)=>{
+        const g=m['resize'+i]?.geometry;
+        return geometry(g,w)&&g.count>=12&&rows(m['resizeRows'+i],g.count,g.count===36);
+      })&&rows(m.resetRows,6)&&rows(m.stableResetRows,6)&&auto('AFTER_RESIZE',6,widths[1])&&rows(m.breakpointRows,12);
+    }
+    default:return false;
+  }
+}
+function srGate(report,exit,ref,emit=()=>{}){
+  const keys=srKeys(),seen=new Map();
+  let duplicates=0;
+  for(const item of Array.isArray(report?.rows)?report.rows:[]){
+    const key=item?.project+':'+item?.id;
+    if(!keys.includes(key)||seen.has(key)){duplicates++;continue;}
+    seen.set(key,item);
+  }
+  let passed=0,failed=0,complete=0;
+  for(const key of keys){
+    const [project,id]=key.split(':');
+    const r=seen.get(key),status=tdStatusAllow.has(r?.engineStatus)?r.engineStatus:'NOT_REPORTED';
+    if(status==='passed')passed++;
+    if(status==='failed')failed++;
+    const profile=['SP01','SP02','SP07'].includes(id)?'LONG':'MANUAL_MIXED';
+    const elapsed=Number.isFinite(r?.elapsed)&&r.elapsed>=0&&r.elapsed<=3600000?r.elapsed:null;
+    const browserVersion=r?.browserVersion===diagnosticVersions[project.split('-')[0]]?r.browserVersion:null;
+    const cleanup=typeof r?.cleanup==='boolean'?r.cleanup:null;
+    const errorClass=['NONE','ASSERTION','TIMEOUT','ERROR','TYPE_ERROR'].includes(r?.errorClass)?r.errorClass:'UNKNOWN';
+    const m=srMetrics(r?.metrics),network=pf03Network(r?.network);
+    const phases={};
+    for(const k of ['started','completed'])phases[k]=Array.isArray(r?.phases?.[k])?
+      r.phases[k].slice(0,24).filter(p=>srPhases.has(p)):[];
+    const first=phases.started.find(x=>!phases.completed.includes(x))??'UNKNOWN';
+    const last=phases.completed.filter(x=>!['DISPOSE','CONTEXT_CLOSE','PREVIEW_CLOSE'].includes(x)).at(-1)??'UNKNOWN';
+    let reason='NONE',classification='QA';
+    if(status==='NOT_REPORTED')reason='RESULT_MISSING';
+    else if(!['passed','failed'].includes(status))reason='ENGINE_INCOMPLETE';
+    else if(!browserVersion||elapsed===null||r?.profile!==profile||cleanup!==true||r?.proofStatus!=='OK')reason='METADATA_INCOMPLETE';
+    else if(status==='failed'){
+      reason=m.reason!=='NONE'?m.reason:first==='NETWORK_GUARD'?network.firstFailedGuard:'ASSERTION_UNRESOLVED';
+      if(reason==='NONE')reason='ASSERTION_UNRESOLVED';
+      classification='UNKNOWN';
+    }else if(!['started','completed'].every(k=>JSON.stringify(phases[k])===JSON.stringify(srStages(id))&&
+      r.phases[k].length===phases[k].length))reason='PHASE_INVALID';
+    else if(!r.guard||network.firstFailedGuard!=='NONE'||!['server','client','page','http'].every(k=>network[k]===0))reason='GUARD';
+    else if(!(m.lifecycle.installed>=1&&m.lifecycle.installed===m.lifecycle.disposed&&m.lifecycle.maxActive===1&&
+      ['active','stale','missing','errors'].every(k=>m.lifecycle[k]===0)))reason='LIFECYCLE';
+    else if(errorClass!=='NONE'||m.reason!=='NONE'||!srProof(project,id,m))reason='PROOF_INCOMPLETE';
+    if(reason==='NONE')complete++;
+    const knownBlock=['INITIAL_VISIBLE','NO_RANGE','INPUT_UNAVAILABLE','SENTINEL_UNVERIFIED','MANUAL_PRECONDITION',
+      'MANUAL_INPUT_UNVERIFIED','MOVED_AFTER_AUTO','EXHAUSTED','AT_SCROLL_HIT_UNVERIFIED','AFTER_HIT_UNVERIFIED'].includes(reason);
+    emit({variant:'P',project,id,profile,engineStatus:status,elapsed,browserVersion,cleanup,errorClass,
+      proofStatus:['OK','MISSING','VERSION','LIMIT','PARSE'].includes(r?.proofStatus)?r.proofStatus:'UNKNOWN',
+      phases,firstIncompletePhase:first,lastCompletedFunctionalPhase:last,network,reason,classification,
+      testability:knownBlock?'BLOCKED':reason==='NONE'?'READY':'UNKNOWN',
+      evidenceStatus:reason==='NONE'?'COMPLETE':status==='NOT_REPORTED'?'UNKNOWN':'PARTIAL',metrics:m});
+  }
+  const matrix=keys.length===26&&seen.size===26&&duplicates===0&&report?.rejected===0&&
+    /^[0-9a-f]{40}$/.test(ref)&&report?.source===ref&&report?.build===pf03Build&&
+    passed+failed===26&&exit===(failed?1:0)&&report.runnerStatus===(failed?'failed':'passed');
+  return {matrix,reported:seen.size,passed,failed,complete,ready:matrix&&complete===26&&failed===0};
+}
+function srUnit(){
+  const ref='c'.repeat(40);
+  assert.equal(new Set(srKeys()).size,26);
+  assert.deepEqual(srKeys().filter(k=>k.endsWith(':SP07')),['chromium-mobile:SP07','chromium-desktop:SP07']);
+  const list=(count,hidden=false)=>({count,hidden,exact:true,unique:true,counter:true});
+  const report={source:ref,build:pf03Build,rejected:0,runnerStatus:'passed',rows:srKeys().map(key=>{
+    const [project,id]=key.split(':'),[w,h,dpr]=srViewport[project],touch=w<1000,wk=project==='webkit-mobile';
+    const g=(count,width=w,shift=0)=>({w:width,h,dpr,mobile:width<1000,top:true,docOverflow:0,mainOverflow:0,navVisible:width<1000,
+      navHit:true,navTop:h-40,win:width<1000?0:shift,main:width<1000?shift:0,range:300,count,clipTop:0,clipBottom:h-40,
+      st:shift?500:h-20,sb:shift?530:h+10,hit:true,hidden:false});
+    const sample=(geometry,events=[],atScroll=null)=>({geometry,events:events.map((e,i)=>({seq:i+1,...e})),atScroll});
+    const phases=srStages(id);
+    const m={initial:sample(g(6)),initialRows:list(6),lifecycle:{installed:2,disposed:2,active:0,maxActive:1,stale:0,missing:0,errors:0}};
+    const auto=(label,start,end,width=w)=>{
+      const final=g(end,width,100),kind=wk?'PAGE_DOWN':'WHEEL';
+      m[label+'Before']=sample(g(start,width));
+      m[label+'After']=sample(final,[{kind,target:'MAIN_DESCENDANT',focus:true},
+        {kind:'SCROLL',target:width<1000?'MAIN':'DOCUMENT',win:final.win,main:final.main}],final);
+    };
+    const manual=label=>{
+      m[label+'Before']=sample(g(6,w,100));
+      m[label+'After']=sample(g(12,w,100),[...(touch?['TOUCH_START','TOUCH_END','POINTER_DOWN','POINTER_UP']:[]),'CLICK']
+        .map(kind=>({kind,target:'ACTION',count:6,touch:true})));
+      m[label+'Rows']=list(12);m[label+'Initial']=list(6);m[label+'Focus']=true;
+    };
+    if(['SP02','SP07'].includes(id)){auto('AUTO',6,12);m.autoRows=list(12);}
+    if(['SP03','SP04','SP05','SP06'].includes(id))manual('MANUAL');
+    if(id==='SP04'){m.subsetRows=list(6);m.emptyRows=list(0,true);m.clearedRows=list(6);}
+    if(id==='SP05'){auto('GEOMETRY',12,18);m.geometryRows=list(18);}
+    if(id==='SP06'){manual('SECOND');m.leaveBefore=sample(g(12));m.returnAfter=sample(g(6));m.returnRows=list(6);}
+    if(id==='SP07'){
+      const widths=touch?[999,1000]:[1000,999];
+      widths.forEach((v,i)=>{m['resize'+i]=sample(g(12,v));m['resizeRows'+i]=list(12);});
+      auto('AFTER_RESIZE',6,12,widths[1]);m.resetRows=list(6);m.stableResetRows=list(6);m.breakpointRows=list(12);
+    }
+    return {project,id,profile:['SP01','SP02','SP07'].includes(id)?'LONG':'MANUAL_MIXED',engineStatus:'passed',elapsed:50,
+      browserVersion:diagnosticVersions[project.split('-')[0]],cleanup:true,proofStatus:'OK',guard:true,errorClass:'NONE',
+      network:{firstFailedGuard:'NONE',server:0,client:0,page:0,http:0},metrics:m,phases:{started:phases,completed:[...phases]}};
+  })};
+  assert.equal(srGate(report,0,ref).ready,true);
+  const fail=structuredClone(report);
+  fail.runnerStatus='failed';fail.rows[0].engineStatus='failed';
+  assert.equal(srGate(fail,1,ref).matrix,true);
+  assert.equal(srGate(fail,1,ref).ready,false);
+  for(const mutate of [r=>r.rows.pop(),r=>r.rows.push(r.rows[0]),r=>r.rows[0].id='untrusted',r=>r.source='wrong',
+    r=>r.build='wrong',r=>r.rows[0].profile='MANUAL_MIXED',r=>r.rows[0].network.page=1,r=>r.rows[0].cleanup=false,
+    r=>r.rows[0].engineStatus='timedOut',r=>r.rows[0].engineStatus='interrupted',r=>r.rows[0].engineStatus='skipped',
+    r=>r.rows[0].metrics.lifecycle.stale=1,r=>r.rows[0].metrics.initial.geometry.docOverflow=1,
+    r=>r.rows[0].metrics.initial.geometry.mainOverflow=1,r=>r.rows[0].browserVersion='wrong',
+    r=>r.rows.find(x=>x.id==='SP02').metrics.AUTOAfter.events[1].target='OTHER',
+    r=>r.rows.find(x=>x.id==='SP02'&&x.project==='chromium-desktop').metrics.AUTOBefore.geometry.sb=300,
+    r=>r.rows.find(x=>x.id==='SP02'&&x.project==='webkit-mobile').metrics.AUTOAfter.events[0].focus=false,
+    r=>r.rows.find(x=>x.id==='SP03').metrics.MANUALAfter.events.pop(),
+    r=>r.rows.find(x=>x.id==='SP03').metrics.MANUALAfter.events.at(-1).count=12,
+    r=>r.rows.find(x=>x.id==='SP05').metrics.GEOMETRYAfter.geometry.hit=false,
+    r=>r.rows.find(x=>x.id==='SP05').metrics.GEOMETRYAfter.geometry.hidden=true,
+    r=>r.rows.find(x=>x.id==='SP07').metrics.resize0.geometry.w=1001]){
+    const copy=structuredClone(report),rows=[];mutate(copy);
+    assert.equal(srGate(copy,0,ref,row=>rows.push(row)).ready,false);
+    assert.equal(rows.length,26);
+    assert.ok(!JSON.stringify(rows).includes('untrusted'));
+  }
+  assert.equal(srGate(report,1,ref).ready,false);
+  console.log('SR3_VALIDATOR=PASS');
+}
 try{
   const mode=process.argv[2];
-  if(mode==='pf03-unit')pfUnit(true);
+  if(mode==='sr3-unit')srUnit();
+  else if(mode==='sr3'){
+    let report;
+    try{report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));}catch{}
+    const status=srGate(report,Number(process.argv[3]),process.argv[4],row=>console.log('SR3_ROW='+JSON.stringify(row)));
+    console.log('SR3_SUMMARY='+JSON.stringify(status));
+    assert.ok(status.ready);
+  }
+  else if(mode==='pf03-unit')pfUnit(true);
   else if(mode==='pf-unit'){pfUnit();mobileFixUnit();}
   else if(mode==='pf'||mode==='pf03'){
     const exit=Number(process.argv[3]),ref=process.argv[4];

@@ -7,8 +7,8 @@ export function scrollportArgs(scrollport,env=process.env){
   if(!scrollport)return [];
   return ['--scrollport='+scrollport,...(env.QA_SP_REPAIR==='1'||env.QA_SP_TARGETED==='1'||scrollport==='P'?['--scrollport-repair']:[])];
 }
-export async function startPreview({noAuth=false,seeded=false,clock,failWrite=false,scrollport}={}){
-  const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[]),...scrollportArgs(scrollport)],{
+export async function startPreview({noAuth=false,seeded=false,clock,failWrite=false,scrollport,srProfile}={}){
+  const child=fork(script,[...(noAuth?['--no-auth']:[]),...(seeded?['--seed']:[]),...(clock?['--clock='+clock]:[]),...(failWrite?['--fail-week-write']:[]),...scrollportArgs(scrollport),...(srProfile?['--sr3-profile='+srProfile]:[])],{
     stdio:['ignore','ignore','ignore','ipc'],
     env:{PATH:process.env.PATH||'',HOME:process.env.HOME||'',TZ:'Europe/Warsaw',NODE_NO_WARNINGS:'1'}
   });
@@ -209,7 +209,7 @@ export async function withPreview(page, context, browser, info, expect, run, opt
     marks.check='SCENARIO';
     await run({preview,api,activate,open,reloadAndSync,go,heading,nav,successful,marks,observe,mark,diagnostic});
     mark('NETWORK_GUARD');
-    if(options.pf03)await options.phase('NETWORK_GUARD',async()=>{
+    if(options.pf03||options.sr3)await options.phase('NETWORK_GUARD',async()=>{
       updateGuard();
       guard.firstFailedGuard='READY_HTTP';
       const response=await fetch(preview.origin+'/__qa_ready',{signal:AbortSignal.timeout(5000)});
@@ -228,10 +228,17 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       expect(unexpected).toEqual([]);
       guard.firstFailedGuard='INSTRUMENTATION';
       const life=proof.observations.lifecycle;
-      expect(life).toEqual({installed:3,disposed:3,active:0,maxActive:1,stale:0,missing:0,errors:0});
-      expect(proof.observations.beforeLeaveLifecycle).toEqual({
-        installed:2,disposed:2,active:0,maxActive:1,stale:0,missing:0,errors:0
-      });
+      if(options.sr3){
+        expect(life?.installed).toBeGreaterThan(0);
+        expect(life?.disposed).toBe(life?.installed);
+        expect(life?.maxActive).toBe(1);
+        for(const key of ['active','stale','missing','errors'])expect(life?.[key]).toBe(0);
+      }else{
+        expect(life).toEqual({installed:3,disposed:3,active:0,maxActive:1,stale:0,missing:0,errors:0});
+        expect(proof.observations.beforeLeaveLifecycle).toEqual({
+          installed:2,disposed:2,active:0,maxActive:1,stale:0,missing:0,errors:0
+        });
+      }
       guard.firstFailedGuard='NONE';
     });else{
       const ready=await api('/__qa_ready');
@@ -255,7 +262,11 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       try{if(preview){await (options.phase?options.phase('PREVIEW_CLOSE',()=>preview.stop()):preview.stop());marks.cleanup=contextClosed;}}
       finally{
         info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
-        if(options.pf03)updateGuard();
+        if(options.pf03||options.sr3)updateGuard();
+        if(options.sr3)info.annotations.push({type:'sr3-proof',description:JSON.stringify({
+          version:marks.version,profile:options.srProfile,cleanup:marks.cleanup,error:proof.error,
+          guard:marks.check==='COMPLETE',network:guard,metrics:proof.observations
+        })});
         if(options.pagination)info.annotations.push({type:'pf-proof',description:JSON.stringify({version:marks.version,cleanup:marks.cleanup,error:proof.error,guard:marks.check==='COMPLETE',metrics:proof.observations,...(options.pf03?{network:guard}:{})})});
         if(options.targeted)info.annotations.push({type:'td-proof',description:JSON.stringify({
           version:marks.version,cleanup:marks.cleanup,error:proof.error,guard:marks.check==='COMPLETE',metrics:proof.observations

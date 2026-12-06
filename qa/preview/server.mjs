@@ -7,6 +7,7 @@ import { seed, warsaw } from '../fixtures/synthetic.mjs';
 import { createServer } from 'node:http';
 import { testDatabase } from '../../tests/database.mjs';
 import { verifyMigrationIntegrity } from '../../tests/migration-integrity.mjs';
+import { seedNames } from '../fixtures/scrollport-retest-observer.mjs';
 const variant=process.argv.find(arg=>arg.startsWith('--scrollport='))?.slice(13);
 const sources={P:'../../dist/server/index.js',A:'../../.qa-source-a/dist/server/index.js',B:'../../.qa-source-b/dist/server/index.js'};
 if(variant!==undefined&&!Object.hasOwn(sources,variant))throw new Error('QA_BAD_VARIANT');
@@ -30,11 +31,14 @@ for(const name of ['0005_nutrichef_hydration.sql','0006_nutrichef_medications.sq
 }
 if(seeded)seed(sqlite,owner,new Date());
 if(variant){
+  const profile=process.argv.find(arg=>arg.startsWith('--sr3-profile='))?.slice(14);
+  if(profile!==undefined&&(variant!=='P'||!['LONG','MANUAL_MIXED'].includes(profile)))throw new Error('QA_BAD_SR3_PROFILE');
+  const manual=profile==='MANUAL_MIXED'?seedNames(profile):null;
   const repair=process.argv.includes('--scrollport-repair');
   const recipes=Array.from({length:repair?31:13},(_,index)=>({
-    id:'qa-scroll-'+String(index+1).padStart(2,'0'),name:'QA Scrollport '+(index<8?'Selekcja':'Pozostale')+' '+(index+1)+(repair?' – pieczone warzywa korzeniowe z rozmarynem, kaszą gryczaną, prażonymi pestkami i kremowym sosem jogurtowo-ziołowym podane z chrupiącą sałatką z kapusty i jabłek':''),
+    id:'qa-scroll-'+String(index+1).padStart(2,'0'),name:manual?.[index]??'QA Scrollport '+(index<8?'Selekcja':'Pozostale')+' '+(index+1)+(repair?' – pieczone warzywa korzeniowe z rozmarynem, kaszą gryczaną, prażonymi pestkami i kremowym sosem jogurtowo-ziołowym podane z chrupiącą sałatką z kapusty i jabłek':''),
     servings:1,minutes:5,portable:false,addedAlcohol:false,allergens:'',
-    ingredients:[{name:'QA składnik testowy',quantity:50,unit:'g'}],steps:['QA krok testowy']
+    ingredients:[{name:manual?['Marchew','Dynia','Kasza gryczana','Ryż','Pieczarki'][index%5]:'QA składnik testowy',quantity:50,unit:'g'}],steps:['QA krok testowy']
   }));
   sqlite.prepare('INSERT INTO nutrichef_registry VALUES(?,?,?)').run(owner,1,JSON.stringify({recipes}));
 }
