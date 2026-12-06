@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics, pfKeys, pfMetrics } from '../reporters/sanitized.mjs';
+import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics, pfKeys, pfMetrics, pf03Life, pf03Network } from '../reporters/sanitized.mjs';
 
 export function gate(report,exit,negative=false){
   const keys=expectedKeys(negative);
@@ -695,8 +695,9 @@ const pfFunctional={
   PF04:['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL_ROWS','QUERY','ACTIVATE','MANUAL']
 };
 const pfCleanup=['CONTEXT_CLOSE','PREVIEW_CLOSE'];
-function pfGate(report,exit,ref,emit=()=>{}){
-  const keys=pfKeys('PF'), byKey=new Map();
+function pfGate(report,exit,ref,emit=()=>{},mode='PF'){
+  const single=mode==='PF03_ONLY';
+  const keys=pfKeys(mode), byKey=new Map();
   let bad=0;
   for(const item of Array.isArray(report?.rows)?report.rows:[]){
     const key=item?.project+':'+item?.id;
@@ -710,7 +711,7 @@ function pfGate(report,exit,ref,emit=()=>{}){
     const status=tdStatusAllow.has(item?.engineStatus)?item.engineStatus:'NOT_REPORTED';
     if(status==='passed')passed++;
     if(status==='failed')failed++;
-    const expected=pfFunctional[id], allowed=[...expected,...pfCleanup];
+    const expected=single?[...pfFunctional[id],'OBSERVER_DISPOSE','NETWORK_GUARD']:pfFunctional[id], allowed=[...expected,...pfCleanup];
     const rawPhases=item?.phases;
     const phases={};
     for(const k of ['started','completed'])phases[k]=Array.isArray(rawPhases?.[k])?
@@ -766,15 +767,33 @@ function pfGate(report,exit,ref,emit=()=>{}){
       reason=complete?'AUTO_SCROLL_CONFLICT':'ACTIVATION_UNRESOLVED';
       if(complete)classification='QA';
     }
+    const network=pf03Network(item?.network), lifecycle=pf03Life(item?.lifecycle), beforeLeaveLifecycle=pf03Life(item?.beforeLeaveLifecycle);
+    if(single){
+      const validLife=(value,n)=>value.installed===n&&value.disposed===n&&value.maxActive===1&&
+        ['active','stale','missing','errors'].every(k=>value[k]===0);
+      const lifecycleProof=validLife(lifecycle,3)&&validLife(beforeLeaveLifecycle,2);
+      const guardProof=network.firstFailedGuard==='NONE'&&['server','client','page','http'].every(k=>network[k]===0);
+      if(complete&&!lifecycleProof){complete=false;reason='LIFECYCLE';}
+      if(complete&&!guardProof){complete=false;reason='NETWORK_GUARD';}
+      if(first==='NETWORK_GUARD'&&reason==='UNRESOLVED'){
+        reason=network.firstFailedGuard;
+        if(lifecycle.errors>0||lifecycle.missing>0)classification='QA';
+      }
+      mandatory=complete&&status==='passed'?1:0;
+    }
     if(id==='PF04')diagnostic=complete;
     emit({project,id,engineStatus:status,elapsed:ms,browserVersion,cleanup:typeof item?.cleanup==='boolean'?item.cleanup:null,
-      phases,firstIncompletePhase:first,errorClass:error,reason,classification,evidenceStatus:complete?'COMPLETE':'PARTIAL',metrics:m});
+      phases,firstIncompletePhase:first,errorClass:error,reason,classification,evidenceStatus:complete?'COMPLETE':'PARTIAL',metrics:m,...(single?{
+        lastCompletedFunctionalPhase:completed.filter(p=>p!=='OBSERVER_DISPOSE').at(-1)??'UNKNOWN',
+        network,lifecycle,beforeLeaveLifecycle
+      }:{})});
   }
-  const matrix=keys.length===6&&report?.source===ref&&/^[0-9a-f]{40}$/.test(ref)&&report?.rejected===0&&bad===0&&
+  const matrix=keys.length===(single?1:6)&&(!single||report?.build===pf03Build)&&report?.source===ref&&/^[0-9a-f]{40}$/.test(ref)&&report?.rejected===0&&bad===0&&
     passed+failed===keys.length&&exit===(failed?1:0)&&report.runnerStatus===(failed?'failed':'passed');
-  return {matrix,mandatory,diagnostic,passed,failed,ready:matrix&&mandatory===5&&diagnostic};
+  return {matrix,mandatory,diagnostic,passed,failed,ready:matrix&&(single?mandatory===1:mandatory===5&&diagnostic)};
 }
-function pfUnit(){
+const pf03Build='1fbec0cb335e50860e7794d5a6fd07c3c356d818e34db84fb85c4f139715a2e6';
+function pfUnit(single=false){
   const ref='c'.repeat(40);
   assert.deepEqual(pfKeys('PF').sort(),['chromium-desktop:PF01','chromium-desktop:PF02','chromium-mobile:PF01',
     'chromium-mobile:PF03','chromium-mobile:PF04','chromium-tablet:PF01'].sort());
@@ -797,6 +816,39 @@ function pfUnit(){
         filteredBefore:before,filteredAfter:after,filteredRows:proofRows(8,true),
         returnedBefore:before,returnedAfter:after,returnedRows:proofRows(12)}};
   })};
+  if(single){
+    const row=report.rows.find(r=>r.id==='PF03');
+    const phases=[...pfFunctional.PF03,'OBSERVER_DISPOSE','NETWORK_GUARD',...pfCleanup];
+    const life=n=>({installed:n,disposed:n,maxActive:1,active:0,stale:0,missing:0,errors:0});
+    row.phases={started:phases,completed:[...phases]};
+    row.network={firstFailedGuard:'NONE',server:0,client:0,page:0,http:0};
+    row.lifecycle=life(3);row.beforeLeaveLifecycle=life(2);
+    report.rows=[row];report.build=pf03Build;
+    const gate=(input,exit,emit)=>pfGate(input,exit,ref,emit,'PF03_ONLY');
+    assert.equal(gate(report,0).ready,true);
+    for(const [key,reason] of [['server','SERVER_BLOCKED'],['client','CLIENT_BLOCKED'],['page','PAGE'],['http','HTTP']]){
+      const failure=structuredClone(report),records=[],r=failure.rows[0];
+      failure.runnerStatus='failed';r.engineStatus='failed';r.guard=false;r.errorClass='ASSERTION';
+      r.network[key]=1;r.network.firstFailedGuard=reason;
+      r.phases.completed=r.phases.completed.filter(p=>p!=='NETWORK_GUARD');
+      assert.equal(gate(failure,1,x=>records.push(x)).ready,false);
+      assert.equal(records[0].reason,reason);
+      assert.equal(records[0].firstIncompletePhase,'NETWORK_GUARD');
+    }
+    for(const mutate of [r=>r.rows.pop(),r=>r.rows.push(r.rows[0]),r=>r.rows[0].id='other',r=>r.source='wrong',
+      r=>r.build='wrong',r=>r.rows[0].network.server=null,r=>r.rows[0].network.firstFailedGuard='secret',
+      r=>r.rows[0].network.page=1,r=>r.rows[0].lifecycle.errors=1,r=>r.rows[0].lifecycle.stale=1,
+      r=>r.rows[0].lifecycle.disposed=2,r=>r.rows[0].cleanup=false,r=>r.rows[0].browserVersion='wrong',
+      r=>r.rows[0].phases.started.push('PREVIEW'),r=>r.rows[0].metrics.autoAfter.geometry={},
+      r=>r.rows[0].metrics.autoAfter.events.trace=[],r=>r.rows[0].metrics.autoRows={}]) {
+      const bad=structuredClone(report),out=[];mutate(bad);
+      assert.equal(gate(bad,0,x=>out.push(x)).ready,false);
+      assert.ok(!JSON.stringify(out).includes('secret'));
+    }
+    assert.equal(gate(report,1).ready,false);
+    console.log('PF03_VALIDATOR=PASS');
+    return;
+  }
   assert.equal(pfGate(report,0,ref).ready,true);
   const conflict=structuredClone(report), diagnostic=conflict.rows.find(r=>r.id==='PF04');
   conflict.runnerStatus='failed';
@@ -823,12 +875,13 @@ function pfUnit(){
 }
 try{
   const mode=process.argv[2];
-  if(mode==='pf-unit'){pfUnit();mobileFixUnit();}
-  else if(mode==='pf'){
+  if(mode==='pf03-unit')pfUnit(true);
+  else if(mode==='pf-unit'){pfUnit();mobileFixUnit();}
+  else if(mode==='pf'||mode==='pf03'){
     const exit=Number(process.argv[3]),ref=process.argv[4];
     let report;
     try{report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));}catch{}
-    const status=pfGate(report,exit,ref,row=>console.log('PF_ROW='+JSON.stringify(row)));
+    const status=pfGate(report,exit,ref,row=>console.log('PF_ROW='+JSON.stringify(row)),mode==='pf03'?'PF03_ONLY':'PF');
     console.log('PF_SUMMARY='+JSON.stringify(status));
     assert.ok(status.ready&&status.failed===0);
   }

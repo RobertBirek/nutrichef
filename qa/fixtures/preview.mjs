@@ -52,10 +52,16 @@ export async function withPreview(page, context, browser, info, expect, run, opt
   const observe=(key,value)=>{if(diagnostic)proof.observations[key]=value;};
   let preview;
   const unexpected=[];
+  const blocked=[];
+  const guard={firstFailedGuard:'UNKNOWN',server:null,client:0,page:0,http:0};
+  const updateGuard=()=>{
+    guard.client=blocked.length;
+    guard.page=unexpected.filter(value=>value==='PAGE').length;
+    guard.http=unexpected.filter(value=>value==='HTTP').length;
+  };
   try{
     preview=options.phase?await options.phase('PREVIEW',()=>startPreview(options)):await startPreview(options);
     if(options.clock)await page.clock.setFixedTime(new Date(options.clock));
-    const blocked=[];
     let expectedFailure=Boolean(options.failWrite);
     await context.route('**/*',async route=>{
       if(new URL(route.request().url()).origin!==preview.origin){
@@ -203,10 +209,36 @@ export async function withPreview(page, context, browser, info, expect, run, opt
     marks.check='SCENARIO';
     await run({preview,api,activate,open,reloadAndSync,go,heading,nav,successful,marks,observe,mark,diagnostic});
     mark('NETWORK_GUARD');
-    const ready=await api('/__qa_ready');
-    expect(ready.blockedFetches).toBe(0);
-    expect(blocked).toEqual([]);
-    expect(unexpected).toEqual([]);
+    if(options.pf03)await options.phase('NETWORK_GUARD',async()=>{
+      updateGuard();
+      guard.firstFailedGuard='READY_HTTP';
+      const response=await fetch(preview.origin+'/__qa_ready',{signal:AbortSignal.timeout(5000)});
+      expect(response.ok).toBe(true);
+      guard.firstFailedGuard='READY_SCHEMA';
+      const ready=await response.json();
+      expect(ready?.ready).toBe(true);
+      expect(Number.isInteger(ready.blockedFetches)&&ready.blockedFetches>=0).toBe(true);
+      guard.server=ready.blockedFetches;
+      updateGuard();
+      guard.firstFailedGuard='SERVER_BLOCKED';
+      expect(ready.blockedFetches).toBe(0);
+      guard.firstFailedGuard='CLIENT_BLOCKED';
+      expect(blocked).toEqual([]);
+      guard.firstFailedGuard=unexpected[0]??'NONE';
+      expect(unexpected).toEqual([]);
+      guard.firstFailedGuard='INSTRUMENTATION';
+      const life=proof.observations.lifecycle;
+      expect(life).toEqual({installed:3,disposed:3,active:0,maxActive:1,stale:0,missing:0,errors:0});
+      expect(proof.observations.beforeLeaveLifecycle).toEqual({
+        installed:2,disposed:2,active:0,maxActive:1,stale:0,missing:0,errors:0
+      });
+      guard.firstFailedGuard='NONE';
+    });else{
+      const ready=await api('/__qa_ready');
+      expect(ready.blockedFetches).toBe(0);
+      expect(blocked).toEqual([]);
+      expect(unexpected).toEqual([]);
+    }
     marks.check='COMPLETE';
     mark('COMPLETE');
   }catch(error){
@@ -223,7 +255,8 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       try{if(preview){await (options.phase?options.phase('PREVIEW_CLOSE',()=>preview.stop()):preview.stop());marks.cleanup=contextClosed;}}
       finally{
         info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
-        if(options.pagination)info.annotations.push({type:'pf-proof',description:JSON.stringify({version:marks.version,cleanup:marks.cleanup,error:proof.error,guard:marks.check==='COMPLETE',metrics:proof.observations})});
+        if(options.pf03)updateGuard();
+        if(options.pagination)info.annotations.push({type:'pf-proof',description:JSON.stringify({version:marks.version,cleanup:marks.cleanup,error:proof.error,guard:marks.check==='COMPLETE',metrics:proof.observations,...(options.pf03?{network:guard}:{})})});
         if(options.targeted)info.annotations.push({type:'td-proof',description:JSON.stringify({
           version:marks.version,cleanup:marks.cleanup,error:proof.error,guard:marks.check==='COMPLETE',metrics:proof.observations
         })});

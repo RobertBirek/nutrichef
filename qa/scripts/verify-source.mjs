@@ -20,6 +20,21 @@ try{
   const ui=process.env.QA_UI_FIX==='1';
   const sp=process.env.QA_SCROLLPORT==='1';
   const pf=process.env.QA_PF_MODE==='PF';
+  const pf03=process.env.QA_PF_MODE==='PF03_ONLY';
+  if(pf03){
+    const base='af6b7315109097cdb6762cd9df84dba231744d52';
+    const read=(...args)=>git(...args).toString().trim();
+    assert.equal(read('rev-parse','HEAD^'),base);
+    assert.equal(read('rev-parse',base+'^{tree}'),'ab38c5dd58cb1cb0abbf5f799295a153955d2f29');
+    const allowed=['qa/e2e/recipe-pagination-fix.spec.mjs','qa/acceptance/recipe-pagination-fix.json',
+      'qa/fixtures/preview.mjs','qa/reporters/sanitized.mjs','qa/scripts/verify-source.mjs',
+      'qa/scripts/verify-report.mjs','qa/scripts/verify-pagination-seed.mjs'];
+    assert.deepEqual(read('diff','--name-only',base,'HEAD').split('\n').sort(),allowed.sort());
+    for(const [path,blob] of Object.entries({'public/app.js':'4d1f337c24e91f51931c4b4abadb582fa2898b4b',
+      'public/style.css':'261b253897fc1a350a3e33c5557e928b4ded8201','qa/e2e/layout.spec.mjs':'87bca964ae447638d0b14c10d8db311962991f87'}))
+      assert.equal(read('rev-parse','HEAD:'+path),blob);
+    console.log('PF03_SCOPE=PASS');
+  }
   if(pf){
     const base='2468792c9968c93d6f3bf403c5668f2908674aff';
     const b='13b41fe53764c4ccf79c036c230a55091ac96309';
@@ -137,7 +152,7 @@ try{
     console.log('R2B_R1_HARNESS_SCOPE=PASS');
   }
   assert.deepEqual(git('diff','--name-only',parent,r2b?r2aHarness:'HEAD').toString().trim().split('\n').sort(),paths);
-  if(r2b&&!r1&&!reload&&!ui&&!sp&&!pf){
+  if(r2b&&!r1&&!reload&&!ui&&!sp&&!pf&&!pf03){
     assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'5b9fcd33f902b7f32228440b3b0bab3389335d9a');
     assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
     const allowed=[
@@ -165,7 +180,7 @@ try{
   console.log('R2AR3_TOUCH_CONTRACT=V2');
   assert.equal(git('rev-parse',approved+'^{tree}').toString().trim(),'739f1be6c476d23d564542ef1e9b374ad9b6650f');
   assert.equal(git('rev-parse',baseline+'^{tree}').toString().trim(),'451847eba2bdca5a7871a24c5f7a2cd32fa1ac52');
-  if(!ui&&!sp&&!pf)assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
+  if(!ui&&!sp&&!pf&&!pf03)assert.equal(git('diff','--name-only',baseline,'HEAD','--','public','worker','drizzle','scripts','package.json','tests/preview.mjs').toString().trim(),'');
   assert.equal(JSON.parse(readFileSync('package.json','utf8')).version,'2.43.3');
   assert.equal(hash(readFileSync('qa/package-lock.json')),'2423bb463dd38ca5865b33cac7b25d4e6f48d509ce5092b03df0cc66c3da87be');
   assert.deepEqual(verifyMigrationIntegrity(),{migrations:7,journalEntries:7});

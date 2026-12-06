@@ -35,7 +35,7 @@ async function run(variant){
     ready:false,guard:false,cleanup:false,disjoint:false,provenance:false,browserLaunches:0};
   let preview,reason='PROVENANCE';
   try{
-    assert.equal(process.env.QA_PF_MODE,'PF');
+    assert.ok(['PF','PF03_ONLY'].includes(process.env.QA_PF_MODE));
     const dir='.';
     row.source=execFileSync('git',['-C',dir,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
     assert.match(row.source,/^[0-9a-f]{40}$/);
@@ -60,6 +60,7 @@ async function run(variant){
       body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'list_recipes',arguments:{}}})});
     const builtin=mcp?.result?.structuredContent?.recipes;
     row.disjoint=Array.isArray(builtin)&&builtin.length>0&&builtin.every(x=>typeof x?.id==='string'&&!expected.includes(x.id));
+    if(process.env.QA_PF_MODE==='PF03_ONLY'){row.builtinCount=Array.isArray(builtin)?builtin.length:'UNKNOWN';assert.equal(row.builtinCount,5);}
     reason='GUARD';
     row.guard=ready.blockedFetches===0&&(await request('/__qa_ready','readyHttp')).blockedFetches===0;
     reason='CONTRACT';

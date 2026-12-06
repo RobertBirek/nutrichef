@@ -1,1 +1,1 @@
-{"PF":{"chromium-mobile":["PF01","PF03","PF04"],"chromium-tablet":["PF01"],"chromium-desktop":["PF01","PF02"]},"F04":{"chromium-mobile":["F04"],"webkit-mobile":["F04"]}}
+{"PF":{"chromium-mobile":["PF01","PF03","PF04"],"chromium-tablet":["PF01"],"chromium-desktop":["PF01","PF02"]},"PF03_ONLY":{"chromium-mobile":["PF03"]},"F04":{"chromium-mobile":["F04"],"webkit-mobile":["F04"]}}

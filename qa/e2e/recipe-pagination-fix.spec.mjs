@@ -8,14 +8,34 @@ const query=page=>page.getByRole('searchbox',{name:'Szukaj przepisów'});
 const ids=page=>rows(page).locator('button[data-action="recipe"]').evaluateAll(buttons=>buttons.map(button=>button.dataset.id));
 const phase=(name,fn)=>test.step('PF_PHASE:'+name,fn);
 
+const lifecycleMode=process.env.QA_PF_MODE==='PF03_ONLY';
+const lifecycle=page=>page.evaluate(()=>window.__pf03Lifecycle??null);
+async function dispose(page){
+  if(lifecycleMode)await page.evaluate(()=>window.__td?.dispose?.());
+}
 async function observe(page){
-  await page.evaluate(()=>{
+  await page.evaluate(managed=>{
+    const state=managed?(window.__pf03Lifecycle??={installed:0,disposed:0,active:0,maxActive:0,stale:0,missing:0,errors:0}):null;
+    const controller=managed?new AbortController():null;
+    const listAtInstall=document.querySelector('#recipe-results');
+    const sentinelAtInstall=document.querySelector('#recipe-more button');
+    let active=true;
+    const bump=key=>{state[key]=Math.min(state[key]+1,1000);};
+    if(managed){
+      if(state.active!==0)throw new Error('PF03_OBSERVER_ALREADY_ACTIVE');
+      if(!listAtInstall||!sentinelAtInstall){bump('missing');throw new Error('PF03_OBSERVER_TARGET_MISSING');}
+      bump('installed');bump('active');state.maxActive=Math.max(state.maxActive,state.active);
+    }
     const capture=()=>{
       const main=document.querySelector('.main'), nav=document.querySelector('#bottom-nav');
       const sentinel=document.querySelector('#recipe-more button');
+      const doc=document.scrollingElement, list=document.querySelector('#recipe-results');
+      if(managed&&(!active||!main||!nav||!doc||!list||!sentinel||list!==listAtInstall||sentinel!==sentinelAtInstall)){
+        bump(active?'missing':'stale');
+        throw new Error('PF03_OBSERVER_TARGET_UNAVAILABLE');
+      }
       const rect=sentinel.getBoundingClientRect();
       const hit=document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
-      const doc=document.scrollingElement, list=document.querySelector('#recipe-results');
       return {y:window.scrollY,main:main.scrollTop,range:Math.max(doc.scrollHeight-doc.clientHeight,main.scrollHeight-main.clientHeight),
         top:rect.top,bottom:rect.bottom,hidden:rect.height===0,hit:!!hit&&sentinel.contains(hit),
         width:innerWidth,height:innerHeight,dpr:devicePixelRatio,topLevel:window===window.top,nav:nav.getClientRects().length>0,
@@ -27,26 +47,39 @@ async function observe(page){
       const s=capture();
       proof.trace.push([kind,s.count,s.y,s.main,s.top,s.hit]);
     };
+    const guarded=fn=>managed?event=>{
+      if(!active){bump('stale');return;}
+      try{fn(event);}catch(error){bump('errors');throw error;}
+    }:fn;
+    const listen=(name,fn)=>document.addEventListener(name,guarded(fn),managed?{capture:true,signal:controller.signal}:true);
     window.__td={capture,proof};
-    document.addEventListener('scroll',event=>{
+    listen('scroll',event=>{
       if(!event.isTrusted)return;
       proof.scrolls++;proof.scrollTop=capture().top;note('SCROLL');
-    },true);
-    document.addEventListener('wheel',event=>{if(event.isTrusted){proof.wheels++;note('WHEEL');}},true);
-    document.addEventListener('keydown',event=>{
+    });
+    listen('wheel',event=>{if(event.isTrusted){proof.wheels++;note('WHEEL');}});
+    listen('keydown',event=>{
       if(event.isTrusted&&event.key==='End'){
         proof.keys++;proof.focus=event.target===document.activeElement&&event.target.matches('#recipe-results button[data-action="recipe"]');
         note('END');
       }
-    },true);
-    document.addEventListener('touchstart',event=>{
+    });
+    listen('touchstart',event=>{
       if(event.isTrusted){proof.taps++;note('TOUCH');}
-    },true);
-    document.addEventListener('click',event=>{
+    });
+    listen('click',event=>{
       if(event.isTrusted){proof.clicks++;proof.clickRows=capture().count;note('CLICK');}
-    },true);
-    new MutationObserver(()=>note('ROWS')).observe(document.querySelector('#recipe-results'),{childList:true});
-  });
+    });
+    const observer=new MutationObserver(guarded(()=>note('ROWS')));
+    observer.observe(listAtInstall,{childList:true});
+    if(managed)window.__td.dispose=()=>{
+      if(!active)return;
+      active=false;
+      controller.abort();
+      observer.disconnect();
+      state.active--;bump('disposed');
+    };
+  },lifecycleMode);
 }
 const sample=page=>page.evaluate(()=>({geometry:window.__td.capture(),events:window.__td.proof}));
 const note=async(page,x,label)=>x.observe(label,await sample(page));
@@ -68,6 +101,7 @@ async function recordRows(page,x,label,expected){
 }
 async function auto(page,x,expected,n,touch,label='auto'){
   await phase(label,async()=>{
+    await dispose(page);
     await observe(page);
     const before=await sample(page);
     x.observe(label+'Before',before);
@@ -114,7 +148,7 @@ function scenario(id,run){
     await phase('NAVIGATE',()=>x.go('przepisy','Książka kucharska'));
     await phase('INITIAL_ROWS',()=>count(page,seed.all.length,seed.all.slice(0,6)));
     await run(page,x,seed,Boolean(info.project.use.hasTouch));
-  },{clock,scrollport:'P',pagination:true,phase}));
+  },{clock,scrollport:'P',pagination:true,phase,pf03:lifecycleMode}));
 }
 scenario('PF01',(page,x,{all},touch)=>auto(page,x,all,12,touch));
 scenario('PF02',async(page,x,{all})=>{
@@ -143,6 +177,7 @@ scenario('PF02',async(page,x,{all})=>{
   });
 });
 scenario('PF03',async(page,x,{own,all})=>{
+  try{
   await auto(page,x,all,12,true);
   await phase('FILTER',async()=>{
     await note(page,x,'preFocus');
@@ -154,12 +189,23 @@ scenario('PF03',async(page,x,{own,all})=>{
   await phase('RETURN',async()=>{
     await query(page).fill('');
     await count(page,all.length,all.slice(0,6));
+    if(lifecycleMode){
+      await note(page,x,'beforeLeave');
+      await dispose(page);
+      x.observe('beforeLeaveLifecycle',await lifecycle(page));
+    }
     await x.go('pulpit','Pulpit');
     await x.go('przepisy','Książka kucharska');
     await expect(query(page)).toHaveValue('');
     await count(page,all.length,all.slice(0,6));
   });
   await auto(page,x,all,12,true,'returned');
+  }finally{
+    if(lifecycleMode)await phase('OBSERVER_DISPOSE',async()=>{
+      await dispose(page);
+      x.observe('lifecycle',await lifecycle(page));
+    });
+  }
 });
 scenario('PF04',async(page,x,{own})=>{
   await phase('QUERY',async()=>{

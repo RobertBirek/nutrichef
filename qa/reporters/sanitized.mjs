@@ -333,7 +333,7 @@ class ScrollReporter{
 }
 
 export default class SanitizedReporter {
-  constructor(){if(process.env.QA_PF_MODE==='PF')return new PaginationFixReporter();if(process.env.QA_SP_TARGETED==='1')return new TargetedReporter();if(process.env.QA_SP_VARIANT&&process.env.QA_SP_REPAIR==='1')return new ScrollRepairReporter();if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
+  constructor(){if(['PF','PF03_ONLY'].includes(process.env.QA_PF_MODE))return new PaginationFixReporter();if(process.env.QA_SP_TARGETED==='1')return new TargetedReporter();if(process.env.QA_SP_VARIANT&&process.env.QA_SP_REPAIR==='1')return new ScrollRepairReporter();if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}
@@ -471,16 +471,26 @@ export function pfMetrics(raw){
   if(typeof raw?.focus==='boolean')result.focus=raw.focus;
   return result;
 }
+const pfGuardEnums=new Set(['UNKNOWN','NONE','READY_HTTP','READY_SCHEMA','SERVER_BLOCKED','CLIENT_BLOCKED','PAGE','HTTP','INSTRUMENTATION']);
+export function pf03Network(raw){
+  const safe={};
+  for(const key of ['server','client','page','http'])safe[key]=Number.isSafeInteger(raw?.[key])&&raw[key]>=0&&raw[key]<=1000000?raw[key]:null;
+  safe.firstFailedGuard=select(pfGuardEnums,raw?.firstFailedGuard);
+  return safe;
+}
+export function pf03Life(raw){
+  return tdFields(raw,['installed','disposed','active','maxActive','stale','missing','errors'],[]);
+}
 const pfPhases=new Set(['PREVIEW','INITIAL_OPEN','LIBRARY','NAVIGATE','INITIAL_ROWS','MANUAL','FILTER','RETURN',
   'QUERY','ACTIVATE','CONTEXT_CLOSE','PREVIEW_CLOSE','auto','filtered','returned']);
 class PaginationFixReporter{
-  constructor(){this.rows=new Map();this.steps=new WeakMap();this.bad=0;}
+  constructor(){this.rows=new Map();this.steps=new WeakMap();this.bad=0;this.mode=process.env.QA_PF_MODE;}
   onStepBegin(test,result,step){this.step(result,step,'started');}
   onStepEnd(test,result,step){if(!step.error)this.step(result,step,'completed');}
   step(result,step,kind){
     if(!step.title.startsWith('PF_PHASE:'))return;
     const value=step.title.slice(9);
-    if(!pfPhases.has(value))return;
+    if(!pfPhases.has(value)&&!(this.mode==='PF03_ONLY'&&['NETWORK_GUARD','OBSERVER_DISPOSE'].includes(value)))return;
     const record=this.steps.get(result)??{started:[],completed:[]};
     if(record[kind].length<24)record[kind].push(value);
     this.steps.set(result,record);
@@ -488,7 +498,7 @@ class PaginationFixReporter{
   onError(){this.bad++;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name,id=test.title,identity=key(project,id);
-    if(!pfKeys('PF').includes(identity)||this.rows.has(identity)||result.retry!==0){this.bad++;return;}
+    if(!pfKeys(this.mode).includes(identity)||this.rows.has(identity)||result.retry!==0){this.bad++;return;}
     const raw=[...(result.annotations??[]),...(test.annotations??[])].find(x=>x.type==='pf-proof')?.description;
     let proof,proofStatus='MISSING';
     if(typeof raw==='string'){
@@ -499,15 +509,19 @@ class PaginationFixReporter{
     this.rows.set(identity,{project,id,engineStatus:select(statuses,result.status),elapsed:finite(result.duration,3600000),
       browserVersion:proofStatus==='OK'?proof.version:null,cleanup:typeof proof?.cleanup==='boolean'?proof.cleanup:null,
       phases:this.steps.get(result),guard:proof?.guard===true,errorClass:select(errorClasses,proof?.error),
-      proofStatus,metrics:pfMetrics(proof?.metrics)});
+      proofStatus,metrics:pfMetrics(proof?.metrics),...(this.mode==='PF03_ONLY'?{
+        network:pf03Network(proof?.network),lifecycle:pf03Life(proof?.metrics?.lifecycle),
+        beforeLeaveLifecycle:pf03Life(proof?.metrics?.beforeLeaveLifecycle),
+        beforeLeave:pfMetrics({before:proof?.metrics?.beforeLeave}).before
+      }:{})});
   }
   onEnd(result){
     if(!process.env.QA_REPORT_PATH)return {status:'failed'};
-    const rows=pfKeys('PF').map(identity=>{
+    const rows=pfKeys(this.mode).map(identity=>{
       const [project,id]=identity.split(':');
       return this.rows.get(identity)??{project,id,engineStatus:'NOT_REPORTED'};
     });
     writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify({source:process.env.QA_EXPECTED_REF,
-      runnerStatus:select(statuses,result.status),rejected:this.bad,rows})+'\n',{mode:0o600});
+      runnerStatus:select(statuses,result.status),rejected:this.bad,rows,...(this.mode==='PF03_ONLY'?{build:process.env.QA_PF03_BUILD}:{})})+'\n',{mode:0o600});
   }
 }
