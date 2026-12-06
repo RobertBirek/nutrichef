@@ -380,10 +380,22 @@ function recipes() {
       <label for="recipe-query">Szukaj przepisów</label>
       <input type="search" id="recipe-query" placeholder="Nazwa lub składnik" maxlength="80"
         autocomplete="off" aria-controls="recipe-results">
-      <p class="muted" id="recipe-count" role="status"></p>
+      <div class="recipe-toolbar">
+        <div class="recipe-modes" role="group" aria-label="Tryb doładowania przepisów">
+          <button type="button" id="recipe-mode-auto" data-action="recipe-mode" data-mode="AUTO"
+            aria-pressed="true" aria-controls="recipe-results">Automatyczne</button>
+          <button type="button" id="recipe-mode-manual" data-action="recipe-mode" data-mode="MANUAL"
+            aria-pressed="false" aria-controls="recipe-results">Ręczne</button>
+        </div>
+        <p class="muted" id="recipe-count" role="status"></p>
+        <div id="recipe-more" hidden>
+          <button type="button" id="recipe-more-button" data-action="recipe-more" aria-controls="recipe-results">Pokaż więcej</button>
+        </div>
+      </div>
+      <p id="recipe-auto-unavailable" class="muted" hidden>Automatyczne doładowanie jest niedostępne. Użyj przycisku Pokaż więcej.</p>
       <p class="empty" id="recipe-empty" hidden></p>
       <ul class="list" id="recipe-results"></ul>
-      <div id="recipe-more" hidden>${action("Pokaż więcej", "recipe-more")}</div>
+      <p class="muted" id="recipe-sentinel" hidden>Więcej przepisów poniżej</p>
     </section>`;
 }
 

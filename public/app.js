@@ -1,3 +1,4 @@
+import { createRecipePagination, RECIPE_ROOT_MARGIN } from "./recipe-pagination.js";
 import { renderIcon } from "./icons.js";
 import { OFFLINE_KEY, readOfflineShopping, mergeOfflineShopping } from "./offline.js";
 import { recipes as built } from "./recipes.js";
@@ -125,82 +126,103 @@ function navLink([key, label, icon], page, mobile = false) {
     <span class="nav-icon">${renderIcon(icon)}</span><span>${mobile && key === "plan" ? "Plan" : label}</span></a>`;
 }
 
-const recipePageSize = 6;
-let recipeQuery = "";
-let recipeVisibleLimit = recipePageSize;
 let recipeMatches = [];
-let recipeObserver = null;
-let recipeScrolled = false;
+const recipeScrollport = $("content");
+const recipeMobileLayout = window.matchMedia("(width < 1000px)");
+
+function recipeScrollMeasurement() {
+  const mobile = recipeMobileLayout.matches;
+  const scroller = mobile ? recipeScrollport : document.scrollingElement;
+  return { port: mobile ? recipeScrollport : document, offset: scroller.scrollTop,
+    geometry: [innerWidth, innerHeight, scroller.clientHeight, scroller.scrollHeight].join(":") };
+}
+
+function recipeObserverAdapter() {
+  if (typeof IntersectionObserver !== "function") return undefined;
+  try {
+    new IntersectionObserver(() => {}).disconnect();
+  } catch {
+    return undefined;
+  }
+  return (sentinel, port, notify) => {
+    const observer = new IntersectionObserver(notify, {
+      root: port === document ? null : port, rootMargin: RECIPE_ROOT_MARGIN
+    });
+    try {
+      observer.observe(sentinel);
+    } catch (error) {
+      observer.disconnect();
+      throw error;
+    }
+    return () => { observer.takeRecords(); observer.disconnect(); };
+  };
+}
+
+const recipePagination = createRecipePagination({
+  observe: recipeObserverAdapter(),
+  isCurrent: (sentinel, count) => currentPage() === "przepisy" && active() &&
+    $("recipe-sentinel") === sentinel && $("recipe-results")?.childElementCount === count,
+  append: appendRecipeRows,
+  onFallback: updateRecipeControls
+});
 
 function matchesRecipe(terms, recipe) {
   return matchesSearch(terms, recipe.name,
     recipe.ingredients.map(item => Array.isArray(item) ? item[0] : item.name).join(" "));
 }
 
-function updateRecipeBook() {
-  const terms = searchTerms(recipeQuery);
+function updateRecipeBook(reset = false) {
+  const query = $("recipe-query").value;
+  const terms = searchTerms(query);
   const own = registry.data.recipes.map(recipe => ({ recipe, source: "custom" }));
   const builtIn = built.map(recipe => ({ recipe, source: "built" }));
   recipeMatches = [...own, ...builtIn].filter(({ recipe }) => !terms.length || matchesRecipe(terms, recipe));
+  recipePagination.update({ query, total: recipeMatches.length, sentinel: $("recipe-sentinel") }, reset);
   const empty = $("recipe-empty");
   empty.hidden = recipeMatches.length > 0;
   empty.textContent = terms.length ? "Brak przepisów pasujących do wyszukiwania." : "Brak przepisów.";
   $("recipe-results").replaceChildren();
-  appendRecipeRows(0);
+  appendRecipeRows(0, recipePagination.state().count);
 }
 
-function appendRecipeRows(start) {
+function updateRecipeControls() {
+  const { mode, count, total, supported } = recipePagination.state();
+  const auto = $("recipe-mode-auto"), manual = $("recipe-mode-manual");
+  auto.setAttribute("aria-pressed", String(mode === "AUTO"));
+  auto.disabled = !supported;
+  manual.setAttribute("aria-pressed", String(mode === "MANUAL"));
+  $("recipe-auto-unavailable").hidden = supported;
+  $("recipe-more").hidden = mode !== "MANUAL";
+  $("recipe-more-button").disabled = count === total;
+  $("recipe-sentinel").hidden = mode !== "AUTO" || count === total;
+  $("recipe-count").textContent = count ? `Wyświetlono ${count} z ${total}` : "Brak wyników";
+  recipePagination.layout(recipeScrollMeasurement());
+}
+
+function appendRecipeRows(start, end, manual = false) {
   const list = $("recipe-results");
-  const more = $("recipe-more");
-  const end = Math.min(recipeVisibleLimit, recipeMatches.length);
   const rows = recipeMatches.slice(start, end).map(({ recipe, source }) => recipeBookRow(recipe, source));
   list.insertAdjacentHTML("beforeend", rows.join(""));
-  more.hidden = end === recipeMatches.length;
-  $("recipe-count").textContent = end ? `Wyświetlono ${end} z ${recipeMatches.length}` : "";
-  recipeObserver?.takeRecords();
-  recipeObserver?.disconnect();
-  if (!more.hidden && recipeScrolled) recipeObserver?.observe(more);
-}
-
-function loadMoreRecipes(manual = false) {
-  const list = $("recipe-results");
-  const start = list?.childElementCount ?? 0;
-  if (!list || start >= recipeMatches.length) return;
-  recipeVisibleLimit = start + recipePageSize;
-  appendRecipeRows(start);
   if (manual) list.children[start]?.querySelector("button")?.focus({ preventScroll: true });
+  updateRecipeControls();
 }
 
 function mountRecipeBook() {
   const query = $("recipe-query");
-  query.value = recipeQuery;
-  query.addEventListener("input", () => {
-    recipeQuery = query.value;
-    recipeVisibleLimit = recipePageSize;
-    recipeScrolled = false;
-    updateRecipeBook();
-  });
-  if ("IntersectionObserver" in window) {
-    recipeObserver = new IntersectionObserver(entries => {
-      if (recipeScrolled && entries.some(entry => entry.isIntersecting && entry.target === $("recipe-more") && !entry.target.hidden)) {
-        loadMoreRecipes();
-      }
-    }, { rootMargin: "0px 0px 80px 0px" });
-  }
+  query.value = recipePagination.state().query;
+  query.addEventListener("input", () => updateRecipeBook(true));
 }
 
-const recipeScrollport = $("content");
-const recipeMobileLayout = window.matchMedia("(width < 1000px)");
+function syncRecipeLayout() {
+  if (recipePagination.state().active) recipePagination.layout(recipeScrollMeasurement());
+}
 function onRecipeScroll(event) {
-  const scrollport = recipeMobileLayout.matches ? recipeScrollport : document;
-  const more = $("recipe-more");
-  if (event.target === scrollport && !recipeScrolled && more && !more.hidden) {
-    recipeScrolled = true;
-    recipeObserver?.observe(more);
-  }
+  if (event.isTrusted && recipePagination.state().active) recipePagination.scroll(event.target, recipeScrollMeasurement());
 }
 window.addEventListener("scroll", onRecipeScroll, { passive: true });
 recipeScrollport.addEventListener("scroll", onRecipeScroll, { passive: true });
+window.addEventListener("resize", syncRecipeLayout, { passive: true });
+recipeMobileLayout.addEventListener("change", syncRecipeLayout);
 
 function render() {
   const page = currentPage();
@@ -216,11 +238,8 @@ function render() {
     updateRecipeBook();
     return;
   }
-  recipeObserver?.disconnect();
-  recipeObserver = null;
+  recipePagination.leave();
   recipeMatches = [];
-  recipeScrolled = false;
-  recipeVisibleLimit = recipePageSize;
   view.innerHTML = active() ? renderPage(page, context()) : '<p class="card">Pobieram dane planera…</p>';
   if(active()) hydrateView();
 }
@@ -1236,7 +1255,11 @@ document.addEventListener("click", event => {
   if (!target || saving) return;
   const data = target.dataset;
   const selected = data.action;
-  if (selected==="recipe-more") { loadMoreRecipes(true); return; }
+  if (selected==="recipe-more") { recipePagination.manual(); return; }
+  if (selected==="recipe-mode") {
+    if (recipePagination.setMode(data.mode)) updateRecipeControls();
+    return;
+  }
   if (selected==="cook-from-stock") { showStockSuggestions(); return; }
   if (selected==="plan-stock-recipe" || selected==="plans-changed") { openQuickPlan(data); return; }
   if (selected==="tomorrow-workflow") { void showTomorrowWorkflow().catch(error=>showDialog("Plan gotowania na jutro","<p>"+h(error.message)+"</p>")); return; }

@@ -11,6 +11,7 @@ const types = {
   "medications.js":"text/javascript; charset=utf-8",
   "hydration.js": "text/javascript; charset=utf-8",
   "app.js": "text/javascript; charset=utf-8",
+  "recipe-pagination.js": "text/javascript; charset=utf-8",
   "domain.js": "text/javascript; charset=utf-8",
   "recovery.mjs": "text/javascript; charset=utf-8",
   "receipt-scan.mjs": "text/javascript; charset=utf-8",

@@ -205,8 +205,13 @@ details ol,details ul {padding-inline-start:1.6rem}
 
 .recipe-book > label { display: block; margin-bottom: 6px }
 .recipe-book > input { width: min(100%, 30rem) }
-.recipe-book #recipe-count { min-height: 1.5em }
-#recipe-more { margin-top: 16px; text-align: center }
+.recipe-book .recipe-toolbar, .recipe-book .recipe-modes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0 }
+.recipe-book .recipe-toolbar { margin-block: 8px }
+.recipe-book #recipe-count { margin: 0 }
+.recipe-book .recipe-modes button, .recipe-book #recipe-more-button { min-width: 44px; min-height: 44px }
+.recipe-book .recipe-modes button[aria-pressed="true"] { font-weight: 700; text-decoration: underline }
+.recipe-book .recipe-toolbar button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px }
+.recipe-book #recipe-sentinel { margin: 0; padding-block: 4px }
 @media (min-width: 1000px) {
   .recipe-book .list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px }
   .recipe-book .list-row:nth-child(2) { border-top: 0 }
