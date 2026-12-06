@@ -27,7 +27,16 @@ try{
     assert.equal(git('rev-parse',b+'^{tree}').toString().trim(),'1b7609660306179e5e4ab559152850ba37f26aec');
     const repair=process.env.QA_SP_REPAIR==='1';
     const historical='c32d52e0021489fd554cf4c4b1e7ac0d6a21798b';
-    if(repair){
+    const targeted=process.env.QA_SP_TARGETED==='1';
+    if(targeted){
+      const base='5f2d65dc786ee72095dc52323a87ff901277dbbf';
+      assert.equal(git('rev-parse','HEAD^').toString().trim(),base);
+      assert.equal(git('rev-parse',base+'^{tree}').toString().trim(),'58b0e3a859154df6dee46d301f81a68fae508284');
+      const allowed=['qa/e2e/scrollport-targeted.spec.mjs','qa/acceptance/scrollport-targeted.json',
+        'qa/fixtures/scrollport-targeted.mjs','qa/fixtures/preview.mjs','qa/reporters/sanitized.mjs',
+        'qa/scripts/verify-source.mjs','qa/scripts/verify-report.mjs'];
+      assert.deepEqual(git('diff','--name-only',base,'HEAD').toString().trim().split('\n').sort(),allowed.sort());
+    }else if(repair){
       assert.equal(git('rev-parse','HEAD^').toString().trim(),historical);
       assert.equal(git('rev-parse',historical+'^{tree}').toString().trim(),'a82ffe9f0b86f860bfbdf9e2df258d78e70800b5');
       const repairPaths=['qa/e2e/scrollport.spec.mjs','qa/fixtures/preview.mjs','qa/preview/server.mjs',
@@ -40,7 +49,7 @@ try{
       'qa/scripts/verify-source.mjs','qa/scripts/verify-report.mjs'
     ];
     if(repair)expected.push('.github/workflows/qa-playwright-scrollport.yml');
-    assert.deepEqual(git('diff','--name-only',b,'HEAD').toString().trim().split('\n').sort(),expected.sort());
+    if(!targeted)assert.deepEqual(git('diff','--name-only',b,'HEAD').toString().trim().split('\n').sort(),expected.sort());
     const application=['public','worker','drizzle','scripts','package.json','tests'];
     assert.equal(git('diff','--name-only',a,b,'--',...application).toString().trim(),'public/style.css');
     assert.equal(git('diff','--name-only',b,'HEAD','--',...application).toString().trim(),'');

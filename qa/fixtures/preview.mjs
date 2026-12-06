@@ -49,7 +49,7 @@ export async function withPreview(page, context, browser, info, expect, run, opt
   let preview;
   const unexpected=[];
   try{
-    preview=await startPreview(options);
+    preview=options.phase?await options.phase('PREVIEW',()=>startPreview(options)):await startPreview(options);
     if(options.clock)await page.clock.setFixedTime(new Date(options.clock));
     const blocked=[];
     let expectedFailure=Boolean(options.failWrite);
@@ -194,7 +194,8 @@ export async function withPreview(page, context, browser, info, expect, run, opt
       await expect(heading(title)).toBeVisible();
     };
     mark('INITIAL_OPEN');
-    await open();
+    if(options.phase)await options.phase('INITIAL_OPEN',open);
+    else await open();
     marks.check='SCENARIO';
     await run({preview,api,activate,open,reloadAndSync,go,heading,nav,successful,marks,observe,mark,diagnostic});
     mark('NETWORK_GUARD');
@@ -213,11 +214,14 @@ export async function withPreview(page, context, browser, info, expect, run, opt
     throw error;
   }finally{
     let contextClosed=false;
-    try{await context.close();contextClosed=true;}
+    try{await (options.phase?options.phase('CONTEXT_CLOSE',()=>context.close()):context.close());contextClosed=true;}
     finally{
-      try{if(preview){await preview.stop();marks.cleanup=contextClosed;}}
+      try{if(preview){await (options.phase?options.phase('PREVIEW_CLOSE',()=>preview.stop()):preview.stop());marks.cleanup=contextClosed;}}
       finally{
         info.annotations.push({type:'r2b-proof',description:JSON.stringify(marks)});
+        if(options.targeted)info.annotations.push({type:'td-proof',description:JSON.stringify({
+          version:marks.version,cleanup:marks.cleanup,error:proof.error,guard:marks.check==='COMPLETE',metrics:proof.observations
+        })});
         if(sp&&process.env.QA_SP_REPAIR==='1'){
           info.annotations.push({type:'scrollport-repair-proof',description:JSON.stringify({
             format:2,variant:sp,id:info.title,project:info.project.name,...proof,...marks

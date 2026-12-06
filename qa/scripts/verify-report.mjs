@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof } from '../reporters/sanitized.mjs';
+import { SuiteReporter, expectedKeys, diagnosticKeys, diagnosticCheckpoints, safeObservations, reloadKeys, safeReload, completeReload, mobileFixKeys, safeMobileGeometry, completeMobileGeometry, scrollKeys, scrollCheckpoints, safeScrollMetrics, readScrollRepairProof, tdKeys, tdProof, tdMetrics } from '../reporters/sanitized.mjs';
 
 export function gate(report,exit,negative=false){
   const keys=expectedKeys(negative);
@@ -511,9 +511,107 @@ function repairUnit(){
   assert.equal(repairMatrix(base,1,'A').evidence,false);
   console.log('SP_REPAIR_VALIDATOR=PASS');
 }
+const tdPhaseAllow=new Set(['PREVIEW','INITIAL_OPEN','LIBRARY','BUILTIN','NAVIGATE','QUERY','INITIAL_ROWS','PRE_ACTION',
+  'ACTIVATE','MANUAL_ASSERT','FOCUS','INPUT','AUTO_ASSERT','GEOMETRY','CONTEXT_CLOSE','PREVIEW_CLOSE']);
+const tdStatusAllow=new Set(['passed','failed','timedOut','skipped','interrupted','NOT_REPORTED']);
+function tdReport(report,exit,variant,emit=()=>{}){
+  const keys=tdKeys(variant), byKey=new Map();
+  let rejected=0;
+  for(const candidate of Array.isArray(report?.rows)?report.rows:[]){
+    const key=candidate?.project+':'+candidate?.id;
+    if(!keys.includes(key)||byKey.has(key)){rejected++;continue;}
+    byKey.set(key,candidate);
+  }
+  let complete=0,passed=0,failed=0,reported=0;
+  for(const key of keys){
+    const [project,id]=key.split(':');
+    const r=byKey.get(key);
+    const status=tdStatusAllow.has(r?.engineStatus)?r.engineStatus:'NOT_REPORTED';
+    if(status!=='NOT_REPORTED')reported++;
+    if(status==='passed')passed++;
+    if(status==='failed')failed++;
+    const phases={};
+    for(const k of ['started','completed'])phases[k]=Array.isArray(r?.phases?.[k])?
+      r.phases[k].slice(0,24).filter(p=>tdPhaseAllow.has(p)):[];
+    const elapsed=Number.isFinite(r?.elapsed)&&r.elapsed>=0&&r.elapsed<=3600000?r.elapsed:null;
+    const browserVersion=r?.browserVersion===diagnosticVersions[project.split('-')[0]]?r.browserVersion:null;
+    const cleanup=typeof r?.cleanup==='boolean'?r.cleanup:null;
+    const metrics=tdMetrics(r?.metrics);
+    const allowedReasons=['PROOF_MISSING','PROOF_LIMIT','PROOF_PARSE','PROOF_VERSION','CLEANUP_UNKNOWN'];
+    let reason='NONE',classification='QA';
+    const input=metrics.afterInput, before=metrics.beforeScroll;
+    const moved=input&&before&&(input.geometry.y>before.geometry.y||input.geometry.main>before.geometry.main);
+    const trusted=id==='TD02'?input?.events.keys===1&&input.events.focus:input?.events.wheels===1;
+    if(status==='NOT_REPORTED')reason='RESULT_MISSING';
+    else if(status==='timedOut')reason='TIMEOUT';
+    else if(!['passed','failed'].includes(status))reason='ENGINE_INCOMPLETE';
+    else if(allowedReasons.includes(r?.reason))reason=r.reason;
+    else if(!browserVersion||elapsed===null||cleanup!==true)reason='METADATA_INCOMPLETE';
+    else if(id==='TD01'){
+      if(!metrics.activation)reason='ACTIVATION_UNOBSERVED';
+      else if(status==='failed'&&!phases.started.includes('ACTIVATE'))reason='EARLY_PHASE';
+    }else if(!trusted||!moved||!(input.events.scrolls>before.events.scrolls))reason='INPUT_UNAVAILABLE';
+    else if(id!=='TD04'&&(!Number.isFinite(input.events.scrollTop)||input.events.scrollTop>input.geometry.height+80))
+      reason='SENTINEL_UNVERIFIED';
+    else if(status==='failed'&&id!=='TD04'&&metrics.final?.geometry.count===6&&input.events.clicks===0)classification='APP';
+    else if(status==='failed')reason='ASSERTION_UNRESOLVED';
+    if(status==='passed'&&r.guard!==true)reason='NETWORK_GUARD';
+    if(reason==='NONE')complete++;
+    else if(['INPUT_UNAVAILABLE','SENTINEL_UNVERIFIED'].includes(reason))classification='UNKNOWN';
+    const errorClass=['NONE','ASSERTION','TIMEOUT','ERROR','TYPE_ERROR'].includes(r?.errorClass)?r.errorClass:'UNKNOWN';
+    emit({variant,project,id,engineStatus:status,elapsed,browserVersion,cleanup,errorClass,
+      phases,evidenceStatus:reason==='NONE'?'COMPLETE':status==='NOT_REPORTED'?'UNKNOWN':'PARTIAL',
+      reason,classification,metrics});
+  }
+  const matrix=report?.variant===variant&&report.source===scrollSources[variant]&&report.rejected===0&&rejected===0&&
+    passed+failed===keys.length&&exit===(failed?1:0)&&report.status===(failed?'failed':'passed');
+  return {variant,reported,passed,failed,complete,matrix,evidence:matrix&&complete===keys.length};
+}
+function tdUnit(){
+  assert.equal(tdKeys('A').length+tdKeys('B').length,10);
+  const proof={version:diagnosticVersions.chromium,cleanup:true,metrics:{raw:'NOT_SAFE'}};
+  const parse=description=>tdProof({}, {annotations:[{type:'td-proof',description}]},'chromium-mobile');
+  assert.equal(parse('[').reason,'PROOF_PARSE');
+  assert.equal(parse('x'.repeat(14001)).reason,'PROOF_LIMIT');
+  assert.equal(parse(JSON.stringify({version:'1'})).reason,'PROOF_VERSION');
+  assert.equal(parse(JSON.stringify({version:proof.version})).reason,'CLEANUP_UNKNOWN');
+  assert.deepEqual(parse(JSON.stringify(proof)).metrics,{});
+  for(const variant of ['A','B']){
+    const report={variant,source:scrollSources[variant],status:'passed',rejected:0,rows:tdKeys(variant).map(key=>{
+      const [project,id]=key.split(':');
+      return {project,id,engineStatus:'passed',reason:'NONE',elapsed:45,browserVersion:diagnosticVersions[project.split('-')[0]],
+        phases:{started:['ACTIVATE'],completed:['ACTIVATE']},cleanup:true,guard:true,metrics:{activation:{},
+          beforeScroll:{geometry:{y:0,main:0},events:{scrolls:0}},
+          afterInput:{geometry:{y:50,main:0,height:900},events:{scrolls:1,wheels:1,keys:1,focus:true,scrollTop:700,clicks:0}},
+          final:{geometry:{count:12}}}};
+    })};
+    assert.equal(tdReport(report,0,variant).evidence,true);
+    const failed=structuredClone(report), row=failed.rows.find(r=>r.id==='TD03');
+    row.engineStatus='failed';row.metrics.final.geometry.count=6;failed.status='failed';
+    assert.equal(tdReport(failed,1,variant).evidence,true);
+    for(const mutate of [r=>r.rows.pop(),r=>r.rows.push(r.rows[0]),r=>r.rows[0].id='UNKNOWN',r=>r.source='wrong',
+      r=>r.rows[0].engineStatus='timedOut',r=>r.rows[0].cleanup=null,r=>r.rows[0].elapsed=-1,
+      r=>r.rows[0].browserVersion='wrong',r=>r.rows.find(x=>x.id==='TD03').metrics.afterInput.geometry.y=0]){
+      const copy=structuredClone(report),output=[];mutate(copy);
+      assert.equal(tdReport(copy,0,variant,x=>output.push(x)).evidence,false);
+      assert.equal(output.length,tdKeys(variant).length);
+    }
+    assert.equal(tdReport(report,1,variant).evidence,false);
+  }
+  console.log('TD_VALIDATOR=PASS');
+}
 try{
   const mode=process.argv[2];
-  if(mode==='scroll-repair-unit')repairUnit();
+  if(mode==='td-unit')tdUnit();
+  else if(mode==='td'){
+    const variant=process.argv[4],exit=Number(process.argv[3]);
+    let report;
+    try{report=JSON.parse(readFileSync(process.env.QA_REPORT_PATH,'utf8'));}catch{}
+    const status=tdReport(report,exit,variant,row=>console.log('TD_ROW='+JSON.stringify(row)));
+    console.log('TD_SUMMARY='+JSON.stringify(status));
+    assert.ok(status.evidence&&status.failed===0);
+  }
+  else if(mode==='scroll-repair-unit')repairUnit();
   else if(mode==='scroll-repair'){
     const variant=process.argv[4],exit=Number(process.argv[3]);
     assert.ok(['A','B'].includes(variant));

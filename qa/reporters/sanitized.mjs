@@ -333,7 +333,7 @@ class ScrollReporter{
 }
 
 export default class SanitizedReporter {
-  constructor(){if(process.env.QA_SP_VARIANT&&process.env.QA_SP_REPAIR==='1')return new ScrollRepairReporter();if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
+  constructor(){if(process.env.QA_SP_TARGETED==='1')return new TargetedReporter();if(process.env.QA_SP_VARIANT&&process.env.QA_SP_REPAIR==='1')return new ScrollRepairReporter();if(process.env.QA_SP_VARIANT)return new ScrollReporter();if(process.env.QA_UI_FIX==='1')return new MobileFixReporter();if(process.env.QA_RELOAD_SUITE==='1')return new ReloadReporter();if(process.env.QA_DIAGNOSTIC==='1')return new DiagnosticReporter();if(process.env.QA_SUITE==='R2B')return new SuiteReporter(process.env.QA_FORCE_FAILURE==='1');this.rows=[];this.bad=false;}
   onTestEnd(test,result){
     const project=test.parent.project()?.name;
     if(!allowed.has(project)||test.title!=='R2A-SMOKE'||this.rows.some(r=>r.project===project)){this.bad=true;return;}
@@ -372,5 +372,85 @@ export default class SanitizedReporter {
     const report={schemaVersion:3,suite:'R2A-R3-SMOKE',status:ok?'PASS':'FAIL',expected:6,passed,rows:this.rows,runnerStatus:select(statuses,result.status),reporterError:this.bad};
     if(process.env.QA_REPORT_PATH)writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify(report)+'\n',{mode:0o600});
     return {status:ok?'passed':'failed'};
+  }
+}
+
+const tdMatrix=JSON.parse(readFileSync(new URL('../acceptance/scrollport-targeted.json',import.meta.url),'utf8'));
+export function tdKeys(variant){
+  return Object.entries(tdMatrix[variant]??{}).flatMap(([project,ids])=>ids.map(id=>project+':'+id));
+}
+const tdPhases=new Set(['PREVIEW','INITIAL_OPEN','LIBRARY','BUILTIN','NAVIGATE','QUERY','INITIAL_ROWS','PRE_ACTION',
+  'ACTIVATE','MANUAL_ASSERT','FOCUS','INPUT','AUTO_ASSERT','GEOMETRY','CONTEXT_CLOSE','PREVIEW_CLOSE']);
+const tdKinds=new Set(['SCROLL','WHEEL','END','TOUCH','CLICK','ROWS']);
+const bounded=value=>typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=1000000?Math.round(value*100)/100:null;
+function tdFields(value,numbers,booleans){
+  const out={};
+  for(const field of numbers)if(bounded(value?.[field])!==null)out[field]=bounded(value[field]);
+  for(const field of booleans)if(typeof value?.[field]==='boolean')out[field]=value[field];
+  return out;
+}
+export function tdMetrics(observations){
+  const result={};
+  for(const name of ['before','activation','preFocus','postFocus','beforeScroll','afterInput','final']){
+    const sample=observations?.[name];
+    if(!sample||typeof sample!=='object')continue;
+    const geo=tdFields(sample.geometry,['y','main','range','top','bottom','width','height','dpr','overflow','mainOverflow','count'],
+      ['hidden','hit','topLevel','nav']);
+    const events=tdFields(sample.events,['clicks','wheels','keys','taps','scrolls','clickRows','scrollTop'],['focus']);
+    const trace=Array.isArray(sample.events?.trace)?sample.events.trace.slice(0,20):[];
+    events.trace=trace.filter(row=>Array.isArray(row)&&row.length===6&&tdKinds.has(row[0])&&
+      row.slice(1,5).every(value=>bounded(value)!==null)&&typeof row[5]==='boolean')
+      .map(row=>[row[0],...row.slice(1,5).map(bounded),row[5]]);
+    result[name]={geometry:geo,events};
+  }
+  if(typeof observations?.stableHit==='boolean')result.stableHit=observations.stableHit;
+  return result;
+}
+export function tdProof(test,result,project){
+  const item=[...(result.annotations??[]),...(test.annotations??[])].find(value=>value.type==='td-proof');
+  if(typeof item?.description!=='string')return {reason:'PROOF_MISSING'};
+  if(item.description.length>14000)return {reason:'PROOF_LIMIT'};
+  let proof;
+  try{proof=JSON.parse(item.description);}catch{return {reason:'PROOF_PARSE'};}
+  if(proof?.version!==repairVersions[project.split('-')[0]])return {reason:'PROOF_VERSION'};
+  if(typeof proof.cleanup!=='boolean')return {reason:'CLEANUP_UNKNOWN'};
+  return {reason:'NONE',browserVersion:proof.version,cleanup:proof.cleanup,guard:proof.guard===true,
+    errorClass:select(errorClasses,proof.error),metrics:tdMetrics(proof.metrics)};
+}
+class TargetedReporter{
+  constructor(){
+    this.variant=process.env.QA_SP_VARIANT;
+    this.keys=tdKeys(this.variant);
+    this.phaseByResult=new WeakMap();
+    this.rows=new Map();
+    this.rejected=0;
+  }
+  onStepBegin(test,result,step){this.record(result,step,false);}
+  onStepEnd(test,result,step){this.record(result,step,true);}
+  record(result,step,ending){
+    if(!step.title.startsWith('TD_PHASE:'))return;
+    const phase=step.title.slice(9);
+    if(!tdPhases.has(phase))return;
+    const state=this.phaseByResult.get(result)??{started:[],completed:[]};
+    const list=ending?state.completed:state.started;
+    if(list.length<24&&(!ending||!step.error))list.push(phase);
+    this.phaseByResult.set(result,state);
+  }
+  onError(){this.rejected++;}
+  onTestEnd(test,result){
+    const project=test.parent.project()?.name,id=test.title,identity=project+':'+id;
+    if(!this.keys.includes(identity)||this.rows.has(identity)||result.retry!==0){this.rejected++;return;}
+    this.rows.set(identity,{project,id,engineStatus:select(statuses,result.status),elapsed:finite(result.duration,3600000),
+      phases:this.phaseByResult.get(result),...tdProof(test,result,project)});
+  }
+  onEnd(result){
+    if(!process.env.QA_REPORT_PATH)return {status:'failed'};
+    const rows=this.keys.map(identity=>{
+      const [project,id]=identity.split(':');
+      return this.rows.get(identity)??{project,id,engineStatus:'NOT_REPORTED',reason:'RESULT_MISSING'};
+    });
+    writeFileSync(process.env.QA_REPORT_PATH,JSON.stringify({variant:this.variant,
+      source:process.env.QA_SP_SOURCE===repairSources[this.variant]?repairSources[this.variant]:null,
+      rejected:this.rejected,status:select(statuses,result.status),rows})+'\n',{mode:0o600});
   }
 }
