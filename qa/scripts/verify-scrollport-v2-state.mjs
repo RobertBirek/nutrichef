@@ -5,8 +5,9 @@ import { createRecipePagination, RECIPE_ROOT_MARGIN } from "../../public/recipe-
 function fixture({ supported = true, total = 36, query = "", port = "main", observerFails = false } = {}) {
   const calls = [], batches = [];
   let visible = 0, current = true, fallback = 0;
+  let currentPort = port;
   let sentinel = {};
-  const measurement = (offset, p = port, geometry = "unchanged") => ({ port: p, offset, geometry });
+  const measurement = (offset, p = currentPort, geometry = "unchanged") => ({ port: p, offset, geometry });
   const control = createRecipePagination({
     observe: supported ? (target, observedPort, deliver) => {
       if (observerFails) throw new Error("observer unavailable");
@@ -14,7 +15,8 @@ function fixture({ supported = true, total = 36, query = "", port = "main", obse
       calls.push(call);
       return () => { call.stopped = true; };
     } : undefined,
-    isCurrent: (target, count) => current && target === sentinel && count === visible,
+    isCurrent: (target, count, observedPort) => current && target === sentinel && count === visible &&
+      (observedPort === undefined || observedPort === currentPort),
     append: (start, end, manual) => {
       assert.equal(start, visible);
       visible = end;
@@ -22,16 +24,17 @@ function fixture({ supported = true, total = 36, query = "", port = "main", obse
     },
     onFallback: () => { fallback++; }
   });
-  const update = (q = query, n = total, reset = false) => {
+  const update = (q = query, n = total, reset = false, baselineOffset = 0) => {
     control.update({ query: q, total: n, sentinel }, reset);
     visible = control.state().count;
-    control.layout(measurement(0));
+    if (baselineOffset !== null) control.layout(measurement(baselineOffset));
   };
   update();
   const fire = (index = calls.length - 1, intersect = true, target = calls[index].target) =>
     calls[index].deliver([{ target, isIntersecting: intersect }]);
   return { control, calls, batches, update, fire, measurement, state: control.state,
-    scroll: (n, target = port, geometry) => control.scroll(target, measurement(n, port, geometry)),
+    scroll: (n, target = currentPort, geometry) => control.scroll(target, measurement(n, currentPort, geometry)),
+    setPort: next => { currentPort = next; },
     replace: () => { sentinel = {}; }, leaveRoute: () => { current = false; }, fallback: () => fallback };
 }
 
@@ -76,6 +79,88 @@ test("U06 foreign target, unchanged offset and layout shift cannot arm", () => {
   assert.equal(f.scroll(0), false);
   assert.equal(f.scroll(100, "main", "resized"), false);
   assert.equal(f.calls.length, 0);
+
+  function assertUnarmed(f, expectedObservations = 0, expectedBatches = 0) {
+    assert.equal(f.state().armed, false);
+    assert.equal(f.calls.length, expectedObservations);
+    assert.equal(f.batches.length, expectedBatches);
+  }
+
+  const missing = fixture();
+  missing.update("", 36, true, null);
+  assert.equal(missing.scroll(25), false);
+  assert.equal(missing.scroll(25), false);
+  assertUnarmed(missing);
+
+  for (const invalid of [{ offset: NaN }, { offset: Infinity }, { geometry: "" }, { geometry: undefined }]) {
+    const f = fixture();
+    assert.equal(f.control.scroll("main", { ...f.measurement(20), ...invalid }), false);
+    assert.equal(f.scroll(35), false);
+    assertUnarmed(f);
+  }
+  const overflow = fixture();
+  overflow.control.layout(overflow.measurement(-Number.MAX_VALUE));
+  assert.equal(overflow.scroll(Number.MAX_VALUE), false);
+  assertUnarmed(overflow);
+
+  const query = fixture({ query: "ryż" });
+  query.update("dynia", 18, true, 30);
+  assert.equal(query.scroll(30), false);
+  query.update("", 36, true, 45);
+  assert.equal(query.scroll(45), false);
+  assertUnarmed(query);
+
+  const toggle = fixture();
+  assert.equal(toggle.control.setMode("MANUAL"), true);
+  toggle.control.layout(toggle.measurement(35));
+  assert.equal(toggle.scroll(45), false);
+  assert.equal(toggle.control.setMode("AUTO"), true);
+  toggle.control.layout(toggle.measurement(45));
+  assert.equal(toggle.scroll(45), false);
+  assertUnarmed(toggle);
+
+  const route = fixture();
+  route.control.leave();
+  assert.equal(route.scroll(20), false);
+  route.replace();
+  route.update("", 36, false, 70);
+  assert.equal(route.scroll(70), false);
+  assertUnarmed(route);
+
+  const refresh = fixture();
+  assert.equal(refresh.scroll(10), true);
+  refresh.fire();
+  const before = refresh.batches.length;
+  refresh.update("", 9, false, 60);
+  assert.equal(refresh.calls[1].stopped, true);
+  refresh.fire(1);
+  assert.equal(refresh.state().count, 9);
+  assert.equal(refresh.scroll(60), false);
+  assertUnarmed(refresh, 2, before);
+
+  const resize = fixture();
+  resize.control.layout(resize.measurement(20, "main", "resized"));
+  assert.equal(resize.scroll(20, "main", "resized"), false);
+  assert.equal(resize.scroll(40, "main", "new-geometry"), false);
+  resize.setPort("document");
+  assert.equal(resize.scroll(75, "document", "wide"), false);
+  assert.equal(resize.scroll(75, "document", "wide"), false);
+  assertUnarmed(resize);
+
+  // UNKNOWN_SOURCE: deterministic offset samples carry no input or DOM trust evidence.
+  for (const offset of [75, 25]) {
+    const movement = fixture();
+    movement.control.layout(movement.measurement(50));
+    assertUnarmed(movement);
+    assert.equal(movement.scroll(offset), true);
+    assert.equal(movement.state().armed, true);
+    assert.equal(movement.state().count, 6);
+    assert.equal(movement.calls.length, 1);
+    assert.deepEqual(movement.batches, []);
+    movement.fire();
+    assert.equal(movement.state().count, 12);
+    assert.deepEqual(movement.batches, [{ start: 6, end: 12, manual: false }]);
+  }
 });
 test("U07 intersecting AUTO sentinel appends exactly one page", () => {
   const f = fixture();
@@ -186,9 +271,31 @@ test("U21 route leave and return reset six and preserve session mode and query",
   assert.equal(f.control.manual(), false);
   f.replace(); f.update();
   assert.deepEqual([f.state().mode, f.state().query, f.state().count], ["MANUAL", "dynia", 6]);
+
+  const auto = fixture({ query: "dynia" });
+  assert.equal(auto.scroll(70), true);
+  assert.equal(auto.calls[0].stopped, false);
+  auto.control.leave();
+  assert.equal(auto.calls[0].stopped, true);
+  auto.fire(0);
+  assert.equal(auto.state().active, false);
+  assert.deepEqual(auto.batches, []);
+  // Reuse the target and count to test epoch invalidation independently of sentinel identity.
+  auto.update("dynia", 36, false, 20);
+  assert.deepEqual([auto.state().mode, auto.state().query, auto.state().count, auto.state().armed],
+    ["AUTO", "dynia", 6, false]);
+  assert.equal(auto.scroll(20), false);
+  assert.equal(auto.scroll(45), true);
+  auto.fire(0);
+  assert.equal(auto.state().count, 6);
+  assert.deepEqual(auto.batches, []);
+  auto.fire(1);
+  assert.equal(auto.state().count, 12);
+  assert.deepEqual(auto.batches.at(-1), { start: 6, end: 12, manual: false });
 });
 test("U22 breakpoint keeps state and waits for the correct new port", () => {
   const f = fixture();
+  f.setPort("document");
   f.control.layout(f.measurement(0, "document", "wide"));
   assert.equal(f.control.scroll("main", f.measurement(30, "document", "wide")), false);
   assert.equal(f.control.scroll("document", f.measurement(0, "document", "wide")), false);
@@ -196,8 +303,41 @@ test("U22 breakpoint keeps state and waits for the correct new port", () => {
   assert.equal(f.control.scroll("document", f.measurement(35, "document", "wide")), true);
   assert.equal(f.calls.at(-1).port, "document");
   f.control.setMode("MANUAL"); f.control.manual();
+  f.setPort("main");
   f.control.layout(f.measurement(0, "main"));
   assert.deepEqual([f.state().mode, f.state().count], ["MANUAL", 12]);
+  f.fire(0);
+  assert.deepEqual(f.batches, [{ start: 6, end: 12, manual: true }]);
+
+  for (const [oldPort, newPort] of [["main", "document"], ["document", "main"]]) {
+    const auto = fixture({ query: "kasza", port: oldPort });
+    assert.equal(auto.scroll(70), true);
+    auto.fire(0);
+    const pending = auto.calls[1];
+    assert.equal(pending.port, oldPort);
+    assert.equal(pending.stopped, false);
+    assert.equal(auto.state().count, 12);
+    auto.setPort(newPort);
+    auto.fire(1);
+    assert.equal(auto.state().count, 12);
+    assert.equal(auto.calls.length, 2);
+    assert.equal(pending.stopped, false);
+    auto.control.layout(auto.measurement(15, newPort, "new-root"));
+    assert.equal(pending.stopped, true);
+    assert.equal(auto.calls.length, 3);
+    assert.equal(auto.calls[2].port, newPort);
+    assert.deepEqual([auto.state().mode, auto.state().query, auto.state().count, auto.state().armed],
+      ["AUTO", "kasza", 12, true]);
+    auto.fire(1);
+    assert.equal(auto.state().count, 12);
+    assert.equal(auto.batches.length, 1);
+    auto.fire(2);
+    auto.fire(2);
+    assert.equal(auto.state().count, 18);
+    assert.deepEqual(auto.batches, [{ start: 6, end: 12, manual: false }, { start: 12, end: 18, manual: false }]);
+    assert.equal(auto.calls[2].stopped, true);
+    assert.equal(auto.calls[3].port, newPort);
+  }
 });
 test("U23 in-route data refresh clamps the count and invalidates queued delivery", () => {
   const f = fixture();

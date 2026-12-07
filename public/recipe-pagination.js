@@ -10,6 +10,7 @@ export function createRecipePagination({ observe, isCurrent, append, onFallback 
   let total = 0;
   let limit = PAGE_SIZE;
   let sentinel;
+  let port;
   let baseline;
   let epoch = 0;
   let disconnect;
@@ -23,9 +24,9 @@ export function createRecipePagination({ observe, isCurrent, append, onFallback 
     stop?.();
   }
 
-  function more(manual) {
+  function more(manual, observedPort) {
     const start = count();
-    if (!active || !(start < total) || !isCurrent(sentinel, start)) return false;
+    if (!active || !(start < total) || !isCurrent(sentinel, start, observedPort)) return false;
     invalidate();
     limit = start + PAGE_SIZE;
     append(start, count(), manual);
@@ -34,12 +35,12 @@ export function createRecipePagination({ observe, isCurrent, append, onFallback 
   }
 
   function watch() {
-    if (!active || !armed || mode !== "AUTO" || count() >= total) return;
-    const token = epoch, target = sentinel, expected = count();
+    if (!active || !armed || mode !== "AUTO" || !port || disconnect || count() >= total) return;
+    const token = epoch, target = sentinel, expected = count(), observedPort = port;
     try {
-      disconnect = observe(target, baseline.port, entries => {
+      disconnect = observe(target, observedPort, entries => {
         if (token !== epoch || !active || mode !== "AUTO" || !armed || target !== sentinel || count() !== expected) return;
-        if (entries.some(entry => entry.target === target && entry.isIntersecting)) more(false);
+        if (entries.some(entry => entry.target === target && entry.isIntersecting)) more(false, observedPort);
       });
     } catch {
       invalidate();
@@ -59,6 +60,7 @@ export function createRecipePagination({ observe, isCurrent, append, onFallback 
     query = nextQuery;
     total = matches;
     sentinel = target;
+    port = undefined;
     baseline = undefined;
   }
 
@@ -70,12 +72,17 @@ export function createRecipePagination({ observe, isCurrent, append, onFallback 
     limit = PAGE_SIZE;
     total = 0;
     sentinel = undefined;
+    port = undefined;
     baseline = undefined;
   }
 
   function layout(measurement) {
-    const portChanged = baseline && baseline.port !== measurement.port;
-    baseline = measurement;
+    if (!active) return;
+    const portChanged = port !== measurement?.port;
+    port = measurement?.port;
+    const comparable = port && Number.isFinite(measurement.offset) &&
+      typeof measurement.geometry === "string" && measurement.geometry.length > 0;
+    baseline = comparable ? measurement : undefined;
     if (portChanged && armed) {
       invalidate();
       watch();
@@ -83,11 +90,13 @@ export function createRecipePagination({ observe, isCurrent, append, onFallback 
   }
 
   function scroll(target, measurement) {
-    if (!active || target !== measurement.port) return false;
+    if (!active || target !== measurement?.port || !isCurrent(sentinel, count(), target)) return false;
     const previous = baseline;
     layout(measurement);
-    if (!previous || previous.port !== target || previous.geometry !== measurement.geometry ||
-        previous.offset === measurement.offset || armed || mode !== "AUTO" || count() === total) return false;
+    if (!baseline || !previous || previous.port !== target || previous.geometry !== baseline.geometry ||
+        armed || mode !== "AUTO" || count() === total) return false;
+    const delta = baseline.offset - previous.offset;
+    if (!Number.isFinite(delta) || delta === 0) return false;
     armed = true;
     watch();
     return armed;

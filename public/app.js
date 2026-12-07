@@ -130,11 +130,14 @@ let recipeMatches = [];
 const recipeScrollport = $("content");
 const recipeMobileLayout = window.matchMedia("(width < 1000px)");
 
+const currentRecipeScrollport = () => recipeMobileLayout.matches ? recipeScrollport : document;
+
 function recipeScrollMeasurement() {
-  const mobile = recipeMobileLayout.matches;
-  const scroller = mobile ? recipeScrollport : document.scrollingElement;
-  return { port: mobile ? recipeScrollport : document, offset: scroller.scrollTop,
-    geometry: [innerWidth, innerHeight, scroller.clientHeight, scroller.scrollHeight].join(":") };
+  const port = currentRecipeScrollport();
+  const scroller = port === document ? document.scrollingElement : port;
+  const dimensions = [innerWidth, innerHeight, scroller?.clientHeight, scroller?.scrollHeight];
+  return { port, offset: scroller?.scrollTop,
+    geometry: dimensions.every(Number.isFinite) ? dimensions.join(":") : undefined };
 }
 
 function recipeObserverAdapter() {
@@ -160,8 +163,9 @@ function recipeObserverAdapter() {
 
 const recipePagination = createRecipePagination({
   observe: recipeObserverAdapter(),
-  isCurrent: (sentinel, count) => currentPage() === "przepisy" && active() &&
-    $("recipe-sentinel") === sentinel && $("recipe-results")?.childElementCount === count,
+  isCurrent: (sentinel, count, observedPort) => currentPage() === "przepisy" && active() &&
+    $("recipe-sentinel") === sentinel && $("recipe-results")?.childElementCount === count &&
+    (observedPort === undefined || observedPort === currentRecipeScrollport()),
   append: appendRecipeRows,
   onFallback: updateRecipeControls
 });
